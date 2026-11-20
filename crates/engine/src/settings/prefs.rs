@@ -152,7 +152,8 @@ impl AppearancePrefs {
     }
 }
 
-pub const DEFAULT_HIGHLIGHT: &str = "#2f6bdf";
+// VideoKraf (AdzimKraf "Malam neon"): neon pink; the theme tints its focus, playhead and timecodes to match
+pub const DEFAULT_HIGHLIGHT: &str = "#e8445f";
 
 /// Settings ▸ Audio Hardware (the cpal output on desktop).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
