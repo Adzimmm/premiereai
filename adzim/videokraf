@@ -1,0 +1,23 @@
+#!/bin/zsh
+# VideoKraf with Adzim (AdzimKraf): opens VideoKraf with its control channel and Adzim's brain beside it.
+#   adzim/videokraf [project.fcproj ...]
+# A fresh control token per start, kept only in a private file (mode 600) that the brain and its MCP server read.
+set -e
+HERE=${0:A:h}
+DIR="${ADZIM_DIR:-$HOME/Library/Application Support/VideoKraf/adzim}"
+PORT=${VIDEOKRAF_PORT:-9877}
+APP=${VIDEOKRAF_APP:-$HERE/../target/release/filmcraft}
+[ -x "$APP" ] || { echo "VideoKraf tiada: $APP (bina dulu: cargo build --release -p filmcraft -p filmcraft-cli)"; exit 1; }
+mkdir -p "$DIR"; chmod 700 "$DIR"
+if nc -z 127.0.0.1 $PORT 2>/dev/null; then
+  echo "Port $PORT sudah dipakai (VideoKraf dah terbuka?). Tutup dulu, atau guna VIDEOKRAF_PORT=..."; exit 1
+fi
+print -r -- $PORT > "$DIR/port"
+TOK=$(openssl rand -hex 32)
+( umask 077; print -r -- $TOK > "$DIR/token" )
+FILMCRAFT_CONTROL_TOKEN=$TOK nohup "$APP" --control $PORT "$@" > "$DIR/app.log" 2>&1 &
+unset TOK
+pkill -f "adzim/adzim_otak.py" 2>/dev/null || true
+[ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
+( sleep 3; exec python3 -I "$HERE/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
+echo "VideoKraf + Adzim dibuka (port $PORT). Log: $DIR"

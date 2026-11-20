@@ -608,6 +608,15 @@ pub fn handle(app: &mut FilmcraftApp, ctx: &egui::Context, req: &ControlRequest)
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ok(Value::Null)
         }
+        // fork-only (VideoKraf): the Adzim chat (panels/adzim_ai.rs)
+        m if m.starts_with("adzim.") => match app.adzim.control(m, p) {
+            Some(Ok(v)) => {
+                ctx.request_repaint();
+                ok(v)
+            }
+            Some(Err(e)) => err(e),
+            None => err(format!("unknown method `{m}`")),
+        },
         m => err(format!("unknown method `{m}`")),
     }
 }
