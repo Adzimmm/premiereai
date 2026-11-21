@@ -19,7 +19,8 @@ cp adzim/app-launcher.zsh $APP/Contents/MacOS/VideoKraf
 chmod 755 $APP/Contents/MacOS/VideoKraf
 cp assets/app-icon/filmcraft.icns $APP/Contents/Resources/VideoKraf.icns
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
-cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,cutout.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+cp -R adzim/styles $APP/Contents/Resources/adzim/
 # the overlay template (Remotion); its node_modules are installed on first use in VideoKraf's data folder
 mkdir -p $APP/Contents/Resources/adzim/overlay/src
 cp adzim/overlay/package.json $APP/Contents/Resources/adzim/overlay/

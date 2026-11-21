@@ -404,6 +404,7 @@ def main():
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
     shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (Adzim-Ai-V1)
+    shutil.copytree(HERE / "styles", WORK / "styles", dirs_exist_ok=True)   # the editor's styles (paper cutout, ...)
     settings = read_json(DIR / "settings.json", {})
     sessions = read_json(DIR / "sessions.json", {})
     history = read_json(DIR / "history.json", [])

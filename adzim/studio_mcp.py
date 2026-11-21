@@ -69,6 +69,17 @@ def ensure_workspace():
         if r.returncode: raise RuntimeError("npm install failed: " + (r.stderr or r.stdout)[-800:])
 
 
+def cutout_tool():
+    """adzim/cutout.swift, compiled once into VideoKraf's data folder."""
+    exe, src = DIR / "bin/cutout", HERE / "cutout.swift"
+    if not exe.exists() or exe.stat().st_mtime < src.stat().st_mtime:
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        task("Setting up the studio", None, "Preparing cutouts (first time only)")
+        r = subprocess.run(["swiftc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
+        if r.returncode: raise RuntimeError("could not build the cutout tool: " + r.stderr[-500:])
+    return str(exe)
+
+
 def comp_id(name):
     s = re.sub(r"[^A-Za-z0-9-]+", "-", name).strip("-")[:48] or "Overlay"
     return s if s[0].isalpha() else "O-" + s
@@ -85,6 +96,17 @@ def overlay_render(a):
     task("Making overlay", 0.0, cid)
     try:
         ensure_workspace()
+        # pictures the overlay uses (the editor's cutouts, textures): copied into public/, used as staticFile('<name>')
+        (OVERLAY / "public").mkdir(exist_ok=True)
+        for f in a.get("assets") or []:
+            src = Path(os.path.expanduser(f))
+            if not src.is_file(): return err(f"asset not found: {f}")
+            shutil.copyfile(src, OVERLAY / "public" / src.name)
+        for f in a.get("cutouts") or []:   # the subject cut out of its background (macOS Vision), as <name>-cutout.png
+            src = Path(os.path.expanduser(f))
+            if not src.is_file(): return err(f"picture not found: {f}")
+            r = subprocess.run([cutout_tool(), str(src), str(OVERLAY / "public" / f"{src.stem}-cutout.png")], capture_output=True, text=True)
+            if r.returncode: return err(f"could not cut out {src.name}: {r.stderr.strip()}")
         (OVERLAY / f"src/overlays/{cid}.tsx").write_text(code)
         (OVERLAY / "src/Root.tsx").write_text(
             "// Written by Adzim's studio tool for each render.\nimport {Composition} from 'remotion';\n"
@@ -217,14 +239,19 @@ TOOLS = [
      "description": "Render a motion-graphics overlay (Remotion, React/TSX) on a TRANSPARENT frame as ProRes 4444 with "
                     "alpha, for a video track above the footage. `code` is a full TSX module: `export default` a "
                     "component; import helpers from '../lib' (useU, useT, useSpringIn, useOut, Words, Box, FONTS) and "
-                    "anything from 'remotion'. Returns the .mov path and preview stills (transparent parts shown grey).",
+                    "anything from 'remotion'; paper style: WISER, TornLabel, Cutout, PaperGrain, Halftone. Returns the .mov path and preview stills (transparent parts shown grey).",
      "inputSchema": {"type": "object", "required": ["name", "code", "durationSec"], "properties": {
          "name": {"type": "string", "description": "short name, e.g. hook-title"},
          "code": {"type": "string", "description": "TSX module source"},
          "durationSec": {"type": "number"},
          "width": {"type": "integer", "description": "the sequence's frame width (default 1080)"},
          "height": {"type": "integer", "description": "the sequence's frame height (default 1920)"},
-         "fps": {"type": "number", "description": "the sequence's frame rate (default 30)"}}}},
+         "fps": {"type": "number", "description": "the sequence's frame rate (default 30)"},
+         "assets": {"type": "array", "items": {"type": "string"},
+                    "description": "image files the code uses as they are: each is staticFile('<file name>') with <Img> from remotion"},
+         "cutouts": {"type": "array", "items": {"type": "string"},
+                     "description": "pictures whose subject is cut out of its background first (macOS Vision, on this Mac): "
+                                    "each is staticFile('<name without extension>-cutout.png'), e.g. C2_wafer.png -> 'C2_wafer-cutout.png'"}}}},
     {"name": "cloud_brief",
      "description": "Send a motion-graphics brief to the Adzim-Ai-V1 cloud studio (Claude Code cloud, motion-director). "
                     "It renders a finished MP4 (no alpha) and delivers it to Google Drive; VideoKraf picks it up with "

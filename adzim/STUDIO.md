@@ -9,6 +9,13 @@ Two ways to make motion graphics, both from the editor's Adzim-Ai-V1 studio. Pic
 
 When unsure, ask ONE short question. The cloud uses the editor's Claude plan and takes minutes: say so when you send.
 
+## The editor's styles
+
+When the editor names a style, read its file in `styles/` first and match it exactly (palette, cutouts, labels,
+motion). Known styles: `styles/paper-cutout.md`, the editor's Vox paper cutout ("paper cut", "kertas", "Vox",
+"gaya cip transistor"). For a paper-cut B-roll scene, render a FULL-FRAME overlay (its own background) with
+`overlay_render`, and put it above the footage where the voice talks about it.
+
 ## Local overlay (the motion-director pipeline, for overlays)
 
 Always in this order: brief, plan, direction, animation, preview, place, check.
@@ -30,8 +37,9 @@ Always in this order: brief, plan, direction, animation, preview, place, check.
    - Author in a 1080-wide space and multiply sizes by `u = useU()`.
    - `useSpringIn(atSec)` enters, `useOut()` leaves cleanly at the end, and `Words` reveals word by word. Word
      times are relative to the overlay's own start: overlay start = the first cue.
-   - Only `remotion`, React and `../lib` are available. Never fetch from the network, and use no images unless the
-     editor gave you one.
+   - Only `remotion`, React and `../lib` are available. Never fetch from the network. Use pictures only when the editor
+     gave them, or when they come from their own asset folders (named in a style file): pass the paths in `assets` and
+     load each one with `<Img src={staticFile('name.png')} />`.
 6. **Preview.** Look at the returned preview stills (Read). Fix any unreadable, clipped or overlapping text before
    placing it.
 7. **Place.** Import the `.mov`, then put it on a video track ABOVE the footage at its start time. Add a track if
