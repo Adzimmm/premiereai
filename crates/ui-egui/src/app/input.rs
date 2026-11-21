@@ -13,10 +13,20 @@ impl FilmcraftApp {
             ctx.request_repaint();
             self.file_drag_hover = self.drop_pointer(ctx, egui::ViewportId::ROOT, None).map(|p| (hovering, p, egui::ViewportId::ROOT));
         }
+        // fork (VideoKraf): files over the Adzim panel are references for the chat, not media to import
+        self.adzim.drop_hover = hovering > 0 && self.drop_pointer(ctx, egui::ViewportId::ROOT, None).is_some_and(|p| self.adzim.wants_drop(ctx, p));
+        if hovering > 0 {
+            ctx.request_repaint();
+        }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let pointer = self.drop_pointer(ctx, egui::ViewportId::ROOT, None);
-            self.import_dropped(ctx, &dropped, pointer.map(|p| (p, egui::ViewportId::ROOT)));
+            if pointer.is_some_and(|p| self.adzim.wants_drop(ctx, p)) {
+                self.adzim.attach(dropped.iter().map(|f| f.path()).filter(|p| p.is_file()).map(|p| p.to_string_lossy().to_string()));
+                self.adzim.drop_hover = false;
+            } else {
+                self.import_dropped(ctx, &dropped, pointer.map(|p| (p, egui::ViewportId::ROOT)));
+            }
         }
         for files in std::mem::take(&mut self.window_files) {
             // Only the Timeline places files at the pointer; elsewhere they go to the bin.

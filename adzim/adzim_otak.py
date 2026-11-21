@@ -96,12 +96,12 @@ def tool_label(name):
     return "Sedang buat"
 
 
-def run_claude(prompt, session):
+def run_claude(prompt, session, images=()):
     mcp = {"mcpServers": {"videokraf": {"command": str(HERE / "mcp-videokraf.sh"), "args": [], "env": mcp_env()}}}
     args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", os.environ.get("ADZIM_CLAUDE_MODEL", "opus"),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            "--allowedTools", "mcp__videokraf", "--disallowedTools", "mcp__videokraf__ui_screenshot",
+            "--allowedTools", "mcp__videokraf,Read", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     p = subprocess.Popen(args, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -122,7 +122,7 @@ def run_claude(prompt, session):
     return text, new_session
 
 
-def run_codex(prompt, thread):
+def run_codex(prompt, thread, images=()):
     out = tempfile.NamedTemporaryFile(prefix="adzim-", suffix=".txt", delete=False).name
     cfg = ["-c", f'mcp_servers.videokraf.command="{HERE / "mcp-videokraf.sh"}"',
            "-c", f'mcp_servers.videokraf.env={{ ADZIM_DIR = "{DIR}" }}',
@@ -132,7 +132,8 @@ def run_codex(prompt, thread):
            "-c", 'approval_policy="never"']
     if os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", os.environ["ADZIM_CODEX_MODEL"]]
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config
-    base = ["codex", "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg]
+    pics = [a for i in images for a in ("-i", str(i))]
+    base = ["codex", "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     new_thread, t0, err = thread, time.time(), ""
@@ -153,19 +154,94 @@ def run_codex(prompt, thread):
     return text, new_thread
 
 
+# ---------------------------------------------------------------- references the editor attached (any media)
+IMAGE = {"jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "psd"}
+VIDEO = {"mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf", "mts"}
+AUDIO = {"mp3", "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff"}
+TEXT = {"pdf", "txt", "md", "srt", "vtt", "csv", "json"}
+OFFICE = {"docx", "doc", "rtf", "pages", "odt"}
+COPY_MAX = 50 * 1024 * 1024             # a reference larger than this is described, not copied
+
+
+def probe(path):
+    """(seconds, "WxH" or "", audio channels) of a media file, from ffprobe"""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,channels", "-of", "json", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        j = json.loads(r.stdout or "{}"); st = j.get("streams", [])
+        v = next((x for x in st if x.get("codec_type") == "video"), {}); a = next((x for x in st if x.get("codec_type") == "audio"), {})
+        return float(j.get("format", {}).get("duration") or 0), (f"{v['width']}x{v['height']}" if v.get("width") else ""), a.get("channels")
+    except Exception:
+        return 0.0, "", None
+
+
+def references(files, mid):
+    """lines describing each reference for the prompt, and the pictures a brain can look at. Everything a brain
+    reads is copied (or drawn) into work/rujukan/<message>/, inside its own folder: the originals are never touched."""
+    out = WORK / "rujukan" / str(mid); out.mkdir(parents=True, exist_ok=True)
+    lines, images = [], []
+    for f in files:
+        src = Path(f); ext = src.suffix.lower().lstrip("."); rel = lambda p: p.relative_to(WORK).as_posix()
+        if not src.is_file():
+            lines.append(f"- {src.name}: fail tiada lagi ({f})"); continue
+        big = src.stat().st_size > COPY_MAX
+        if ext in IMAGE:
+            dst = out / (src.stem + ".png" if ext in ("heic", "heif", "psd", "tif", "tiff") else src.name)
+            if dst.suffix == ".png" and ext != "png":
+                subprocess.run(["sips", "-s", "format", "png", "-Z", "2000", str(src), "--out", str(dst)], capture_output=True)
+            elif not big:
+                shutil.copyfile(src, dst)
+            if dst.exists():
+                images.append(dst); lines.append(f"- Gambar {src.name} (asal: {f}); lihat: {rel(dst)}")
+            else:
+                lines.append(f"- Gambar {src.name} (asal: {f}), terlalu besar untuk dilihat")
+        elif ext in VIDEO:
+            secs, size, _ = probe(src); frames = []
+            for k in range(6):   # six frames across the clip, small: enough to see its look, framing and content
+                at = secs * (k + 0.5) / 6 if secs else k
+                fr = out / f"{src.stem}-bingkai-{k + 1}.jpg"
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", str(fr)], capture_output=True, timeout=60)
+                if fr.exists(): frames.append(fr)
+            images += frames
+            lines.append(f"- Video {src.name}: {secs:.1f} s{', ' + size if size else ''} (asal: {f}); bingkai: " + (", ".join(rel(x) for x in frames) or "tiada"))
+        elif ext in AUDIO:
+            secs, _, ch = probe(src)
+            lines.append(f"- Audio {src.name}: {secs:.1f} s{f', {ch} saluran' if ch else ''} (asal: {f}). Kamu tak boleh mendengarnya; import ke projek bila diminta.")
+        elif ext in OFFICE:
+            dst = out / (src.stem + ".txt")
+            subprocess.run(["textutil", "-convert", "txt", str(src), "-output", str(dst)], capture_output=True)
+            lines.append(f"- Dokumen {src.name} (asal: {f})" + (f"; teks: {rel(dst)}" if dst.exists() else ""))
+        elif ext in TEXT and not big:
+            dst = out / src.name; shutil.copyfile(src, dst)
+            lines.append(f"- Dokumen {src.name} (asal: {f}); baca: {rel(dst)}")
+        else:
+            lines.append(f"- Fail {src.name} (asal: {f})")
+    # only the last 20 messages' references are kept
+    keep = sorted((WORK / "rujukan").iterdir(), key=lambda p: p.stat().st_mtime)[:-20]
+    for old in keep: shutil.rmtree(old, ignore_errors=True)
+    return lines, images
+
+
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
-def answer(texts, brain, sessions, history, last_brain):
+def answer(msgs, brain, sessions, history, last_brain):
     parts = [f"Keadaan sekarang:\n{state()}"]
     if last_brain and last_brain != brain and history:
         recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else 'Adzim'}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
         parts.append(f"(Perbualan sebelum ini, dengan otak {LABEL.get(last_brain, last_brain)}:\n{recent})")
-    parts.append("Mesej editor: " + "\n".join(texts))
+    parts.append("Mesej editor: " + "\n".join(m["text"] for m in msgs))
+    refs, images = [], []
+    for m in msgs:
+        if m.get("files"):
+            lines, pics = references(m["files"], m["id"]); refs += lines; images += pics
+    if refs:
+        parts.append("Rujukan yang editor lampirkan (untuk gaya dan isi yang mereka mahu; jangan salin bulat-bulat kecuali diminta; "
+                     "laluan 'asal' boleh diimport ke projek bila perlu):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
     status(f"Adzim berfikir ({LABEL[brain]})")
     if brain == "chatgpt":
-        text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"))
+        text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"), images)
     else:
-        text, sessions["claude"] = run_claude(prompt, sessions.get("claude"))
+        text, sessions["claude"] = run_claude(prompt, sessions.get("claude"), images)
     return text.strip() or "Siap."
 
 
@@ -192,7 +268,7 @@ def main():
             if brain != settings.get("brain"):
                 settings["brain"] = brain; write_json(DIR / "settings.json", settings); log(f"otak: {brain}")
             msgs = (call("adzim.inbox") or {}).get("messages") or []
-        except (OSError, ConnectionError, ValueError) as e:
+        except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"terputus: {e}")
             connected = False
             gone_since = gone_since or time.time()
@@ -200,12 +276,12 @@ def main():
             time.sleep(2); continue
         if not msgs:
             time.sleep(0.8); continue
-        texts = [m["text"] for m in msgs]
+        texts = [m["text"] + (f" (lampiran: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
         log(f"mesej ({brain}): {texts[-1][:120]!r}")
         t0 = time.time()
         try:
-            reply = answer(texts, brain, sessions, history[:-len(texts)], last_brain)
+            reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain)
         except Exception as e:
             reply = f"Maaf, otak {LABEL.get(brain, brain)} ada masalah: {str(e)[:200]}"
             log(f"ralat: {e}")
