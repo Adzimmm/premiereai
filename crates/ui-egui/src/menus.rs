@@ -506,7 +506,7 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         }
         "app.checkForUpdates" => {
             // fork (VideoKraf): updates come from AdzimKraf, never the official FilmCraft release
-            app.ui.status = "Kemas kini automatik dimatikan dalam VideoKraf.".to_string();
+            app.ui.status = "Automatic updates are turned off in VideoKraf.".to_string();
             return Ok(serde_json::Value::Null);
         }
         "app.about" => {

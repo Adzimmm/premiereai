@@ -43,7 +43,7 @@ def call(method, params=None, timeout=30):
         f = s.makefile("rw", encoding="utf-8")
         f.write(json.dumps({"id": 1, "token": token, "method": method, "params": params or {}}) + "\n"); f.flush()
         line = f.readline()
-    if not line: raise ConnectionError("VideoKraf tidak menjawab")
+    if not line: raise ConnectionError("VideoKraf did not answer")
     r = json.loads(line)
     if not r.get("ok"): raise RuntimeError(str(r.get("error"))[:300])
     return r.get("result")
@@ -59,12 +59,12 @@ def state():
     """the open project in a few lines, sent with every message"""
     try:
         p = ex("project.inspect") or {}
-        lines = [f"Projek: {p.get('name')} ({p.get('path') or 'belum disimpan'})"]
+        lines = [f"Project: {p.get('name')} ({p.get('path') or 'not saved yet'})"]
         if p.get("activeSequence") is None:
-            lines.append("Urutan aktif: tiada")
+            lines.append("Active sequence: none")
         else:
             q = ex("sequence.inspect") or {}; st = q.get("settings", {}); fr = st.get("frame_rate", {})
-            lines.append(f"Urutan aktif: {q.get('name')}, {sec(q.get('duration'))} s, {st.get('width')}x{st.get('height')}, "
+            lines.append(f"Active sequence: {q.get('name')}, {sec(q.get('duration'))} s, {st.get('width')}x{st.get('height')}, "
                          f"{(fr.get('num') or 0) / max(1, fr.get('den') or 1):.2f} fps")
             for kind in ("video", "audio"):
                 for tr in q.get(kind, []):
@@ -74,7 +74,7 @@ def state():
         lines.append(f"Playhead: {sec((es.get('playheads') or {}).get(str(es.get('active_sequence')), 0))} s")
         return "\n".join(lines)
     except Exception as e:
-        return f"(keadaan tak dapat dibaca: {e})"
+        return f"(could not read the state: {e})"
 
 
 def status(line, busy=True):
@@ -98,7 +98,7 @@ def catalog():
             eff = [x["effort"] for x in m.get("supported_reasoning_levels", []) if x.get("effort") != "ultra"]
             cat["chatgpt"].append({"id": m["slug"], "label": m.get("display_name") or m["slug"], "efforts": eff})
     except Exception as e:
-        log(f"senarai model Codex tak dapat dibaca: {e}")
+        log(f"could not read the Codex model list: {e}")
     return cat
 
 def mcp_env(): return {"ADZIM_DIR": str(DIR)}
@@ -106,12 +106,12 @@ def mcp_env(): return {"ADZIM_DIR": str(DIR)}
 
 def tool_label(name):
     t = str(name).split("__")[-1]
-    if "list" in t or "describe" in t: return "Cari arahan"
-    if "inspect" in t: return "Semak timeline"
-    if "import" in t: return "Import media"
-    if "run" in t or "batch" in t or "exec" in t: return "Edit timeline"
-    if "render" in t or "export" in t: return "Tengok hasil"
-    return "Sedang buat"
+    if "list" in t or "describe" in t: return "Finding commands"
+    if "inspect" in t: return "Checking the timeline"
+    if "import" in t: return "Importing media"
+    if "run" in t or "batch" in t or "exec" in t: return "Editing the timeline"
+    if "render" in t or "export" in t: return "Looking at the result"
+    return "Working"
 
 
 def run_claude(prompt, session, images=(), model="", effort=""):
@@ -196,13 +196,13 @@ def probe(path):
 
 def references(files, mid):
     """lines describing each reference for the prompt, and the pictures a brain can look at. Everything a brain
-    reads is copied (or drawn) into work/rujukan/<message>/, inside its own folder: the originals are never touched."""
-    out = WORK / "rujukan" / str(mid); out.mkdir(parents=True, exist_ok=True)
+    reads is copied (or drawn) into work/references/<message>/, inside its own folder: the originals are never touched."""
+    out = WORK / "references" / str(mid); out.mkdir(parents=True, exist_ok=True)
     lines, images = [], []
     for f in files:
         src = Path(f); ext = src.suffix.lower().lstrip("."); rel = lambda p: p.relative_to(WORK).as_posix()
         if not src.is_file():
-            lines.append(f"- {src.name}: fail tiada lagi ({f})"); continue
+            lines.append(f"- {src.name}: the file is gone ({f})"); continue
         big = src.stat().st_size > COPY_MAX
         if ext in IMAGE:
             dst = out / (src.stem + ".png" if ext in ("heic", "heif", "psd", "tif", "tiff") else src.name)
@@ -211,62 +211,62 @@ def references(files, mid):
             elif not big:
                 shutil.copyfile(src, dst)
             if dst.exists():
-                images.append(dst); lines.append(f"- Gambar {src.name} (asal: {f}); lihat: {rel(dst)}")
+                images.append(dst); lines.append(f"- Picture {src.name} (original: {f}); look at: {rel(dst)}")
             else:
-                lines.append(f"- Gambar {src.name} (asal: {f}), terlalu besar untuk dilihat")
+                lines.append(f"- Picture {src.name} (original: {f}), too large to look at")
         elif ext in VIDEO:
             secs, size, _ = probe(src); frames = []
             for k in range(6):   # six frames across the clip, small: enough to see its look, framing and content
                 at = secs * (k + 0.5) / 6 if secs else k
-                fr = out / f"{src.stem}-bingkai-{k + 1}.jpg"
+                fr = out / f"{src.stem}-frame-{k + 1}.jpg"
                 subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", str(fr)], capture_output=True, timeout=60)
                 if fr.exists(): frames.append(fr)
             images += frames
-            lines.append(f"- Video {src.name}: {secs:.1f} s{', ' + size if size else ''} (asal: {f}); bingkai: " + (", ".join(rel(x) for x in frames) or "tiada"))
+            lines.append(f"- Video {src.name}: {secs:.1f} s{', ' + size if size else ''} (original: {f}); frames: " + (", ".join(rel(x) for x in frames) or "none"))
         elif ext in AUDIO:
             secs, _, ch = probe(src)
-            lines.append(f"- Audio {src.name}: {secs:.1f} s{f', {ch} saluran' if ch else ''} (asal: {f}). Kamu tak boleh mendengarnya; import ke projek bila diminta.")
+            lines.append(f"- Audio {src.name}: {secs:.1f} s{f', {ch} channels' if ch else ''} (original: {f}). You cannot listen to it; import it into the project when asked.")
         elif ext in OFFICE:
             dst = out / (src.stem + ".txt")
             subprocess.run(["textutil", "-convert", "txt", str(src), "-output", str(dst)], capture_output=True)
-            lines.append(f"- Dokumen {src.name} (asal: {f})" + (f"; teks: {rel(dst)}" if dst.exists() else ""))
+            lines.append(f"- Document {src.name} (original: {f})" + (f"; text: {rel(dst)}" if dst.exists() else ""))
         elif ext in TEXT and not big:
             dst = out / src.name; shutil.copyfile(src, dst)
-            lines.append(f"- Dokumen {src.name} (asal: {f}); baca: {rel(dst)}")
+            lines.append(f"- Document {src.name} (original: {f}); read: {rel(dst)}")
         else:
-            lines.append(f"- Fail {src.name} (asal: {f})")
+            lines.append(f"- File {src.name} (original: {f})")
     # only the last 20 messages' references are kept
-    keep = sorted((WORK / "rujukan").iterdir(), key=lambda p: p.stat().st_mtime)[:-20]
+    keep = sorted((WORK / "references").iterdir(), key=lambda p: p.stat().st_mtime)[:-20]
     for old in keep: shutil.rmtree(old, ignore_errors=True)
     return lines, images
 
 
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
 def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
-    parts = [f"Keadaan sekarang:\n{state()}"]
+    parts = [f"Current state:\n{state()}"]
     if last_brain and last_brain != brain and history:
         recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else 'Adzim'}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
-        parts.append(f"(Perbualan sebelum ini, dengan otak {LABEL.get(last_brain, last_brain)}:\n{recent})")
-    parts.append("Mesej editor: " + "\n".join(m["text"] for m in msgs))
+        parts.append(f"(The conversation so far, with the {LABEL.get(last_brain, last_brain)} brain:\n{recent})")
+    parts.append("Editor's message: " + "\n".join(m["text"] for m in msgs))
     refs, images = [], []
     for m in msgs:
         if m.get("files"):
             lines, pics = references(m["files"], m["id"]); refs += lines; images += pics
     if refs:
-        parts.append("Rujukan yang editor lampirkan (untuk gaya dan isi yang mereka mahu; jangan salin bulat-bulat kecuali diminta; "
-                     "laluan 'asal' boleh diimport ke projek bila perlu):\n" + "\n".join(refs))
+        parts.append("References the editor attached (for the style and content they want; do not copy them outright unless asked; "
+                     "an 'original' path can be imported into the project when needed):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
-    status(f"Adzim berfikir ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
+    status(f"Adzim is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
     if brain == "chatgpt":
         text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
     else:
         text, sessions["claude"] = run_claude(prompt, sessions.get("claude"), images, model, effort)
-    return text.strip() or "Siap."
+    return text.strip() or "Done."
 
 
 def main():
     for tool in ("claude", "codex"):
-        if not shutil.which(tool): log(f"amaran: '{tool}' tiada dalam PATH")
+        if not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
@@ -274,7 +274,7 @@ def main():
     sessions = read_json(DIR / "sessions.json", {})
     history = read_json(DIR / "history.json", [])
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
-    log("adzim-otak mula")
+    log("adzim-otak started")
     while True:
         try:
             if not connected:
@@ -285,39 +285,39 @@ def main():
                 try: call("ui.panel.show", {"panel": "AdzimAi"})
                 except Exception: pass
                 connected, gone_since = True, None
-                log("bersambung dengan VideoKraf")
+                log("connected to VideoKraf")
             cur = call("adzim.settings") or {}
             brain, model, effort = cur.get("brain", "claude"), cur.get("model", ""), cur.get("effort", "")
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
             new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
             if any(settings.get(k) != v for k, v in new.items()):
                 settings.update(new)
-                write_json(DIR / "settings.json", settings); log(f"otak: {brain} {model or '(model lalai)'} {effort or '(effort lalai)'}")
+                write_json(DIR / "settings.json", settings); log(f"brain: {brain} {model or '(default model)'} {effort or '(default effort)'}")
             msgs = (call("adzim.inbox") or {}).get("messages") or []
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
-            if connected: log(f"terputus: {e}")
+            if connected: log(f"disconnected: {e}")
             connected = False
             gone_since = gone_since or time.time()
-            if time.time() - gone_since > 60: log("VideoKraf ditutup: adzim-otak tamat"); return
+            if time.time() - gone_since > 60: log("VideoKraf closed: adzim-otak ends"); return
             time.sleep(2); continue
         if not msgs:
             time.sleep(0.8); continue
-        texts = [m["text"] + (f" (lampiran: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
+        texts = [m["text"] + (f" (attached: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
-        log(f"mesej ({brain}): {texts[-1][:120]!r}")
+        log(f"message ({brain}): {texts[-1][:120]!r}")
         t0 = time.time()
         try:
             reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
-            reply = f"Maaf, otak {LABEL.get(brain, brain)} ada masalah: {str(e)[:200]}"
-            log(f"ralat: {e}")
+            reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
+            log(f"error: {e}")
         last_brain = brain; settings["last_brain"] = brain
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
         history = history[-200:]
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)
         try: call("adzim.reply", {"text": reply})
-        except Exception as e: log(f"jawapan tak sampai: {e}")
-        log(f"jawab dalam {time.time() - t0:.0f} s")
+        except Exception as e: log(f"the answer did not reach VideoKraf: {e}")
+        log(f"answered in {time.time() - t0:.0f} s")
 
 
 if __name__ == "__main__":

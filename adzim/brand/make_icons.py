@@ -67,7 +67,7 @@ def main():
     for app in APPS:
         (HERE / f"{app}.svg").write_text(svg(app))
         render(HERE / f"{app}.svg", HERE / f"{app}-1024.png")
-        print("ikon:", app)
+        print("icon:", app)
     # VideoKraf is this fork: its app icons replace FilmCraft's (same file names, so every reference keeps working)
     icons = ROOT / "assets" / "app-icon"
     mac, flat = HERE / "videokraf-1024.png", HERE / "videokraf-flat-1024.png"
@@ -87,7 +87,7 @@ def main():
             size(mac, iconset / f"icon_{px}x{px}@2x.png", px * 2)
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(icons / "filmcraft.icns")], check=True)
     flat_svg.unlink(); flat.unlink()
-    print("VideoKraf: ikon app dikemas kini dalam assets/app-icon")
+    print("VideoKraf: app icons updated in assets/app-icon")
 
 
 if __name__ == "__main__":

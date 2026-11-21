@@ -6,7 +6,7 @@
 //! - `adzim.inbox`   {}                 -> `{"messages": [{"id", "text", "files", "t"}]}`: the editor's messages not
 //!   yet taken (with the media they attached as references), then cleared (each one is handed out once)
 //! - `adzim.reply`   {"text"}           -> adds the assistant's answer to the chat
-//! - `adzim.status`  {"busy"?, "line"?} -> the status line under the name ("Sedang buat: …")
+//! - `adzim.status`  {"busy"?, "line"?} -> the status line under the name ("Working: …")
 //! - `adzim.history` {}                 -> the whole chat, for a brain that restarted
 //! - `adzim.settings` {"brain"?, "model"?, "effort"?, "catalog"?} -> `{"brain", "model", "effort"}`: the brain the
 //!   editor picked and its model and effort ("" = the brain's default). The brain program sends `catalog`, the models
@@ -40,7 +40,7 @@ const REF_EXTS: &[&str] = &[
     "mts", "mp3", "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff", "pdf", "txt", "md", "srt", "vtt", "docx", "pptx", "key", "pages", "fcproj",
 ];
 /// Starting points shown in an empty chat (a click puts it in the input).
-const SUGGESTIONS: &[&str] = &["Buang jeda senyap", "Tambah tajuk di awal", "Potong 5 saat pertama", "Buat sari kata"];
+const SUGGESTIONS: &[&str] = &["Remove silent pauses", "Add a title at the start", "Cut the first 5 seconds", "Make subtitles"];
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -94,11 +94,11 @@ pub struct ModelOpt {
 /// An effort level in the editor's words.
 fn effort_label(e: &str) -> &str {
     match e {
-        "low" => "Rendah",
-        "medium" => "Sederhana",
-        "high" => "Tinggi",
-        "xhigh" => "Sangat tinggi",
-        "max" => "Maksimum",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
         other => other,
     }
 }
@@ -207,7 +207,7 @@ impl Chat {
             return;
         }
         if text.is_empty() {
-            text = "Ini rujukan.".to_string();
+            text = "(references attached)".to_string();
         }
         let id = self.push(true, text, files);
         self.pending.push(id);
@@ -381,11 +381,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let head = Rect::from_min_size(block.min, vec2(width, 44.0));
     avatar(ui.painter(), pos2(head.min.x + 17.0, head.center().y), 17.0, &t);
     let (dot, words) = if chat.busy {
-        (t.accent_hover, if chat.status.is_empty() { "Sedang buat…".to_string() } else { chat.status.clone() })
+        (t.accent_hover, if chat.status.is_empty() { "Working…".to_string() } else { chat.status.clone() })
     } else if chat.brain_connected() {
-        (Color32::from_rgb(0x3f, 0xd0, 0x8a), format!("{} · Sedia", chat.brain_label()))
+        (Color32::from_rgb(0x3f, 0xd0, 0x8a), format!("{} · Ready", chat.brain_label()))
     } else {
-        (t.text_faint, "Otak AI belum bersambung".to_string())
+        (t.text_faint, "AI brain not connected".to_string())
     };
     // the brain switch: one pill, the picked half filled; right of the name, or under it when stacked
     let pill = if stacked {
@@ -399,7 +399,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let current = chat.brain_id().to_string();
     for (id, label, g) in seg {
         let r = Rect::from_min_size(pos2(x, pill.min.y + 2.0), vec2(g.size().x + 20.0, 22.0));
-        let resp = ui.interact(r, ui.scope_id().with(("adzim-brain", id)), Sense::click()).on_hover_text(format!("Otak Adzim: {label}"));
+        let resp = ui.interact(r, ui.scope_id().with(("adzim-brain", id)), Sense::click()).on_hover_text(format!("Adzim's brain: {label}"));
         let on = current == id;
         if on {
             ui.painter().rect_filled(r, 11.0, t.accent);
@@ -453,9 +453,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         avatar(ui.painter(), r.center(), 28.0, &t);
                         ui.add_space(10.0);
                     }
-                    ui.label(RichText::new("Hai, saya Adzim").font(Tokens::semibold(16.0)).color(t.text));
+                    ui.label(RichText::new("Hi, I'm Adzim").font(Tokens::semibold(16.0)).color(t.text));
                     ui.add_space(2.0);
-                    ui.label(RichText::new("Beritahu apa nak buat pada video ni,\natau lampirkan gambar, video atau audio sebagai rujukan.").font(Tokens::ui(12.0)).color(t.text_dim));
+                    ui.label(RichText::new("Tell me what to do with this video,\nor attach pictures, video or audio as references.").font(Tokens::ui(12.0)).color(t.text_dim));
                     ui.add_space(14.0);
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -514,7 +514,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 let a = 0.3 + 0.7 * ((tm * 5.0 - k as f64 * 0.8).sin().max(0.0) as f32);
                                 ui.painter().circle_filled(pos2(r.min.x + 5.0 + k as f32 * 8.0, r.center().y), 3.0, t.accent_hover.gamma_multiply(a));
                             }
-                            let s = if chat.status.is_empty() { "Sedang berfikir…" } else { chat.status.as_str() };
+                            let s = if chat.status.is_empty() { "Thinking…" } else { chat.status.as_str() };
                             ui.label(RichText::new(s).font(Tokens::ui(12.0)).color(t.text_dim));
                         });
                     });
@@ -568,7 +568,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 .text_color(t.text)
                                 .desired_rows(lines)
                                 .desired_width(edit_w)
-                                .hint_text("Tulis kepada Adzim…  (Shift+Enter baris baru)"),
+                                .hint_text("Message Adzim…  (Shift+Enter for a new line)"),
                         )
                     })
                     .inner
@@ -583,7 +583,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.add_space(4.0);
         // the toolbar: "+", the model, the effort, and send at the right; the pickers share what room there is
         ui.horizontal(|ui| {
-            let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Tambah rujukan: gambar, video, audio atau dokumen (atau seret fail ke sini)");
+            let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Add references: pictures, video, audio or documents (or drop files here)");
             if add.clicked() {
                 want_pick = true;
             }
@@ -597,13 +597,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // model
             let models = chat.models().to_vec();
             let cur = chat.model_id();
-            let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Model lalai".to_string(), |m| m.label.clone());
+            let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Default model".to_string(), |m| m.label.clone());
             let mut pick_model = None;
             egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
                 .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
                 .width(model_w)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_empty(), "Model lalai").clicked() {
+                    if ui.selectable_label(cur.is_empty(), "Default model").clicked() {
                         pick_model = Some(String::new());
                     }
                     for m in &models {
@@ -613,20 +613,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                 })
                 .response
-                .on_hover_text(format!("Model {} untuk Adzim", chat.brain_label()));
+                .on_hover_text(format!("{} model for Adzim", chat.brain_label()));
             if let Some(m) = pick_model {
                 chat.set_model(m);
             }
             // effort
             let efforts = chat.efforts();
             let cur_e = chat.effort_id();
-            let shown = if cur_e.is_empty() { "lalai".to_string() } else { effort_label(&cur_e).to_string() };
+            let shown = if cur_e.is_empty() { "default".to_string() } else { effort_label(&cur_e).to_string() };
             let mut pick_effort = None;
             egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
                 .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
                 .width(effort_w)
                 .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur_e.is_empty(), "Lalai").clicked() {
+                    if ui.selectable_label(cur_e.is_empty(), "Default").clicked() {
                         pick_effort = Some(String::new());
                     }
                     for e in &efforts {
@@ -636,14 +636,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                 })
                 .response
-                .on_hover_text("Effort: berapa dalam Adzim berfikir (lebih tinggi = lebih teliti, lebih lambat)");
+                .on_hover_text("Effort: how deeply Adzim thinks (higher = more careful, slower)");
             if let Some(e) = pick_effort {
                 let b = chat.brain_id().to_string();
                 chat.effort.insert(b, e);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
-                let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Hantar (Enter)");
+                let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Send (Enter)");
                 if s.clicked() {
                     send = true;
                 }
@@ -667,7 +667,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.rect_filled(r, 12.0, t.panel_bg.gamma_multiply(0.92));
         p.rect_stroke(r, 12.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
         icons::paint(&p, Rect::from_center_size(r.center() - vec2(0.0, 18.0), vec2(26.0, 26.0)), Icon::Plus, t.accent_hover);
-        p.text(r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Lepaskan untuk lampirkan sebagai rujukan", Tokens::semibold(13.0), t.text);
+        p.text(r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, "Drop to attach as references", Tokens::semibold(13.0), t.text);
         ui.ctx().request_repaint();
     }
 
@@ -675,10 +675,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         app.auto.add_response("adzim.input", r, "Adzim input");
     }
     if let Some(r) = &send_resp {
-        app.auto.add_response("adzim.send", r, "Hantar");
+        app.auto.add_response("adzim.send", r, "Send");
     }
     if let Some(r) = &add_resp {
-        app.auto.add_response("adzim.attach", r, "Tambah rujukan");
+        app.auto.add_response("adzim.attach", r, "Add references");
     }
     if want_pick {
         app.pick_ui(crate::native_dialogs::FileDialog::open_files(REF_EXTS), |app, paths| app.adzim.attach(paths));
