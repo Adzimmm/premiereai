@@ -17,3 +17,9 @@ the top-right corner as the AdzimKraf family mark.
   or a mix).
 - Regenerate every icon (SVG, 1024 px PNG, and VideoKraf's app icons in `assets/app-icon`):
   `python3 -I adzim/brand/make_icons.py`
+
+## VideoKraf.app
+
+`adzim/make_app.sh` builds VideoKraf (release) and installs `/Applications/VideoKraf.app`, so it shows in Spotlight,
+Launchpad and the Dock. The app holds VideoKraf, the CLI and its own copy of Adzim's brain; opening it starts both
+(`adzim/app-launcher.zsh`). Rerun the script after changing the code; `--skip-build` reuses the last build.

@@ -4,7 +4,9 @@
 set -euo pipefail
 DIR="${ADZIM_DIR:-$HOME/Library/Application Support/VideoKraf/adzim}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CLI="${VIDEOKRAF_CLI:-$HERE/../target/release/filmcraft-cli}"
+# Inside VideoKraf.app the CLI sits beside this script; in the source tree it is the release build
+CLI="${VIDEOKRAF_CLI:-$HERE/filmcraft-cli}"
+[ -x "$CLI" ] || CLI="$HERE/../target/release/filmcraft-cli"
 PORT="$(cat "$DIR/port" 2>/dev/null || echo 9877)"
 FILMCRAFT_CONTROL_TOKEN="$(cat "$DIR/token")"
 export FILMCRAFT_CONTROL_TOKEN

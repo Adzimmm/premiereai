@@ -1,0 +1,29 @@
+#!/bin/zsh
+# VideoKraf.app's main executable: starts Adzim's brain beside VideoKraf, then becomes VideoKraf (exec, so the Dock,
+# the menu bar and "Quit" all belong to this app). Installed by adzim/make_app.sh as Contents/MacOS/VideoKraf.
+# A fresh control token per start, kept only in a private file (mode 600) that the brain and its MCP server read.
+CONTENTS=${0:A:h:h}
+RES="$CONTENTS/Resources/adzim"
+DIR="${ADZIM_DIR:-$HOME/Library/Application Support/VideoKraf/adzim}"
+PORT=${VIDEOKRAF_PORT:-9877}
+
+# Apps opened from Finder or Spotlight get a bare PATH: add the places claude, codex, uv and python3 live
+path=($HOME/.local/bin /opt/homebrew/bin /usr/local/bin $HOME/.npm-global/bin $HOME/.bun/bin $path)
+export PATH
+
+mkdir -p "$DIR"; chmod 700 "$DIR"
+if nc -z 127.0.0.1 $PORT 2>/dev/null; then
+  osascript -e "display alert \"VideoKraf is already open\" message \"Port $PORT is in use. Close the other VideoKraf first.\"" >/dev/null 2>&1
+  exit 1
+fi
+print -r -- $PORT > "$DIR/port"
+TOK=$(openssl rand -hex 32)
+( umask 077; print -r -- $TOK > "$DIR/token" )
+
+pkill -f "adzim/adzim_otak.py" 2>/dev/null
+[ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
+( sleep 3; exec python3 -I "$RES/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
+
+export FILMCRAFT_CONTROL_TOKEN=$TOK
+unset TOK
+exec "$CONTENTS/MacOS/videokraf-engine" --control $PORT "$@" 2>> "$DIR/app.log"

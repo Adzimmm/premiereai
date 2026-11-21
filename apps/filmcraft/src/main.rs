@@ -432,7 +432,12 @@ fn app_creator(launch: Launch, graphics: graphics::GraphicsStart, created: Arc<A
         // Linux: the XDG portal call blocks until the user chooses, which would stop the frame
         // loop (GNOME offers to force-quit the window after about five seconds, #260). Show the
         // dialog on its own thread instead; the app keeps running and acts on the answer.
-        #[cfg(target_os = "linux")]
+        // macOS (fork-only, VideoKraf): a picker run inside the frame nests AppKit's modal loop in
+        // winit's event handler, and any repaint request from another thread meanwhile (a control
+        // client such as Adzim's brain, a background job) panics winit: "tried to handle event while
+        // another event is currently being handled". From its own thread rfd runs the panel on the
+        // main queue, outside winit's handler.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             app.hooks.run_dialog = Some(Box::new(run_dialog_off_thread));
         }
@@ -598,7 +603,7 @@ fn agent_event_loop(agent: bool) -> Option<eframe::EventLoopBuilderHook> {
 /// Show `dialog` with rfd on a worker thread and answer on the returned channel (#260). Filter
 /// names are translated here, on the UI thread (the interface language is per thread). A dialog
 /// thread that can't start or panics drops the sender: the app takes that as cancelled.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_dialog_off_thread(dialog: filmcraft_ui_egui::native_dialogs::FileDialog) -> std::sync::mpsc::Receiver<Vec<String>> {
     use filmcraft_ui_egui::native_dialogs::FileDialog;
     let t = |s: &str| filmcraft_ui_egui::i18n::t(s).to_string();
@@ -631,7 +636,15 @@ fn run_dialog_off_thread(dialog: filmcraft_ui_egui::native_dialogs::FileDialog) 
                     rfd::FileDialog::new().add_filter(&project, &project_exts).set_file_name(name).save_file().map(path).into_iter().collect()
                 }
                 FileDialog::SaveAs { filter, exts, name, .. } => {
-                    rfd::FileDialog::new().add_filter(&filter, &exts).set_file_name(name).save_file().map(path).into_iter().collect()
+                    // a full path (Quick Export, Export mode) opens the dialog in its folder, as the synchronous picker does
+                    let full = std::path::Path::new(&name);
+                    let mut d = rfd::FileDialog::new()
+                        .add_filter(&filter, &exts)
+                        .set_file_name(full.file_name().map_or(name.clone(), |f| f.to_string_lossy().into_owned()));
+                    if let Some(dir) = full.parent().filter(|d| d.is_dir()) {
+                        d = d.set_directory(dir);
+                    }
+                    d.save_file().map(path).into_iter().collect()
                 }
                 FileDialog::Folder { at } => {
                     let d = rfd::FileDialog::new();
@@ -659,7 +672,7 @@ fn run_dialog_off_thread(dialog: filmcraft_ui_egui::native_dialogs::FileDialog) 
 /// A dialog as the Linux dialog thread shows it: filter names translated (here, on the UI thread:
 /// the interface language is per thread) and every extension list turned into the
 /// case-insensitive patterns the synchronous pickers use, so `CLIP.MP4` stays visible (#262).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prepare_dialog(dialog: filmcraft_ui_egui::native_dialogs::FileDialog) -> filmcraft_ui_egui::native_dialogs::FileDialog {
     use filmcraft_ui_egui::native_dialogs::FileDialog;
     let t = |s: &str| filmcraft_ui_egui::i18n::t(s).to_string();
@@ -674,7 +687,7 @@ fn prepare_dialog(dialog: filmcraft_ui_egui::native_dialogs::FileDialog) -> film
 }
 
 /// The project dialogs' filter patterns (`EDIT.FCPROJ` included).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn project_patterns() -> Vec<String> {
     file_filters::extensions(&["fcproj"])
 }
