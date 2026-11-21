@@ -2,6 +2,7 @@
 // VideoKraf puts it on a track above the footage.
 import React from 'react';
 import {interpolate, spring, useCurrentFrame, useVideoConfig, Easing} from 'remotion';
+import {evolvePath} from '@remotion/paths';
 import '@fontsource-variable/inter';
 import '@fontsource-variable/playfair-display';
 import '@fontsource/bebas-neue';
@@ -112,4 +113,51 @@ export const Halftone: React.FC<{color?: string; size?: number; opacity?: number
   const u = useU();
   return <div style={{position: 'absolute', inset: 0, opacity, pointerEvents: 'none',
     backgroundImage: `radial-gradient(${color} 22%, transparent 24%)`, backgroundSize: `${size * u}px ${size * u}px`, ...style}} />;
+};
+
+// ---------------------------------------------------------------- explainer details (paper style)
+
+/** Faint circuit lines behind a scene, as in the editor's cip-transistor video. */
+export const CircuitBg: React.FC<{color?: string; opacity?: number; seed?: number}> = ({color = '#fff', opacity = 0.07, seed = 7}) => {
+  const {width, height} = useVideoConfig();
+  let s = seed * 7919;
+  const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  const lines = Array.from({length: 9}, () => {
+    const y = rnd() * height, x0 = rnd() * width * 0.3, run = width * (0.3 + rnd() * 0.5), d = 60 + rnd() * 120;
+    return `M${x0},${y} h${run * 0.5} l${d},${d * (rnd() > 0.5 ? 1 : -1)} h${run * 0.5}`;
+  });
+  return (
+    <svg width={width} height={height} style={{position: 'absolute', inset: 0, opacity, pointerEvents: 'none'}}>
+      {lines.map((d, i) => <path key={i} d={d} stroke={color} strokeWidth={3} fill="none" />)}
+    </svg>
+  );
+};
+
+/** A small rounded tag ("CAHAYA ULTRA UNGU"), popping in at `atSec`. */
+export const Pill: React.FC<{text: string; bg?: string; color?: string; size?: number; atSec?: number; style?: React.CSSProperties}> =
+  ({text, bg = WISER.white, color = WISER.navy, size = 34, atSec = 0, style}) => {
+  const u = useU(); const p = useSpringIn(atSec, {damping: 12, stiffness: 200, mass: 0.6});
+  return (
+    <div style={{display: 'inline-block', background: bg, color, fontFamily: FONTS.sans, fontWeight: 800, fontSize: size * u,
+                 padding: `${size * 0.3 * u}px ${size * 0.6 * u}px`, borderRadius: 999, transform: `scale(${p})`,
+                 boxShadow: `0 ${6 * u}px ${12 * u}px rgba(0,0,0,.25)`, whiteSpace: 'nowrap', ...style}}>{text}</div>
+  );
+};
+
+/** A hand-drawn arrow that draws itself (from (x1,y1) to (x2,y2) in frame pixels, bending by `bend`). */
+export const HandArrow: React.FC<{x1: number; y1: number; x2: number; y2: number; bend?: number; atSec?: number; durSec?: number;
+  color?: string; width?: number}> = ({x1, y1, x2, y2, bend = 0.25, atSec = 0, durSec = 0.5, color = '#fff', width = 7}) => {
+  const frame = useCurrentFrame(); const {fps, width: W, height: H} = useVideoConfig(); const u = useU();
+  const mx = (x1 + x2) / 2 - (y2 - y1) * bend, my = (y1 + y2) / 2 + (x2 - x1) * bend;
+  const d = `M${x1},${y1} Q${mx},${my} ${x2},${y2}`;
+  const p = interpolate(frame, [atSec * fps, (atSec + durSec) * fps], [0, 1], {extrapolateLeft: 'clamp', extrapolateRight: 'clamp', easing: Easing.out(Easing.cubic)});
+  const {strokeDasharray, strokeDashoffset} = evolvePath(p, d);
+  const ang = Math.atan2(y2 - my, x2 - mx), h = 26 * u;
+  const head = `M${x2 - h * Math.cos(ang - 0.5)},${y2 - h * Math.sin(ang - 0.5)} L${x2},${y2} L${x2 - h * Math.cos(ang + 0.5)},${y2 - h * Math.sin(ang + 0.5)}`;
+  return (
+    <svg width={W} height={H} style={{position: 'absolute', inset: 0, pointerEvents: 'none'}}>
+      <path d={d} stroke={color} strokeWidth={width * u} fill="none" strokeLinecap="round" strokeDasharray={strokeDasharray} strokeDashoffset={strokeDashoffset} />
+      {p > 0.95 && <path d={head} stroke={color} strokeWidth={width * u} fill="none" strokeLinecap="round" strokeLinejoin="round" />}
+    </svg>
+  );
 };

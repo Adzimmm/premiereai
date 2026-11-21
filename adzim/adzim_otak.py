@@ -405,6 +405,10 @@ def main():
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
     shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (Adzim-Ai-V1)
     shutil.copytree(HERE / "styles", WORK / "styles", dirs_exist_ok=True)   # the editor's styles (paper cutout, ...)
+    # Remotion's own best practices (vendored in the editor's Adzim-Ai-V1 repo), for the overlays' code
+    guide = Path(os.environ.get("ADZIM_STUDIO_REPO", Path.home() / "Developer/Adzim-Ai-V1")) / ".claude/skills/remotion-best-practices/remotion-markup"
+    if guide.is_dir():
+        shutil.copytree(guide, WORK / "remotion-guide", dirs_exist_ok=True, ignore=shutil.ignore_patterns("agents", "assets"))
     settings = read_json(DIR / "settings.json", {})
     sessions = read_json(DIR / "sessions.json", {})
     history = read_json(DIR / "history.json", [])

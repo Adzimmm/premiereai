@@ -40,6 +40,18 @@ Always in this order: brief, plan, direction, animation, preview, place, check.
    - Only `remotion`, React and `../lib` are available. Never fetch from the network. Use pictures only when the editor
      gave them, or when they come from their own asset folders (named in a style file): pass the paths in `assets` and
      load each one with `<Img src={staticFile('name.png')} />`.
+   - Make it look finished, not like a template:
+     - Every element enters on its cue with a spring (slight overshoot), and leaves cleanly.
+     - Add depth: shadows, grain, a slow push-in (scale 1 to 1.04).
+     - Use one strong focal point per moment, and keep text in the safe areas.
+     - Paper style: `TornLabel`, `Cutout`, `Pill`, `HandArrow` (draws itself), `CircuitBg`, `PaperGrain`, `Halftone`, `WISER`.
+     - More Remotion packages are installed: `@remotion/transitions` (`TransitionSeries` with slide, wipe or
+       fade between scenes inside one overlay), `@remotion/paths` (`evolvePath` for lines that draw themselves),
+       `@remotion/shapes`, `@remotion/noise` (organic wobble), `@remotion/motion-blur` (`<Trail>` for fast moves),
+       and `@remotion/layout-utils` (`fitText` so a label fits its width).
+     - Remotion's own guide is in `remotion-guide/` (REFERENCE.md, then the topic file: transitions.md,
+       motion-blur.md, text-highlights.md, timing.md, sequencing.md, light-leaks.md ...). Read the topic before
+       using it.
 6. **Preview.** Look at the returned preview stills (Read). Fix any unreadable, clipped or overlapping text before
    placing it.
 7. **Place.** Import the `.mov`, then put it on a video track ABOVE the footage at its start time. Add a track if
