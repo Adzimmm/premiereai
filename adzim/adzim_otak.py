@@ -83,6 +83,24 @@ def status(line, busy=True):
 
 
 # ---------------------------------------------------------------- the two brains
+CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]                  # claude --effort
+CLAUDE_MODELS = [("fable", "Fable 5.2"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 5.5")]   # claude --model aliases
+
+
+def catalog():
+    """the models and effort levels each brain offers, for the panel's pickers: Claude Code's from its aliases,
+    Codex's from `codex debug models` (what this login can use now; "ultra" left out: it hands work to helpers)"""
+    cat = {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
+    try:
+        r = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=30)
+        for m in json.loads(r.stdout or "{}").get("models", []):
+            if m.get("visibility") != "list": continue
+            eff = [x["effort"] for x in m.get("supported_reasoning_levels", []) if x.get("effort") != "ultra"]
+            cat["chatgpt"].append({"id": m["slug"], "label": m.get("display_name") or m["slug"], "efforts": eff})
+    except Exception as e:
+        log(f"senarai model Codex tak dapat dibaca: {e}")
+    return cat
+
 def mcp_env(): return {"ADZIM_DIR": str(DIR)}
 
 
@@ -96,10 +114,10 @@ def tool_label(name):
     return "Sedang buat"
 
 
-def run_claude(prompt, session, images=()):
+def run_claude(prompt, session, images=(), model="", effort=""):
     mcp = {"mcpServers": {"videokraf": {"command": str(HERE / "mcp-videokraf.sh"), "args": [], "env": mcp_env()}}}
     args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
-            "--model", os.environ.get("ADZIM_CLAUDE_MODEL", "opus"),
+            "--model", model or os.environ.get("ADZIM_CLAUDE_MODEL", "opus"), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
             "--allowedTools", "mcp__videokraf,Read", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
@@ -122,7 +140,7 @@ def run_claude(prompt, session, images=()):
     return text, new_session
 
 
-def run_codex(prompt, thread, images=()):
+def run_codex(prompt, thread, images=(), model="", effort=""):
     out = tempfile.NamedTemporaryFile(prefix="adzim-", suffix=".txt", delete=False).name
     cfg = ["-c", f'mcp_servers.videokraf.command="{HERE / "mcp-videokraf.sh"}"',
            "-c", f'mcp_servers.videokraf.env={{ ADZIM_DIR = "{DIR}" }}',
@@ -130,7 +148,8 @@ def run_codex(prompt, thread, images=()):
            # refused: no approvals, and a read-only sandbox for any shell command
            "-c", 'mcp_servers.videokraf.default_tools_approval_mode="approve"',
            "-c", 'approval_policy="never"']
-    if os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", os.environ["ADZIM_CODEX_MODEL"]]
+    if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
+    if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config
     pics = [a for i in images for a in ("-i", str(i))]
     base = ["codex", "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
@@ -223,7 +242,7 @@ def references(files, mid):
 
 
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
-def answer(msgs, brain, sessions, history, last_brain):
+def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     parts = [f"Keadaan sekarang:\n{state()}"]
     if last_brain and last_brain != brain and history:
         recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else 'Adzim'}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
@@ -237,11 +256,11 @@ def answer(msgs, brain, sessions, history, last_brain):
         parts.append("Rujukan yang editor lampirkan (untuk gaya dan isi yang mereka mahu; jangan salin bulat-bulat kecuali diminta; "
                      "laluan 'asal' boleh diimport ke projek bila perlu):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
-    status(f"Adzim berfikir ({LABEL[brain]})")
+    status(f"Adzim berfikir ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
     if brain == "chatgpt":
-        text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"), images)
+        text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
     else:
-        text, sessions["claude"] = run_claude(prompt, sessions.get("claude"), images)
+        text, sessions["claude"] = run_claude(prompt, sessions.get("claude"), images, model, effort)
     return text.strip() or "Siap."
 
 
@@ -259,14 +278,21 @@ def main():
     while True:
         try:
             if not connected:
-                call("adzim.settings", {"brain": settings.get("brain", "claude")})   # the choice saved last time
+                call("adzim.settings", {"catalog": catalog()})
+                for b in ("claude", "chatgpt"):   # each brain's model and effort saved last time
+                    call("adzim.settings", {"brain": b, "model": settings.get("model", {}).get(b, ""), "effort": settings.get("effort", {}).get(b, "")})
+                call("adzim.settings", {"brain": settings.get("brain", "claude")})   # the brain picked last time
                 try: call("ui.panel.show", {"panel": "AdzimAi"})
                 except Exception: pass
                 connected, gone_since = True, None
                 log("bersambung dengan VideoKraf")
-            brain = (call("adzim.settings") or {}).get("brain", "claude")
-            if brain != settings.get("brain"):
-                settings["brain"] = brain; write_json(DIR / "settings.json", settings); log(f"otak: {brain}")
+            cur = call("adzim.settings") or {}
+            brain, model, effort = cur.get("brain", "claude"), cur.get("model", ""), cur.get("effort", "")
+            picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
+            new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
+            if any(settings.get(k) != v for k, v in new.items()):
+                settings.update(new)
+                write_json(DIR / "settings.json", settings); log(f"otak: {brain} {model or '(model lalai)'} {effort or '(effort lalai)'}")
             msgs = (call("adzim.inbox") or {}).get("messages") or []
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"terputus: {e}")
@@ -281,7 +307,7 @@ def main():
         log(f"mesej ({brain}): {texts[-1][:120]!r}")
         t0 = time.time()
         try:
-            reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain)
+            reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
             reply = f"Maaf, otak {LABEL.get(brain, brain)} ada masalah: {str(e)[:200]}"
             log(f"ralat: {e}")

@@ -8,7 +8,10 @@
 //! - `adzim.reply`   {"text"}           -> adds the assistant's answer to the chat
 //! - `adzim.status`  {"busy"?, "line"?} -> the status line under the name ("Sedang buat: …")
 //! - `adzim.history` {}                 -> the whole chat, for a brain that restarted
-//! - `adzim.settings` {"brain"?}        -> `{"brain": "claude"|"chatgpt"}`: the brain the editor picked
+//! - `adzim.settings` {"brain"?, "model"?, "effort"?, "catalog"?} -> `{"brain", "model", "effort"}`: the brain the
+//!   editor picked and its model and effort ("" = the brain's default). The brain program sends `catalog`, the models
+//!   and effort levels each brain offers (`{"claude": [{"id", "label", "efforts": [...]}], "chatgpt": [...]}`), so
+//!   the lists stay current without a new VideoKraf
 //! - `adzim.attach`  {"paths": [...]}   -> references for the message being written, as "+" or a drop
 //!
 //! References: the "+" button (any media: pictures, video, sound, documents) or files dropped on the panel
@@ -74,6 +77,30 @@ pub struct Chat {
     input_focused: bool,
     /// The composer's height as last drawn: the conversation gets the rest of the panel (responsive to its size).
     composer_h: f32,
+    /// What each brain offers (from the brain program), and the editor's pick per brain ("" = its default).
+    catalog: std::collections::HashMap<String, Vec<ModelOpt>>,
+    model: std::collections::HashMap<String, String>,
+    effort: std::collections::HashMap<String, String>,
+}
+
+/// One model a brain offers, as the brain program reports it (`adzim.settings` "catalog").
+#[derive(Clone, Debug, Default)]
+pub struct ModelOpt {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+}
+
+/// An effort level in the editor's words.
+fn effort_label(e: &str) -> &str {
+    match e {
+        "low" => "Rendah",
+        "medium" => "Sederhana",
+        "high" => "Tinggi",
+        "xhigh" => "Sangat tinggi",
+        "max" => "Maksimum",
+        other => other,
+    }
 }
 
 /// The brains the panel offers: (id, label).
@@ -124,6 +151,35 @@ impl Chat {
 
     fn brain_label(&self) -> &'static str {
         BRAINS.iter().find(|(id, _)| *id == self.brain_id()).map_or("Claude", |(_, l)| *l)
+    }
+
+    fn model_id(&self) -> String {
+        self.model.get(self.brain_id()).cloned().unwrap_or_default()
+    }
+
+    fn effort_id(&self) -> String {
+        self.effort.get(self.brain_id()).cloned().unwrap_or_default()
+    }
+
+    /// The models of the brain picked now.
+    fn models(&self) -> &[ModelOpt] {
+        self.catalog.get(self.brain_id()).map_or(&[], Vec::as_slice)
+    }
+
+    /// The effort levels of the model picked now (its brain's first model while none is picked).
+    fn efforts(&self) -> Vec<String> {
+        let m = self.model_id();
+        self.models().iter().find(|o| o.id == m).or_else(|| self.models().first()).map(|o| o.efforts.clone()).unwrap_or_default()
+    }
+
+    fn set_model(&mut self, id: String) {
+        let b = self.brain_id().to_string();
+        self.model.insert(b.clone(), id);
+        // an effort the new model doesn't have goes back to the default
+        let e = self.effort_id();
+        if !e.is_empty() && !self.efforts().contains(&e) {
+            self.effort.insert(b, String::new());
+        }
     }
 
     fn brain_connected(&self) -> bool {
@@ -201,7 +257,41 @@ impl Chat {
                     }
                     self.brain = b.to_string();
                 }
-                Ok(json!({ "brain": self.brain_id() }))
+                if let Some(c) = p.get("catalog").and_then(Value::as_object) {
+                    for (brain, list) in c {
+                        let models = list
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|m| {
+                                        let id = m.get("id")?.as_str()?.to_string();
+                                        let label = m.get("label").and_then(Value::as_str).unwrap_or(&id).to_string();
+                                        let efforts = m.get("efforts").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                                        Some(ModelOpt { id, label, efforts })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.catalog.insert(brain.clone(), models);
+                    }
+                }
+                if let Some(m) = p.get("model").and_then(Value::as_str) {
+                    self.set_model(m.to_string());
+                }
+                if let Some(e) = p.get("effort").and_then(Value::as_str) {
+                    let b = self.brain_id().to_string();
+                    self.effort.insert(b, e.to_string());
+                }
+                // every brain's picks too, so the brain program saves a change made while another brain was on
+                let picks: serde_json::Map<String, Value> = BRAINS
+                    .iter()
+                    .map(|(b, _)| {
+                        let m = self.model.get(*b).cloned().unwrap_or_default();
+                        let e = self.effort.get(*b).cloned().unwrap_or_default();
+                        ((*b).to_string(), json!({ "model": m, "effort": e }))
+                    })
+                    .collect();
+                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks }))
             }
             // the same as "+" or a drop: references for the message being written (automation, tests)
             "adzim.attach" => {
@@ -388,9 +478,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                     let fill = if l.from_editor { t.accent.gamma_multiply(0.32) } else { t.control_well };
                     let radius = if l.from_editor { CornerRadius { nw: 14, ne: 4, sw: 14, se: 14 } } else { CornerRadius { nw: 4, ne: 14, sw: 14, se: 14 } };
+                    // the bubble as wide as its text (wrapped at bubble_w), never the whole row
+                    let text_w = ui.painter().layout(l.text.clone(), Tokens::ui(13.0), t.text, bubble_w).size().x.ceil() + 1.0;
+                    let want = if l.files.is_empty() { text_w } else { text_w.max(180.0) }.min(bubble_w);
                     egui::Frame::new().fill(fill).corner_radius(radius).inner_margin(Margin::symmetric(11, 8)).show(ui, |ui| {
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.set_max_width(bubble_w);
+                        // exactly `want` wide: in the right-to-left row of the editor's message it sits at the right
+                        ui.allocate_ui_with_layout(vec2(want, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_max_width(want);
                             ui.label(RichText::new(&l.text).font(Tokens::ui(13.0)).color(t.text));
                             if !l.files.is_empty() {
                                 ui.add_space(4.0);
@@ -432,8 +526,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- the composer: references, "+", the input (grows, then scrolls), send
     ui.add_space(8.0);
     let focus_stroke = if chat.input_focused { t.accent } else { t.field_border };
-    // plain Enter sends; Shift+Enter is a new line (taken before the input sees it)
-    let mut send = chat.input_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    // plain Enter sends; Shift+Enter is a new line. egui's consume_key ignores an extra Shift, so the modifiers
+    // are checked first: otherwise Shift+Enter would send too
+    let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.alt);
+    let mut send = false;
     let composer = egui::Frame::new().fill(t.field_bg).stroke(Stroke::new(1.0, focus_stroke)).corner_radius(14.0).inner_margin(Margin::symmetric(8, 7)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !chat.attachments.is_empty() {
@@ -451,47 +547,108 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             }
             ui.add_space(4.0);
         }
-        // "+" and send sit at the bottom of the input, however tall it grows
-        ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
+        // the input, the full width of the composer (it grows to INPUT_MAX_LINES, then scrolls)
+        let edit_w = ui.available_width();
+        let r = ui
+            .allocate_ui_with_layout(vec2(edit_w, INPUT_MAX_LINES as f32 * row_h + 10.0), Layout::top_down(Align::Min), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("adzim-input-scroll")
+                    .max_height(INPUT_MAX_LINES as f32 * row_h + 10.0)
+                    .max_width(edit_w)
+                    .auto_shrink([true, true])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut chat.draft)
+                                .id_salt("adzim-input")
+                                // Shift+Enter is the new line (a plain Enter is left for sending, below)
+                                .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                                .frame(egui::Frame::NONE)
+                                .font(Tokens::ui(13.0))
+                                .text_color(t.text)
+                                .desired_rows(lines)
+                                .desired_width(edit_w)
+                                .hint_text("Tulis kepada Adzim…  (Shift+Enter baris baru)"),
+                        )
+                    })
+                    .inner
+            })
+            .inner;
+        chat.input_focused = r.has_focus();
+        // the input takes only Shift+Enter (its return key), so a plain Enter is still there to take: send
+        if r.has_focus() && plain && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            send = true;
+        }
+        edit_resp = Some(r);
+        ui.add_space(4.0);
+        // the toolbar: "+", the model, the effort, and send at the right; the pickers share what room there is
+        ui.horizontal(|ui| {
             let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Tambah rujukan: gambar, video, audio atau dokumen (atau seret fail ke sini)");
             if add.clicked() {
                 want_pick = true;
             }
             add_resp = Some(add);
             let gap = ui.spacing().item_spacing.x;
-            let edit_w = (ui.available_width() - 30.0 - 2.0 * gap - 2.0).max(40.0);
-            // a fixed width for the input, so the send button always stays inside the panel
-            let r = ui
-                .allocate_ui_with_layout(vec2(edit_w, INPUT_MAX_LINES as f32 * row_h + 10.0), Layout::top_down(Align::Min), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("adzim-input-scroll")
-                        .max_height(INPUT_MAX_LINES as f32 * row_h + 10.0)
-                        .max_width(edit_w)
-                        .auto_shrink([true, true])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.add(
-                        egui::TextEdit::multiline(&mut chat.draft)
-                            .id_salt("adzim-input")
-                            .frame(egui::Frame::NONE)
-                            .font(Tokens::ui(13.0))
-                            .text_color(t.text)
-                            .desired_rows(lines)
-                            .desired_width(edit_w)
-                            .hint_text("Tulis kepada Adzim…  (Shift+Enter baris baru)"),
-                            )
-                        })
-                        .inner
+            let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
+            let compact = room < 220.0;
+            let model_w = (room * 0.56).min(170.0);
+            let effort_w = (room - model_w - gap).min(130.0).max(40.0);
+            let small = |s: &str| RichText::new(s).font(Tokens::ui(11.5)).color(t.text_dim);
+            // model
+            let models = chat.models().to_vec();
+            let cur = chat.model_id();
+            let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Model lalai".to_string(), |m| m.label.clone());
+            let mut pick_model = None;
+            egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
+                .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
+                .width(model_w)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_empty(), "Model lalai").clicked() {
+                        pick_model = Some(String::new());
+                    }
+                    for m in &models {
+                        if ui.selectable_label(cur == m.id, &m.label).clicked() {
+                            pick_model = Some(m.id.clone());
+                        }
+                    }
                 })
-                .inner;
-            chat.input_focused = r.has_focus();
-            edit_resp = Some(r);
-            let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
-            let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Hantar (Enter)");
-            if s.clicked() {
-                send = true;
+                .response
+                .on_hover_text(format!("Model {} untuk Adzim", chat.brain_label()));
+            if let Some(m) = pick_model {
+                chat.set_model(m);
             }
-            send_resp = Some(s);
+            // effort
+            let efforts = chat.efforts();
+            let cur_e = chat.effort_id();
+            let shown = if cur_e.is_empty() { "lalai".to_string() } else { effort_label(&cur_e).to_string() };
+            let mut pick_effort = None;
+            egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
+                .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
+                .width(effort_w)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(cur_e.is_empty(), "Lalai").clicked() {
+                        pick_effort = Some(String::new());
+                    }
+                    for e in &efforts {
+                        if ui.selectable_label(cur_e == *e, effort_label(e)).clicked() {
+                            pick_effort = Some(e.clone());
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Effort: berapa dalam Adzim berfikir (lebih tinggi = lebih teliti, lebih lambat)");
+            if let Some(e) = pick_effort {
+                let b = chat.brain_id().to_string();
+                chat.effort.insert(b, e);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
+                let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Hantar (Enter)");
+                if s.clicked() {
+                    send = true;
+                }
+                send_resp = Some(s);
+            });
         });
     });
     let measured = composer.response.rect.height();
