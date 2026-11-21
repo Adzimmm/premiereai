@@ -20,7 +20,15 @@
 //! References: the "+" button (any media: pictures, video, sound, documents) or files dropped on the panel
 //! (`app/input.rs` hands a drop over the panel here instead of importing it). Nothing here opens a network
 //! port of its own, so only a program holding the control token can read or answer the chat.
-//! Automation ids: `adzim.input`, `adzim.send`, `adzim.attach`, `adzim.brain.<id>`.
+//!
+//! Adzim's menu (a click on the "A" mark): the "Smooth playback (proxies)" switch. On, it turns FilmCraft's proxies on
+//! (`media.toggleProxies`) and makes a light copy of every video clip that has none (`media.createProxies`, once per
+//! clip, also for clips imported later), with the jobs' progress as a % (`jobs.list`) around the mark, in the status
+//! line and in the menu; export always uses full quality. Off, playback uses the originals again.
+//! The menu's "Transcribe (Whisper)" asks the brain program to transcribe the project's clips in the background
+//! (`adzim.settings` reports it once as `"transcribe"`); it reports its progress with `adzim.task` {"label", "pct"
+//! 0..1?, "detail"?, "done"?, "error"?} and puts the words in with `transcript.set`.
+//! Automation ids: `adzim.input`, `adzim.send`, `adzim.attach`, `adzim.brain.<id>`, `adzim.menu`, `adzim.proxy`, `adzim.transcribe`.
 
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
@@ -89,6 +97,30 @@ pub struct Chat {
     /// The usage details are open (a click on the ring); Refresh was pressed and the brain has not seen it yet.
     usage_open: bool,
     refresh: bool,
+    /// Adzim's menu is open (a click on the mark).
+    menu_open: bool,
+    /// Proxies: the jobs started here and still running, the clips already sent (each once), the last check, the
+    /// running jobs' progress (0..1), clips with a proxy / video clips, and the last refusal.
+    proxy_jobs: Vec<u64>,
+    proxy_queued: std::collections::HashSet<u64>,
+    proxy_check: f64,
+    proxy_pct: Option<f32>,
+    proxy_ready: (usize, usize),
+    proxy_error: String,
+    /// Transcribe was pressed and the brain has not seen it yet; the brain's background task (a transcript) as it reports it.
+    transcribe: bool,
+    /// The transcript's language: "auto", "ms" or "en" ("" = auto).
+    transcribe_lang: String,
+    task: Option<Task>,
+    task_note: String,
+}
+
+/// A background task of the brain program (a transcript), as it reports it with `adzim.task`.
+#[derive(Clone, Debug, Default)]
+pub struct Task {
+    pub label: String,
+    pub pct: Option<f32>,
+    pub detail: String,
 }
 
 /// One model a brain offers, as the brain program reports it (`adzim.settings` "catalog").
@@ -384,7 +416,26 @@ impl Chat {
                     .collect();
                 // a Refresh pressed in the usage details, handed to the brain program once
                 let refresh = std::mem::take(&mut self.refresh);
-                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh }))
+                // Transcribe pressed: its language ("auto", "ms", "en"), else false
+                let transcribe = if std::mem::take(&mut self.transcribe) {
+                    json!(if self.transcribe_lang.is_empty() { "auto" } else { self.transcribe_lang.as_str() })
+                } else {
+                    json!(false)
+                };
+                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe }))
+            }
+            "adzim.task" => {
+                if p.get("done").and_then(Value::as_bool).unwrap_or(false) || p.get("error").is_some() {
+                    self.task = None;
+                    self.task_note = p.get("error").or_else(|| p.get("detail")).and_then(Value::as_str).unwrap_or("").to_string();
+                } else {
+                    self.task = Some(Task {
+                        label: p.get("label").and_then(Value::as_str).unwrap_or("Working").to_string(),
+                        pct: p.get("pct").and_then(Value::as_f64).map(|f| f.clamp(0.0, 1.0) as f32),
+                        detail: p.get("detail").and_then(Value::as_str).unwrap_or("").to_string(),
+                    });
+                }
+                Ok(Value::Null)
             }
             "adzim.usage" => {
                 let Some(b) = p.get("brain").and_then(Value::as_str).filter(|b| BRAINS.iter().any(|(id, _)| id == b)) else {
@@ -409,6 +460,79 @@ impl Chat {
         self.last_contact = now();
         Some(r)
     }
+}
+
+/// Once a second (twice while proxies are made), from the app's frame (`app.rs`), panel open or not: the proxies' state, the running jobs' progress,
+/// and (switch on) proxies for clips that have none. While there is work, the app is woken each second to look again.
+pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let t = now();
+    // twice a second while proxies are being made (the % moves), else once a second
+    let every = if app.adzim.proxy_pct.is_some() { 0.5 } else { 1.0 };
+    if t - app.adzim.proxy_check < every {
+        // awake only while there is proxy work (running, or clips still without one)
+        if app.adzim.proxy_pct.is_some() || app.session.media.use_proxies() && app.adzim.proxy_ready.0 < app.adzim.proxy_ready.1 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((every - (t - app.adzim.proxy_check)).max(0.05)));
+        }
+        return;
+    }
+    app.adzim.proxy_check = t;
+    let clips: Vec<(u64, bool)> = app
+        .session
+        .project
+        .items
+        .iter()
+        .filter_map(|(id, it)| {
+            let m = it.as_media()?;
+            // file media only: generated clips (the demo project's) have nothing to make a proxy from
+            let file = matches!(m.media, filmcraft_project::MediaRef::File { .. });
+            (file && matches!(m.info.kind, filmcraft_media::MediaKind::Movie) && m.info.video.is_some()).then_some((id.0, m.proxy.is_some()))
+        })
+        .collect();
+    app.adzim.proxy_ready = (clips.iter().filter(|c| c.1).count(), clips.len());
+    // the progress of the jobs started here (one job per batch of clips)
+    let jobs = app.session.execute("jobs.list", json!({})).unwrap_or(Value::Null);
+    let (mut sum, mut alive) = (0.0, Vec::new());
+    for j in jobs.as_array().into_iter().flatten() {
+        if let Some(id) = j.get("id").and_then(Value::as_u64).filter(|id| app.adzim.proxy_jobs.contains(id)) {
+            if !j.get("finished").and_then(Value::as_bool).unwrap_or(false) {
+                sum += j.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
+                alive.push(id);
+            }
+        }
+    }
+    app.adzim.proxy_pct = (!alive.is_empty()).then(|| (sum / alive.len() as f64).clamp(0.0, 1.0) as f32);
+    app.adzim.proxy_jobs = alive;
+    // switch on: every video clip without a proxy gets one (sent once; a refusal is shown, not retried every second)
+    if app.adzim.proxy_pct.is_some() || app.session.media.use_proxies() && app.adzim.proxy_ready.0 < app.adzim.proxy_ready.1 {
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    if app.session.media.use_proxies() {
+        let todo: Vec<u64> = clips.iter().filter(|(id, has)| !has && !app.adzim.proxy_queued.contains(id)).map(|c| c.0).collect();
+        if !todo.is_empty() {
+            app.adzim.proxy_queued.extend(todo.iter().copied());
+            match app.session.execute("media.createProxies", json!({ "items": todo })) {
+                Ok(v) => {
+                    if let Some(j) = v.get("job").and_then(Value::as_u64) {
+                        app.adzim.proxy_jobs.push(j);
+                        app.adzim.proxy_pct.get_or_insert(0.0);
+                    }
+                    app.adzim.proxy_error.clear();
+                }
+                Err(e) => app.adzim.proxy_error = e.to_string(),
+            }
+        }
+    }
+}
+
+/// A switch: a pill with a knob, accent when on.
+fn switch(ui: &mut egui::Ui, on: bool, t: &Tokens) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let k = ui.ctx().animate_bool(resp.id, on);
+    let p = ui.painter();
+    p.rect_filled(r, 10.0, if on { t.accent } else { t.control_well });
+    p.rect_stroke(r, 10.0, Stroke::new(1.0, if on { t.accent } else { t.field_border }), StrokeKind::Inside);
+    p.circle_filled(pos2(r.min.x + 10.0 + k * 16.0, r.center().y), 7.0, Color32::WHITE);
+    resp
 }
 
 /// Adzim's round mark: the accent disc with an "A".
@@ -479,9 +603,32 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let stacked = width < seg_w + 190.0;
     let (block, _) = ui.allocate_exact_size(vec2(width, if stacked { 76.0 } else { 44.0 }), Sense::hover());
     let head = Rect::from_min_size(block.min, vec2(width, 44.0));
-    avatar(ui.painter(), pos2(head.min.x + 17.0, head.center().y), 17.0, &t);
+    let mark_c = pos2(head.min.x + 17.0, head.center().y);
+    avatar(ui.painter(), mark_c, 17.0, &t);
+    // proxies being made or a transcript: an arc round the mark, as far as the work has got
+    if let Some(f) = chat.task.as_ref().map(|t| t.pct.unwrap_or(0.0)).or(chat.proxy_pct) {
+        let n = (64.0 * f).ceil().max(2.0) as usize;
+        ui.painter().circle_stroke(mark_c, 20.5, Stroke::new(2.0, t.field_border));
+        let pts: Vec<Pos2> = (0..=n).map(|k| { let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * k as f32 / n as f32; mark_c + vec2(a.cos(), a.sin()) * 20.5 }).collect();
+        ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.accent_hover)));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    let mark_resp = ui.interact(Rect::from_center_size(mark_c, vec2(40.0, 40.0)), ui.scope_id().with("adzim-menu"), Sense::click()).on_hover_text("Adzim menu");
+    if mark_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let menu_opened_now = mark_resp.clicked() && !chat.menu_open;
+    if mark_resp.clicked() {
+        chat.menu_open = !chat.menu_open;
+        chat.usage_open = false;
+    }
+    app.auto.add_response("adzim.menu", &mark_resp, "Adzim menu");
     let (dot, words) = if chat.busy {
         (t.accent_hover, if chat.status.is_empty() { "Working…".to_string() } else { chat.status.clone() })
+    } else if let Some(k) = &chat.task {
+        (t.accent_hover, k.pct.map_or_else(|| k.label.clone(), |f| format!("{} · {:.0}%", k.label, f * 100.0)))
+    } else if let Some(f) = chat.proxy_pct {
+        (t.accent_hover, format!("Making proxies · {:.0}%", f * 100.0))
     } else if chat.brain_connected() {
         (Color32::from_rgb(0x3f, 0xd0, 0x8a), format!("{} · Ready", chat.brain_label()))
     } else {
@@ -635,6 +782,140 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if let Some(r) = &refresh_resp {
         app.auto.add_response("adzim.usage.refresh", r, "Refresh usage");
+    }
+    // ---- Adzim's menu: smooth playback (proxies), with the % while proxies are made
+    let mut proxy_resp = None;
+    let mut transcribe_resp = None;
+    if chat.menu_open {
+        let proxies_on = app.session.media.use_proxies();
+        let mut toggle = None;
+        let area = egui::Area::new(egui::Id::unique("adzim-menu-card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(head.min.x, head.min.y + 44.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).corner_radius(12.0).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(250.0);
+                    ui.label(RichText::new("Adzim").font(Tokens::semibold(13.0)).color(t.text));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(190.0);
+                            ui.label(RichText::new("Smooth playback (proxies)").font(Tokens::ui(12.5)).color(t.text));
+                            ui.label(RichText::new("Edits with light copies of your clips. Export always uses full quality.").font(Tokens::ui(11.0)).color(t.text_dim));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            let r = switch(ui, proxies_on, &t).on_hover_text(if proxies_on { "Turn proxies off" } else { "Turn proxies on" });
+                            if r.clicked() {
+                                toggle = Some(!proxies_on);
+                            }
+                            proxy_resp = Some(r);
+                        });
+                    });
+                    ui.add_space(8.0);
+                    let (ready, total) = chat.proxy_ready;
+                    if let Some(f) = chat.proxy_pct {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Making proxies…").font(Tokens::ui(12.0)).color(t.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{:.0}%", f * 100.0)).font(Tokens::semibold(12.0)).color(t.accent_hover));
+                            });
+                        });
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                        ui.painter().rect_filled(r, 3.0, t.control_well);
+                        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f, r.height())), 3.0, t.accent_hover);
+                        ui.label(RichText::new(format!("{ready} of {total} clips ready")).font(Tokens::ui(11.0)).color(t.text_dim));
+                    } else if total == 0 {
+                        ui.label(RichText::new("No video files in this project yet.").font(Tokens::ui(11.0)).color(t.text_dim));
+                    } else if proxies_on && ready == total {
+                        ui.label(RichText::new(format!("All {total} clips ready").to_string()).font(Tokens::ui(11.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)));
+                    } else {
+                        ui.label(RichText::new(format!("{ready} of {total} clips have proxies")).font(Tokens::ui(11.0)).color(t.text_dim));
+                    }
+                    if !chat.proxy_error.is_empty() {
+                        ui.label(RichText::new(short(&chat.proxy_error, 120)).font(Tokens::ui(11.0)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+                    }
+                    // ---- Transcribe (Whisper): in the background, by the brain program
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Transcribe (Whisper)").font(Tokens::ui(12.5)).color(t.text));
+                    ui.label(RichText::new("Writes a transcript of every clip with speech, for text-based editing and subtitles. Runs in the background.").font(Tokens::ui(11.0)).color(t.text_dim));
+                    ui.add_space(6.0);
+                    if let Some(k) = &chat.task {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}…", k.label)).font(Tokens::ui(12.0)).color(t.text));
+                            if let Some(f) = k.pct {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{:.0}%", f * 100.0)).font(Tokens::semibold(12.0)).color(t.accent_hover));
+                                });
+                            }
+                        });
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                        ui.painter().rect_filled(r, 3.0, t.control_well);
+                        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * k.pct.unwrap_or(0.0), r.height())), 3.0, t.accent_hover);
+                        if !k.detail.is_empty() {
+                            ui.label(RichText::new(&k.detail).font(Tokens::ui(11.0)).color(t.text_dim));
+                        }
+                    } else {
+                        let ready = chat.brain_connected();
+                        let mut b = None;
+                        ui.horizontal(|ui| {
+                            b = Some(
+                                ui.add_enabled(ready && !chat.transcribe, egui::Button::new(RichText::new(if chat.transcribe { "Starting…" } else { "Transcribe" }).font(Tokens::ui(12.0))).corner_radius(8.0))
+                                    .on_hover_text(if ready { "Transcribe the clips that have no transcript yet" } else { "Needs Adzim's brain to be connected" }),
+                            );
+                            // the language of the speech: auto-detect can mistake Malay for English
+                            let langs = [("auto", "Auto-detect"), ("ms", "Malay"), ("en", "English")];
+                            let cur = if chat.transcribe_lang.is_empty() { "auto" } else { chat.transcribe_lang.as_str() };
+                            let shown = langs.iter().find(|(id, _)| *id == cur).map_or("Auto-detect", |(_, l)| *l);
+                            let mut pick = None;
+                            egui::ComboBox::from_id_salt("adzim-transcribe-lang").selected_text(RichText::new(shown).font(Tokens::ui(11.5))).width(110.0).show_ui(ui, |ui| {
+                                for (id, l) in langs {
+                                    if ui.selectable_label(cur == id, l).clicked() {
+                                        pick = Some(id.to_string());
+                                    }
+                                }
+                            });
+                            if let Some(l) = pick {
+                                chat.transcribe_lang = l;
+                            }
+                        });
+                        let Some(b) = b else { return };
+                        if b.clicked() {
+                            chat.transcribe = true;
+                            chat.task_note.clear();
+                        }
+                        transcribe_resp = Some(b);
+                        if !chat.task_note.is_empty() {
+                            ui.label(RichText::new(short(&chat.task_note, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
+                        }
+                    }
+                });
+            });
+        let at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+        let outside = !menu_opened_now && at.is_some_and(|p| !area.response.rect.contains(p) && !Rect::from_center_size(mark_c, vec2(40.0, 40.0)).contains(p));
+        if outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+            chat.menu_open = false;
+        }
+        if let Some(on) = toggle {
+            match app.session.execute("media.toggleProxies", json!({ "enabled": on })) {
+                Ok(_) => {
+                    chat.proxy_error.clear();
+                    chat.proxy_check = 0.0; // look again now: clips without proxies are sent at once
+                }
+                Err(e) => chat.proxy_error = e.to_string(),
+            }
+        }
+    }
+    if let Some(r) = &proxy_resp {
+        app.auto.add_response("adzim.proxy", r, "Smooth playback (proxies)");
+    }
+    if let Some(r) = &transcribe_resp {
+        app.auto.add_response("adzim.transcribe", r, "Transcribe (Whisper)");
+    }
+    // the brain's task moves on its own: keep drawing while it runs
+    if chat.task.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
     let text_x = head.min.x + 42.0;
     let clip_r = Rect::from_min_max(pos2(text_x, head.min.y), pos2(ring_r.min.x - 8.0, head.max.y));

@@ -382,6 +382,8 @@ impl FilmcraftApp {
             self.sync_timeline_view();
             panels::metadata::follow_selection(self);
             self.handle_drops(&ctx);
+            // fork (VideoKraf): Adzim's proxies (each second, whether or not its panel is open)
+            panels::adzim_ai::proxy_tick(self, &ctx);
             self.begin_press(&ctx);
             self.latch_escape_cancel(&ctx);
             self.handle_shortcuts(&ctx);

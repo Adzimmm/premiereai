@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import json, os, shutil, socket, subprocess, sys, tempfile, time
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -299,6 +299,72 @@ def refresh_usage(brain, sessions):
     status("", busy=False)
 
 
+# ---------------------------------------------------------------- Transcribe (Whisper), from Adzim's menu
+TPS = 254016000000
+transcribing = threading.Event()
+
+
+def task(**kw):
+    try: call("adzim.task", kw)
+    except Exception: pass
+
+
+def media_items():
+    """(item id, name, path) of every video and audio clip in the project"""
+    out = []
+    def walk(n):
+        for c in n.get("children", []) or []:
+            if "children" in c: walk(c)
+            elif c.get("type") in ("Movie", "Audio"): out.append((c.get("item"), c.get("name")))
+    walk(ex("project.inspect").get("root", {}))
+    res = []
+    for item, name in out:
+        try: path = (ex("media.status", {"item": item}) or [{}])[0].get("path")
+        except Exception: path = None
+        if path and os.path.isfile(path): res.append((item, name, path))
+    return res
+
+
+def transcribe_all(language="auto"):
+    """every clip not transcribed yet (by its file and its time), one after another; progress as one %"""
+    done = read_json(DIR / "transcribed.json", {})
+    try:
+        clips = [(i, n, p) for i, n, p in media_items() if done.get(p) != os.path.getmtime(p)]
+        if not clips:
+            task(done=True, detail="Every clip already has a transcript."); return
+        log(f"transcribe {len(clips)} clip(s)")
+        ok, failed = 0, []
+        for k, (item, name, path) in enumerate(clips):
+            base = k / len(clips)
+            detail = f"{name} ({k + 1} of {len(clips)})"
+            task(label="Transcribing", pct=base, detail=detail)
+            w = subprocess.Popen(["uv", "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, language or "auto"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            result, last = None, 0.0
+            for line in w.stdout:
+                line = line.strip()
+                if line == "STAGE download": task(label="Downloading Whisper model", pct=None, detail="Once, about 1.6 GB")
+                elif line == "STAGE transcribe": task(label="Transcribing", pct=base, detail=detail)
+                elif line.startswith("PCT ") and time.time() - last > 0.4:
+                    last = time.time(); task(label="Transcribing", pct=base + float(line[4:]) / len(clips), detail=detail)
+                elif line.startswith("RESULT "): result = json.loads(line[7:])
+            w.wait()
+            if not result:
+                failed.append(name); log(f"whisper failed on {name}: {w.stderr.read()[-300:]}"); continue
+            words = [{"text": x["w"], "start": round(x["s"] * TPS), "end": round(max(x["e"], x["s"] + 0.01) * TPS), "speaker": 0} for x in result["words"]]
+            ex("transcript.set", {"item": item, "transcript": {"language": result.get("language") or "auto", "speakers": [{"name": "Speaker 1"}], "words": words}})
+            done[path] = os.path.getmtime(path); write_json(DIR / "transcribed.json", done); ok += 1
+            log(f"transcribed {name}: {len(words)} words ({result.get('language')})")
+        note = f"Transcribed {ok} clip{'s' if ok != 1 else ''}." + (f" Failed: {', '.join(failed)}." if failed else "")
+        task(done=True, detail=note)
+        try: call("adzim.reply", {"text": note, "done": False})
+        except Exception: pass
+    except Exception as e:
+        log(f"transcribe error: {e}"); task(error=f"Transcribe failed: {str(e)[:200]}")
+    finally:
+        transcribing.clear()
+
+
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
 def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     parts = [f"Current state:\n{state()}"]
@@ -357,6 +423,10 @@ def main():
                 write_json(DIR / "settings.json", settings); log(f"brain: {brain} {model or '(default model)'} {effort or '(default effort)'}")
             if cur.get("refresh"):   # Refresh in the usage details
                 refresh_usage(brain, sessions)
+            tr = cur.get("transcribe")   # Transcribe in Adzim's menu (its language), in the background
+            if tr and not transcribing.is_set():
+                transcribing.set(); task(label="Transcribing", pct=0.0, detail="Getting ready")
+                threading.Thread(target=transcribe_all, args=(tr if isinstance(tr, str) else "auto",), daemon=True).start()
             msgs = (call("adzim.inbox") or {}).get("messages") or []
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"disconnected: {e}")
