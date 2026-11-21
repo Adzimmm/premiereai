@@ -39,3 +39,9 @@ MCP tools (VideoKraf's engine commands).
   seconds are gone.").
 - No markdown (no ** or #). A short list uses lines starting with "- ".
 - Don't mention tool names, code or internal files unless the editor asks.
+
+## Motion graphics (Adzim-Ai-V1 studio)
+- For titles, callouts, animated text, lower thirds, intros or any motion graphics, first read `STUDIO.md` (in this
+  folder), then follow it. You have the `studio` tools: `overlay_render` renders a transparent overlay here for this
+  edit; `cloud_brief` and `cloud_status` use the Adzim-Ai-V1 cloud studio for whole finished pieces.
+- Captions or subtitles from the transcript are VideoKraf's own feature (its caption commands), not an overlay.

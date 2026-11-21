@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Adzim's studio: the motion-graphics tools of Adzim-Ai-V1, as an MCP server (stdio) for Adzim's brain in VideoKraf.
+
+Local (rendered on this Mac, then put on the timeline):
+  overlay_render   write a Remotion overlay (TSX) and render it as ProRes 4444 with alpha, with preview stills
+Cloud (Adzim-Ai-V1 on Claude Code cloud, delivered through Google Drive):
+  cloud_brief      send a brief to the Adzim-Ai-V1 cloud studio; its render lands in Drive
+  cloud_status     whether a brief's render is in Drive (synced to this Mac) yet, and its path
+
+Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.task).
+"""
+import datetime, glob, json, os, re, shutil, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DIR = Path(os.environ.get("ADZIM_DIR", Path.home() / "Library/Application Support/VideoKraf/adzim"))
+WORK = DIR / "work"
+OVERLAY = DIR / "overlay"                  # the Remotion workspace (seeded from adzim/overlay)
+OUT = WORK / "overlays"
+STUDIO_REPO = Path(os.environ.get("ADZIM_STUDIO_REPO", Path.home() / "Developer/Adzim-Ai-V1"))
+JOBS = DIR / "cloud_jobs.json"
+SETTINGS = DIR / "settings.json"
+
+
+def log(*a): print(*a, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- VideoKraf (progress in Adzim's menu)
+
+def vk(method, params=None):
+    try:
+        port = int((DIR / "port").read_text().strip()); token = (DIR / "token").read_text().strip()
+        with socket.create_connection(("127.0.0.1", port), 3) as s:
+            s.settimeout(10); f = s.makefile("rw", encoding="utf-8")
+            f.write(json.dumps({"id": 1, "token": token, "method": method, "params": params or {}}) + "\n"); f.flush()
+            return json.loads(f.readline() or "{}").get("result")
+    except Exception as e:
+        log("videokraf:", e)
+
+
+def task(label=None, pct=None, detail=None, done=""):
+    """Progress in Adzim's menu; task() alone clears it (with `done` as the note left behind)."""
+    vk("adzim.task", {"done": True, "detail": done} if label is None else {"label": label, "pct": pct, "detail": detail or ""})
+
+
+# ---------------------------------------------------------------- local overlays
+
+def node_env():
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", env.get("PATH", "")])
+    return env
+
+
+def ensure_workspace():
+    """The Remotion workspace in VideoKraf's data folder: the template's files, then npm install once."""
+    src = HERE / "overlay"
+    (OVERLAY / "src/overlays").mkdir(parents=True, exist_ok=True)
+    for rel in ("package.json", "src/index.ts", "src/lib.tsx"):
+        a, b = src / rel, OVERLAY / rel
+        if not b.exists() or a.read_bytes() != b.read_bytes():
+            shutil.copyfile(a, b)
+            if rel == "package.json": shutil.rmtree(OVERLAY / "node_modules", ignore_errors=True)
+    if not (OVERLAY / "node_modules/@remotion/cli").exists():
+        task("Setting up the studio", None, "Installing Remotion (first time only)")
+        # its own npm cache: the user's ~/.npm may hold root-owned files from old npm versions
+        r = subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--loglevel=error", "--cache", str(DIR / "npm-cache")],
+                           cwd=OVERLAY, env=node_env(),
+                           capture_output=True, text=True, timeout=900)
+        if r.returncode: raise RuntimeError("npm install failed: " + (r.stderr or r.stdout)[-800:])
+
+
+def comp_id(name):
+    s = re.sub(r"[^A-Za-z0-9-]+", "-", name).strip("-")[:48] or "Overlay"
+    return s if s[0].isalpha() else "O-" + s
+
+
+def overlay_render(a):
+    name, code = a.get("name") or "overlay", a.get("code") or ""
+    if "export default" not in code:
+        return err("`code` must be a TSX module whose `export default` is the overlay component")
+    dur = float(a.get("durationSec") or 3)
+    if not 0.2 <= dur <= 120: return err("durationSec must be between 0.2 and 120")
+    w, h, fps = int(a.get("width") or 1080), int(a.get("height") or 1920), float(a.get("fps") or 30)
+    cid = comp_id(name)
+    task("Making overlay", 0.0, cid)
+    try:
+        ensure_workspace()
+        (OVERLAY / f"src/overlays/{cid}.tsx").write_text(code)
+        (OVERLAY / "src/Root.tsx").write_text(
+            "// Written by Adzim's studio tool for each render.\nimport {Composition} from 'remotion';\n"
+            f"import Overlay from './overlays/{cid}';\n"
+            f"export const Root = () => <Composition id=\"{cid}\" component={{Overlay}} durationInFrames={{{max(1, round(dur * fps))}}} "
+            f"fps={{{fps:g}}} width={{{w}}} height={{{h}}} />;\n")
+        OUT.mkdir(parents=True, exist_ok=True)
+        n = 1
+        while (OUT / f"{cid}-v{n}.mov").exists(): n += 1
+        out = OUT / f"{cid}-v{n}.mov"
+        args = ["npx", "remotion", "render", "src/index.ts", cid, str(out), "--codec=prores", "--prores-profile=4444",
+                "--pixel-format=yuva444p10le", "--image-format=png", "--overwrite"]
+        p = subprocess.Popen(args, cwd=OVERLAY, env=node_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        tail = []
+        for line in p.stdout:
+            tail = (tail + [line.rstrip()])[-40:]
+            m = re.findall(r"(\d+)/(\d+)", line)
+            if m and "ender" in line:
+                d, t = map(int, m[-1])
+                if t: task("Making overlay", min(0.99, d / t), cid)
+        if p.wait() or not out.exists():
+            return err("render failed:\n" + "\n".join(l for l in tail if l.strip())[-2500:])
+        previews = stills(out, dur, w, h)
+        return ok({"file": str(out), "durationSec": dur, "width": w, "height": h, "fps": fps, "alpha": True,
+                   "previews": previews,
+                   "next": "Look at the previews (Read). Then import the file and put it on a video track ABOVE the footage at its time."})
+    finally:
+        task()
+
+
+def stills(mov, dur, w, h):
+    """Three frames over grey (the transparent parts), small, for the brain to look at."""
+    out = []
+    for i, f in enumerate((0.2, 0.55, 0.9)):
+        png = mov.with_name(f"{mov.stem}-preview{i + 1}.png")
+        raw = png.with_suffix(".rgba.png")
+        # two steps: the frame with its alpha, then over grey (one filter graph with a seek lost the overlay's frames)
+        a = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{dur * f:.3f}", "-i", str(mov), "-frames:v", "1", str(raw)],
+                           capture_output=True, env=node_env())
+        b = a.returncode or subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=0x3c3c3c:s={w}x{h}", "-i", str(raw),
+                                            "-filter_complex", "[0][1]overlay=format=auto,scale=540:-2", "-frames:v", "1", str(png)],
+                                           capture_output=True, env=node_env()).returncode
+        raw.unlink(missing_ok=True)
+        if not b and png.exists(): out.append(str(png))
+    return out
+
+
+# ---------------------------------------------------------------- cloud studio (Adzim-Ai-V1 on Claude Code cloud)
+
+def drive_root():
+    if os.environ.get("ADZIM_DRIVE_ROOT"): return Path(os.environ["ADZIM_DRIVE_ROOT"])
+    for p in sorted(glob.glob(str(Path.home() / "Library/CloudStorage/GoogleDrive-*/My Drive/claude/motion-archive/Adzim-Ai-V1"))):
+        return Path(p)
+
+
+def jobs():
+    try: return json.loads(JOBS.read_text())
+    except Exception: return {}
+
+
+def save_jobs(j):
+    JOBS.write_text(json.dumps(j, indent=1, ensure_ascii=False))
+
+
+def cloud_session():
+    """The cloud session the editor picked (an ID or URL), if any; otherwise each brief starts a new session."""
+    try: return (json.loads(SETTINGS.read_text()).get("cloud_session") or "").strip()
+    except Exception: return ""
+
+
+def cloud_brief(a):
+    brief = (a.get("brief") or "").strip()
+    if not brief: return err("`brief` is empty")
+    if not (STUDIO_REPO / ".git").exists():
+        return err(f"The Adzim-Ai-V1 studio is not on this Mac ({STUDIO_REPO}). Clone it there first.")
+    preset = a.get("preset") or "standard"; orient = a.get("orientation") or "vertical"
+    job = datetime.datetime.now().strftime("vk-%Y%m%d-%H%M%S")
+    folder = f"Renders/VideoKraf/{job}"
+    msg = (f"{brief}\n\n---\nFrom VideoKraf (Adzim). Use the motion-director skill. Preset: {preset}, orientation: {orient}"
+           + (f", duration: {a['durationSec']} s" if a.get("durationSec") else "") + ".\n"
+           f"Delivery: upload ONLY the final QC-passed MP4 with `bash scripts/drive.sh upload <file> {folder}` and verify it "
+           f"with `bash scripts/drive.sh verify <file> {folder}`. VideoKraf watches that Drive folder and puts the video on "
+           f"the editor's timeline. If Drive delivery fails, say so plainly.")
+    sess = cloud_session()
+    args = ["claude", "--cloud", sess, "-p", msg] if sess else ["claude", "--cloud", msg]
+    task("Sending brief to the cloud studio", None, job)
+    try:
+        r = subprocess.run(args, cwd=STUDIO_REPO, env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as e:
+        r = subprocess.CompletedProcess(args, 0, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "")
+    finally:
+        task()
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", (r.stdout or "") + (r.stderr or ""))
+    url = (re.findall(r"https://claude\.ai/code/\S+", text) or [sess or ""])[0].rstrip(").,")
+    if r.returncode and not url:
+        return err("could not reach the cloud studio: " + text.strip()[-600:])
+    j = jobs(); j[job] = {"brief": brief[:500], "preset": preset, "orientation": orient, "folder": folder, "session": url,
+                          "sent": time.time()}
+    save_jobs(j)
+    return ok({"job": job, "session": url, "driveFolder": folder,
+               "next": "The cloud studio works on its own (minutes). Tell the editor it was sent; check with cloud_status later."})
+
+
+def cloud_status(a):
+    j = jobs()
+    job = a.get("job") or (max(j, key=lambda k: j[k]["sent"]) if j else "")
+    if job not in j: return err("unknown job" if j else "no brief has been sent yet")
+    root = drive_root()
+    if not root: return err("Google Drive for desktop is not set up on this Mac (no My Drive/claude/motion-archive/Adzim-Ai-V1)")
+    d = root / j[job]["folder"]
+    vids = [p for p in sorted(d.glob("*")) if p.suffix.lower() in (".mp4", ".mov", ".m4v", ".webm")] if d.exists() else []
+    ready = []
+    for p in vids:
+        s1 = p.stat().st_size; time.sleep(1.0); s2 = p.stat().st_size   # still syncing while it grows
+        if s1 == s2 and s2 > 0: ready.append({"file": str(p), "sizeMB": round(s2 / 1e6, 1)})
+    mins = round((time.time() - j[job]["sent"]) / 60, 1)
+    return ok({"job": job, "minutesAgo": mins, "session": j[job].get("session"), "ready": ready,
+               "state": "ready" if ready else ("syncing" if vids else "working"),
+               "next": "Import the ready file and put it where the editor wants it." if ready else "Not in Drive yet: try again later."})
+
+
+# ---------------------------------------------------------------- MCP plumbing
+
+def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
+def err(m): return {"content": [{"type": "text", "text": str(m)}], "isError": True}
+
+
+TOOLS = [
+    {"name": "overlay_render",
+     "description": "Render a motion-graphics overlay (Remotion, React/TSX) on a TRANSPARENT frame as ProRes 4444 with "
+                    "alpha, for a video track above the footage. `code` is a full TSX module: `export default` a "
+                    "component; import helpers from '../lib' (useU, useT, useSpringIn, useOut, Words, Box, FONTS) and "
+                    "anything from 'remotion'. Returns the .mov path and preview stills (transparent parts shown grey).",
+     "inputSchema": {"type": "object", "required": ["name", "code", "durationSec"], "properties": {
+         "name": {"type": "string", "description": "short name, e.g. hook-title"},
+         "code": {"type": "string", "description": "TSX module source"},
+         "durationSec": {"type": "number"},
+         "width": {"type": "integer", "description": "the sequence's frame width (default 1080)"},
+         "height": {"type": "integer", "description": "the sequence's frame height (default 1920)"},
+         "fps": {"type": "number", "description": "the sequence's frame rate (default 30)"}}}},
+    {"name": "cloud_brief",
+     "description": "Send a motion-graphics brief to the Adzim-Ai-V1 cloud studio (Claude Code cloud, motion-director). "
+                    "It renders a finished MP4 (no alpha) and delivers it to Google Drive; VideoKraf picks it up with "
+                    "cloud_status. Use for full videos, intros, explainers or 4K pieces; for overlays on this edit use "
+                    "overlay_render. Uses the editor's Claude plan.",
+     "inputSchema": {"type": "object", "required": ["brief"], "properties": {
+         "brief": {"type": "string", "description": "the full creative brief: topic, text, style, audio, references"},
+         "preset": {"type": "string", "enum": ["draft", "standard", "high", "ultra"]},
+         "orientation": {"type": "string", "enum": ["vertical", "horizontal"]},
+         "durationSec": {"type": "number"}}}},
+    {"name": "cloud_status",
+     "description": "Whether a cloud brief's render has arrived in Google Drive on this Mac. Without `job`: the latest brief.",
+     "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}}}},
+]
+CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status}
+
+
+def main():
+    for line in sys.stdin:
+        try: m = json.loads(line)
+        except ValueError: continue
+        mid, method = m.get("id"), m.get("method", "")
+        if mid is None: continue   # notifications
+        if method == "initialize":
+            res = {"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2025-06-18"),
+                   "capabilities": {"tools": {}}, "serverInfo": {"name": "adzim-studio", "version": "1.0"}}
+        elif method == "tools/list":
+            res = {"tools": TOOLS}
+        elif method == "tools/call":
+            p = m.get("params") or {}
+            fn = CALLS.get(p.get("name"))
+            try: res = fn(p.get("arguments") or {}) if fn else err("unknown tool")
+            except Exception as e: res = err(f"{type(e).__name__}: {e}")
+        elif method == "ping":
+            res = {}
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}) + "\n")
+            sys.stdout.flush(); continue
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}, ensure_ascii=False) + "\n"); sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,52 @@
+# Adzim's studio: motion graphics (from Adzim-Ai-V1)
+
+Two ways to make motion graphics, both from the editor's Adzim-Ai-V1 studio. Pick by what the editor wants:
+
+| The editor wants | Use |
+|---|---|
+| Text, titles, callouts, lower thirds, icons or small B-roll cards ON this edit, timed to what is said | **Local overlay**: `overlay_render`, then put it on the timeline |
+| A whole finished piece: intro, explainer, ad, logo animation, a 4K or 60 fps video, many scenes | **Cloud studio**: `cloud_brief`, later `cloud_status` |
+
+When unsure, ask ONE short question. The cloud uses the editor's Claude plan and takes minutes: say so when you send.
+
+## Local overlay (the motion-director pipeline, for overlays)
+
+Always in this order: brief, plan, direction, animation, preview, place, check.
+
+1. **Brief.** Collect what to show, where on the timeline, the tone, and the language. Ask only for what blocks the work.
+2. **Plan from the speech.** Read the words with their times (`transcript.inspect`: word `start`/`end` are ticks on the
+   sequence, seconds = ticks / 254016000000). If there is no transcript yet, ask the editor to press Transcribe in
+   Adzim's menu (or run it yourself if a command exists). Put each overlay on the word it illustrates (its `cueSec`),
+   so it lands on the beat. Hold readable text at least 1.2 s and use 7 words at most per beat (vertical).
+3. **Keep clear of** the face, the subtitles, and on 9:16 the platform's UI. As fractions of the frame:
+   top 0 to 0.115, bottom 0.75 to 1, left 0 to 0.056, right 0.87 to 1. Use the safe middle-top band
+   (y 0.115 to 0.2) or the lower band (y 0.62 to 0.72) unless the frame says otherwise. Look at a frame first if you can.
+4. **Direction.** Each project gets its own look. Pick 3 to 5 colours (text contrast at least 4.5:1, a solid or
+   blurred plate behind text over busy footage), one display font and one text font (`FONTS.display` Bebas Neue,
+   `FONTS.sans` Inter, `FONTS.serif` Playfair Display), and one motion language (springs, masked reveals,
+   word-by-word on the voice). Keep it consistent across every overlay in the project.
+5. **Animation.** Use `overlay_render` with the sequence's width, height and fps. Code rules:
+   - Transparent frame: no background on `AbsoluteFill`, except for a full-frame card the editor asked for.
+   - Author in a 1080-wide space and multiply sizes by `u = useU()`.
+   - `useSpringIn(atSec)` enters, `useOut()` leaves cleanly at the end, and `Words` reveals word by word. Word
+     times are relative to the overlay's own start: overlay start = the first cue.
+   - Only `remotion`, React and `../lib` are available. Never fetch from the network, and use no images unless the
+     editor gave you one.
+6. **Preview.** Look at the returned preview stills (Read). Fix any unreadable, clipped or overlapping text before
+   placing it.
+7. **Place.** Import the `.mov`, then put it on a video track ABOVE the footage at its start time. Add a track if
+   needed, and never cover or move the editor's clips. Move the playhead to it.
+8. **Check.** Export one small frame at a moment where the overlay shows, and look at it over the real footage. One
+   short sentence to the editor when it is done.
+
+Never invent brand logos or product photos. Write numbers on screen only when the editor said them (or label them
+"illustrative").
+
+## Cloud studio (Adzim-Ai-V1 on Claude Code cloud)
+
+- `cloud_brief` sends a full brief (topic, duration, orientation, preset draft/standard/high/ultra, text, style, audio,
+  references) to the Adzim-Ai-V1 repo's motion-director in the cloud. It renders, runs QC and uploads to Google Drive
+  under `Renders/VideoKraf/<job>`.
+- Tell the editor it was sent, with the session link. When they ask (or come back later), call `cloud_status`. When it
+  is `ready`, import the file and put it where they want it.
+- Never claim the cloud finished until `cloud_status` says `ready`.

@@ -115,14 +115,16 @@ def tool_label(name):
 
 
 def run_claude(prompt, session, images=(), model="", effort=""):
-    mcp = {"mcpServers": {"videokraf": {"command": str(HERE / "mcp-videokraf.sh"), "args": [], "env": mcp_env()}}}
+    mcp = {"mcpServers": {"videokraf": {"command": str(HERE / "mcp-videokraf.sh"), "args": [], "env": mcp_env()},
+                          "studio": {"command": sys.executable, "args": ["-I", str(HERE / "studio_mcp.py")], "env": mcp_env()}}}
     args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", model or os.environ.get("ADZIM_CLAUDE_MODEL", "opus"), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            "--allowedTools", "mcp__videokraf,Read", "--disallowedTools", "mcp__videokraf__ui_screenshot",
+            "--allowedTools", "mcp__videokraf,mcp__studio,Read", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
-    p = subprocess.Popen(args, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
+    p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     text, new_session, t0, usage = None, session, time.time(), {}
     for line in p.stdout:
         try: m = json.loads(line)
@@ -177,6 +179,12 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
            # VideoKraf's own tools run without asking (the editor asked in the panel); everything else stays
            # refused: no approvals, and a read-only sandbox for any shell command
            "-c", 'mcp_servers.videokraf.default_tools_approval_mode="approve"',
+           # Adzim's studio (studio_mcp.py): overlays rendered here, and briefs to the Adzim-Ai-V1 cloud studio
+           "-c", f'mcp_servers.studio.command="{sys.executable}"',
+           "-c", f'mcp_servers.studio.args=["-I", "{HERE / "studio_mcp.py"}"]',
+           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = "{DIR}" }}',
+           "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
+           "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
            "-c", 'approval_policy="never"']
     if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
@@ -395,6 +403,7 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
+    shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (Adzim-Ai-V1)
     settings = read_json(DIR / "settings.json", {})
     sessions = read_json(DIR / "sessions.json", {})
     history = read_json(DIR / "history.json", [])

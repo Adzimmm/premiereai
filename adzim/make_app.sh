@@ -19,7 +19,11 @@ cp adzim/app-launcher.zsh $APP/Contents/MacOS/VideoKraf
 chmod 755 $APP/Contents/MacOS/VideoKraf
 cp assets/app-icon/filmcraft.icns $APP/Contents/Resources/VideoKraf.icns
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
-cp adzim/{adzim_otak.py,whisper_worker.py,ADZIM.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+# the overlay template (Remotion); its node_modules are installed on first use in VideoKraf's data folder
+mkdir -p $APP/Contents/Resources/adzim/overlay/src
+cp adzim/overlay/package.json $APP/Contents/Resources/adzim/overlay/
+cp adzim/overlay/src/{index.ts,lib.tsx,Root.tsx} $APP/Contents/Resources/adzim/overlay/src/
 
 # FilmCraft's Info.plist, as VideoKraf. The project file type stays FilmCraft's, imported rather than exported, so
 # FilmCraft.app keeps owning it if it is installed too.
