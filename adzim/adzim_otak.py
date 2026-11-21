@@ -123,21 +123,51 @@ def run_claude(prompt, session, images=(), model="", effort=""):
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     p = subprocess.Popen(args, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    text, new_session, t0 = None, session, time.time()
+    text, new_session, t0, usage = None, session, time.time(), {}
     for line in p.stdout:
         try: m = json.loads(line)
         except ValueError: continue
         new_session = m.get("session_id") or new_session
+        if m.get("type") == "rate_limit_event":
+            info = m.get("rate_limit_info") or {}
+            win = info.get("unifiedWindows") or {}
+            usage["windows"] = [{"label": {"five_hour": "5-hour", "seven_day": "7-day"}.get(k, k), "used": float(v.get("utilization") or 0),
+                                 "resets": v.get("resetsAt")} for k, v in win.items()] or \
+                               [{"label": info.get("rateLimitType", "limit"), "used": float(info.get("utilization") or 0), "resets": info.get("resetsAt")}]
         if m.get("type") == "assistant":
             for c in (m.get("message") or {}).get("content") or []:
                 if c.get("type") == "tool_use": status(f"{tool_label(c.get('name'))} (Claude)")
         if m.get("type") == "result":
             text = None if m.get("is_error") else str(m.get("result") or "")
+            u = m.get("usage") or {}; last = (u.get("iterations") or [u])[-1]
+            ctx = sum(int(last.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) + int(last.get("output_tokens") or 0)
+            limit = max([int(v.get("contextWindow") or 0) for v in (m.get("modelUsage") or {}).values()] or [0])
+            if limit: usage["context"] = {"used": ctx, "limit": limit}
         if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
     if text is None:
-        raise RuntimeError((p.stderr.read() or "Claude Code berhenti").strip()[-300:])
-    return text, new_session
+        raise RuntimeError((p.stderr.read() or "Claude Code stopped").strip()[-300:])
+    return text, new_session, usage
+
+
+def codex_usage(thread):
+    """the plan's windows and the context in use, from the newest token_count in this thread's session file"""
+    files = sorted((Path.home() / ".codex" / "sessions").glob(f"*/*/*/rollout-*{thread}.jsonl"), key=lambda f: f.stat().st_mtime)
+    if not thread or not files: return {}
+    last = None
+    for line in files[-1].read_text().splitlines():
+        try: m = json.loads(line)
+        except ValueError: continue
+        if (m.get("payload") or {}).get("type") == "token_count": last = m["payload"]
+    if not last: return {}
+    usage, rl, info = {}, last.get("rate_limits") or {}, last.get("info") or {}
+    names = {300: "5-hour", 10080: "7-day"}
+    usage["windows"] = [{"label": names.get(w.get("window_minutes"), f"{w.get('window_minutes')}-min"), "used": float(w.get("used_percent") or 0) / 100,
+                         "resets": w.get("resets_at")} for w in (rl.get("primary"), rl.get("secondary")) if w]
+    if rl.get("plan_type"): usage["plan"] = str(rl["plan_type"]).capitalize()
+    lt, limit = info.get("last_token_usage") or {}, info.get("model_context_window")
+    if limit: usage["context"] = {"used": int(lt.get("total_tokens") or 0), "limit": int(limit)}
+    return usage
 
 
 def run_codex(prompt, thread, images=(), model="", effort=""):
@@ -169,8 +199,10 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     try: text = Path(out).read_text().strip()
     finally: Path(out).unlink(missing_ok=True)
     if p.returncode != 0 and not text:
-        raise RuntimeError(err or (p.stderr.read() or "Codex berhenti").strip()[-300:])
-    return text, new_thread
+        raise RuntimeError(err or (p.stderr.read() or "Codex stopped").strip()[-300:])
+    try: usage = codex_usage(new_thread)
+    except Exception as e: usage = {}; log(f"could not read Codex usage: {e}")
+    return text, new_thread, usage
 
 
 # ---------------------------------------------------------------- references the editor attached (any media)
@@ -241,6 +273,32 @@ def references(files, mid):
     return lines, images
 
 
+# ---------------------------------------------------------------- the plan's usage, for the panel's ring
+def publish_usage(brain, usage):
+    """keep it (shown again at the next start) and show it in the panel"""
+    saved = read_json(DIR / "usage.json", {}); usage = {**usage, "updated": time.time()}; saved[brain] = usage
+    write_json(DIR / "usage.json", saved)
+    try: call("adzim.usage", {"brain": brain, **usage})
+    except Exception as e: log(f"usage not shown: {e}")
+
+
+def refresh_usage(brain, sessions):
+    """Refresh pressed: ChatGPT's limits from its newest session file (no request); Claude's from one tiny request
+    (Haiku, low effort, its own session: the conversation is not touched), the only way Claude Code reports them"""
+    log(f"refresh usage ({brain})")
+    try:
+        if brain == "chatgpt":
+            usage = codex_usage(sessions.get("chatgpt")) if sessions.get("chatgpt") else {}
+            if not usage:
+                _, _, usage = run_codex("Reply with just: ok", None, (), "", "low")
+        else:
+            _, _, usage = run_claude("Reply with just: ok", None, (), "haiku", "low")
+        if usage: publish_usage(brain, usage)
+    except Exception as e:
+        log(f"usage refresh failed: {e}")
+    status("", busy=False)
+
+
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
 def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     parts = [f"Current state:\n{state()}"]
@@ -258,9 +316,10 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     prompt = "\n\n".join(parts)
     status(f"Adzim is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
     if brain == "chatgpt":
-        text, sessions["chatgpt"] = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
+        text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
     else:
-        text, sessions["claude"] = run_claude(prompt, sessions.get("claude"), images, model, effort)
+        text, sessions["claude"], usage = run_claude(prompt, sessions.get("claude"), images, model, effort)
+    if usage: publish_usage(brain, usage)
     return text.strip() or "Done."
 
 
@@ -282,6 +341,9 @@ def main():
                 for b in ("claude", "chatgpt"):   # each brain's model and effort saved last time
                     call("adzim.settings", {"brain": b, "model": settings.get("model", {}).get(b, ""), "effort": settings.get("effort", {}).get(b, "")})
                 call("adzim.settings", {"brain": settings.get("brain", "claude")})   # the brain picked last time
+                for b, u in read_json(DIR / "usage.json", {}).items():   # the usage known from last time
+                    try: call("adzim.usage", {"brain": b, **u})
+                    except Exception: pass
                 try: call("ui.panel.show", {"panel": "AdzimAi"})
                 except Exception: pass
                 connected, gone_since = True, None
@@ -293,6 +355,8 @@ def main():
             if any(settings.get(k) != v for k, v in new.items()):
                 settings.update(new)
                 write_json(DIR / "settings.json", settings); log(f"brain: {brain} {model or '(default model)'} {effort or '(default effort)'}")
+            if cur.get("refresh"):   # Refresh in the usage details
+                refresh_usage(brain, sessions)
             msgs = (call("adzim.inbox") or {}).get("messages") or []
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"disconnected: {e}")

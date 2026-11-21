@@ -47,6 +47,8 @@ impl FilmcraftApp {
     }
 }
 
+// VideoKraf has no update check (menus.rs); kept for merges with FilmCraft
+#[allow(dead_code)]
 pub(crate) fn check(app: &mut FilmcraftApp) -> Result<Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {

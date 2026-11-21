@@ -13,6 +13,9 @@
 //!   and effort levels each brain offers (`{"claude": [{"id", "label", "efforts": [...]}], "chatgpt": [...]}`), so
 //!   the lists stay current without a new VideoKraf
 //! - `adzim.attach`  {"paths": [...]}   -> references for the message being written, as "+" or a drop
+//! - `adzim.usage`   {"brain", "windows": [{"label", "used" 0..1, "resets" epoch s}], "context": {"used", "limit"},
+//!   "plan"?, "updated"?} -> the brain's plan usage, drawn as the small ring in the header (the fullest window);
+//!   a click on the ring opens the details with a Refresh button, which `adzim.settings` reports once as `"refresh"`
 //!
 //! References: the "+" button (any media: pictures, video, sound, documents) or files dropped on the panel
 //! (`app/input.rs` hands a drop over the panel here instead of importing it). Nothing here opens a network
@@ -81,6 +84,11 @@ pub struct Chat {
     catalog: std::collections::HashMap<String, Vec<ModelOpt>>,
     model: std::collections::HashMap<String, String>,
     effort: std::collections::HashMap<String, String>,
+    /// Each brain's plan usage (the header's ring).
+    usage: std::collections::HashMap<String, Usage>,
+    /// The usage details are open (a click on the ring); Refresh was pressed and the brain has not seen it yet.
+    usage_open: bool,
+    refresh: bool,
 }
 
 /// One model a brain offers, as the brain program reports it (`adzim.settings` "catalog").
@@ -89,6 +97,89 @@ pub struct ModelOpt {
     pub id: String,
     pub label: String,
     pub efforts: Vec<String>,
+}
+
+/// One usage window of a brain's plan (a 5-hour or 7-day limit): how much is used and when it resets.
+#[derive(Clone, Debug, Default)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used: f32,
+    pub resets: Option<f64>,
+}
+
+/// A brain's plan usage as the brain program last reported it (`adzim.usage`).
+#[derive(Clone, Debug, Default)]
+pub struct Usage {
+    pub windows: Vec<UsageWindow>,
+    pub ctx_used: u64,
+    pub ctx_limit: u64,
+    pub plan: String,
+    pub updated: f64,
+}
+
+impl Usage {
+    fn from_json(p: &Value) -> Self {
+        let windows = p
+            .get("windows")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|w| UsageWindow {
+                        label: w.get("label").and_then(Value::as_str).unwrap_or("limit").to_string(),
+                        used: w.get("used").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32,
+                        resets: w.get("resets").and_then(Value::as_f64),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ctx = p.get("context");
+        Usage {
+            windows,
+            ctx_used: ctx.and_then(|c| c.get("used")).and_then(Value::as_u64).unwrap_or(0),
+            ctx_limit: ctx.and_then(|c| c.get("limit")).and_then(Value::as_u64).unwrap_or(0),
+            plan: p.get("plan").and_then(Value::as_str).unwrap_or("").to_string(),
+            updated: p.get("updated").and_then(Value::as_f64).unwrap_or_else(now),
+        }
+    }
+
+    /// What the ring shows: the fullest plan window (the one that will stop work first), else the context in use.
+    fn fraction(&self) -> Option<f32> {
+        if let Some(w) = self.windows.iter().map(|w| w.used).reduce(f32::max) {
+            return Some(w);
+        }
+        (self.ctx_limit > 0).then(|| (self.ctx_used as f32 / self.ctx_limit as f32).clamp(0.0, 1.0))
+    }
+}
+
+/// "in 3 h 20 min", "in 2 d 4 h" from now to `at` (epoch seconds).
+fn until(at: f64) -> String {
+    let s = (at - now()).max(0.0) as u64;
+    let (d, h, m) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
+    if d > 0 { format!("in {d} d {h} h") } else if h > 0 { format!("in {h} h {m} min") } else { format!("in {m} min") }
+}
+
+/// 31k, 1.2M tokens.
+fn tokens(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() }
+}
+
+/// The usage ring's colour: calm, then a warning, then red as the limit nears.
+fn usage_colour(f: f32) -> Color32 {
+    if f >= 0.85 { Color32::from_rgb(0xff, 0x4d, 0x5e) } else if f >= 0.6 { Color32::from_rgb(0xff, 0xb3, 0x40) } else { Color32::from_rgb(0x3f, 0xd0, 0x8a) }
+}
+
+/// The small ring: a track and the used part drawn clockwise from the top.
+fn ring(p: &egui::Painter, c: Pos2, r: f32, f: Option<f32>, t: &Tokens) {
+    p.circle_stroke(c, r, Stroke::new(2.5, t.field_border));
+    let Some(f) = f.filter(|f| *f > 0.0) else { return };
+    let n = (48.0 * f).ceil().max(2.0) as usize;
+    let pts: Vec<Pos2> = (0..=n)
+        .map(|k| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * k as f32 / n as f32;
+            c + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(2.5, usage_colour(f))));
 }
 
 /// An effort level in the editor's words.
@@ -291,7 +382,16 @@ impl Chat {
                         ((*b).to_string(), json!({ "model": m, "effort": e }))
                     })
                     .collect();
-                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks }))
+                // a Refresh pressed in the usage details, handed to the brain program once
+                let refresh = std::mem::take(&mut self.refresh);
+                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh }))
+            }
+            "adzim.usage" => {
+                let Some(b) = p.get("brain").and_then(Value::as_str).filter(|b| BRAINS.iter().any(|(id, _)| id == b)) else {
+                    return Some(Err("adzim.usage needs `brain` (claude, chatgpt)".to_string()));
+                };
+                self.usage.insert(b.to_string(), Usage::from_json(p));
+                Ok(Value::Null)
             }
             // the same as "+" or a drop: references for the message being written (automation, tests)
             "adzim.attach" => {
@@ -413,8 +513,131 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         x = r.max.x;
     }
+    // the plan's usage: a small ring and its %, left of the switch (at the right of the name row when stacked)
+    let usage = chat.usage.get(chat.brain_id()).cloned();
+    let frac = usage.as_ref().and_then(Usage::fraction);
+    let pct = frac.map_or("–".to_string(), |f| format!("{:.0}%", f * 100.0));
+    let pg = ui.painter().layout_no_wrap(pct, Tokens::semibold(11.0), frac.map_or(t.text_faint, usage_colour));
+    let ring_w = 16.0 + 4.0 + pg.size().x;
+    let ring_right = if stacked { head.max.x } else { pill.min.x - 10.0 };
+    let ring_r = Rect::from_min_size(pos2(ring_right - ring_w, head.center().y - 9.0), vec2(ring_w, 18.0));
+    ring(ui.painter(), pos2(ring_r.min.x + 8.0, ring_r.center().y), 7.0, frac, &t);
+    ui.painter().galley(pos2(ring_r.min.x + 20.0, ring_r.center().y - pg.size().y / 2.0), pg, t.text);
+    let brain_name = chat.brain_label();
+    let ring_resp = ui.interact(ring_r.expand(3.0), ui.scope_id().with("adzim-usage"), Sense::click());
+    if ring_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let opened_now = ring_resp.clicked() && !chat.usage_open;
+    if ring_resp.clicked() {
+        chat.usage_open = !chat.usage_open;
+    }
+    app.auto.add_response("adzim.usage", &ring_resp, "Usage");
+    // the hover details, while the card is closed
+    if !chat.usage_open { ring_resp.on_hover_ui(|ui| {
+        ui.label(RichText::new(format!("{brain_name} usage")).font(Tokens::semibold(12.5)));
+        match &usage {
+            None => {
+                ui.label(format!("Shows after the first message with {brain_name}."));
+            }
+            Some(u) => {
+                for w in &u.windows {
+                    let reset = w.resets.map_or(String::new(), |r| format!(" · resets {}", until(r)));
+                    ui.label(RichText::new(format!("{} limit: {:.0}% used{reset}", w.label, w.used * 100.0)).color(usage_colour(w.used)));
+                }
+                if u.ctx_limit > 0 {
+                    ui.label(format!("Context: {} of {} tokens", tokens(u.ctx_used), tokens(u.ctx_limit)));
+                }
+                if !u.plan.is_empty() {
+                    ui.label(format!("Plan: {}", u.plan));
+                }
+                let ago = ((now() - u.updated).max(0.0) / 60.0).round() as u64;
+                ui.label(RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") }).color(t.text_faint));
+            }
+        }
+        ui.label(RichText::new("Click for details").color(t.text_faint));
+    }); }
+    // the details: a card under the ring with a bar per limit, the context, the plan and Refresh
+    let mut refresh_resp = None;
+    if chat.usage_open {
+        let area = egui::Area::new(egui::Id::unique("adzim-usage-card"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2((ring_r.max.x - 250.0).max(rect.min.x + 6.0), ring_r.max.y + 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).corner_radius(12.0).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(236.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{brain_name} usage")).font(Tokens::semibold(13.0)).color(t.text));
+                        if let Some(plan) = usage.as_ref().map(|u| u.plan.clone()).filter(|p| !p.is_empty()) {
+                            ui.label(RichText::new(plan).font(Tokens::ui(11.0)).color(t.text_dim));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    // one bar: its label and %, the bar, and a line under it
+                    let bar = |ui: &mut egui::Ui, label: &str, f: f32, note: String, colour: Color32| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).font(Tokens::ui(12.0)).color(t.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{:.0}%", f * 100.0)).font(Tokens::semibold(12.0)).color(colour));
+                            });
+                        });
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                        ui.painter().rect_filled(r, 3.0, t.control_well);
+                        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f.clamp(0.0, 1.0), r.height())), 3.0, colour);
+                        ui.label(RichText::new(note).font(Tokens::ui(11.0)).color(t.text_dim));
+                        ui.add_space(6.0);
+                    };
+                    match &usage {
+                        None => {
+                            ui.label(RichText::new(format!("Shows after the first message with {brain_name}, or press Refresh.")).font(Tokens::ui(12.0)).color(t.text_dim));
+                            ui.add_space(6.0);
+                        }
+                        Some(u) => {
+                            for w in &u.windows {
+                                let note = w.resets.map_or(String::new(), |r| format!("Resets {}", until(r)));
+                                bar(ui, &format!("{} limit", w.label), w.used, note, usage_colour(w.used));
+                            }
+                            if u.ctx_limit > 0 {
+                                let f = u.ctx_used as f32 / u.ctx_limit as f32;
+                                bar(ui, "Context", f, format!("{} of {} tokens", tokens(u.ctx_used), tokens(u.ctx_limit)), t.accent_hover);
+                            }
+                            let ago = ((now() - u.updated).max(0.0) / 60.0).round() as u64;
+                            ui.label(RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") }).font(Tokens::ui(11.0)).color(t.text_faint));
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let waiting = chat.refresh || chat.busy;
+                        let b = ui.add_enabled(!waiting, egui::Button::new(RichText::new(if waiting { "Refreshing…" } else { "Refresh" }).font(Tokens::ui(12.0))).corner_radius(8.0));
+                        let tip = if chat.brain_id() == "claude" { "Asks Claude for its current limits (one tiny request)" } else { "Reads ChatGPT's current limits (no request)" };
+                        let b = b.on_hover_text(tip);
+                        let pressed = b.clicked();
+                        refresh_resp = Some(b);
+                        if pressed {
+                            chat.refresh = true;
+                            chat.busy = true;
+                            chat.status = "Refreshing usage…".to_string();
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Close").font(Tokens::ui(12.0))).frame(false)).clicked() {
+                                chat.usage_open = false;
+                            }
+                        });
+                    });
+                });
+            });
+        // a click elsewhere (by where it was, never the click that opened it), or Escape, closes it
+        let at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+        let outside = !opened_now && at.is_some_and(|p| !area.response.rect.contains(p) && !ring_r.expand(3.0).contains(p));
+        if outside || ui.input(|i| i.key_pressed(Key::Escape)) {
+            chat.usage_open = false;
+        }
+    }
+    if let Some(r) = &refresh_resp {
+        app.auto.add_response("adzim.usage.refresh", r, "Refresh usage");
+    }
     let text_x = head.min.x + 42.0;
-    let clip_r = Rect::from_min_max(pos2(text_x, head.min.y), pos2(if stacked { head.max.x } else { pill.min.x - 8.0 }, head.max.y));
+    let clip_r = Rect::from_min_max(pos2(text_x, head.min.y), pos2(ring_r.min.x - 8.0, head.max.y));
     let pc = ui.painter().with_clip_rect(clip_r);
     pc.text(pos2(text_x, head.center().y - 8.0), Align2::LEFT_CENTER, "Adzim", Tokens::semibold(14.5), t.text);
     pc.circle_filled(pos2(text_x + 4.0, head.center().y + 9.0), 3.5, dot);
