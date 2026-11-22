@@ -1,11 +1,11 @@
-# Prompt: VideoKraf + Adzim on Windows (ChatGPT only)
+# Prompt: VideoKraf + ChatGPT on Windows
 
 Paste everything below the line into Codex or Claude Code on the Windows PC, in a folder such as
 `%USERPROFILE%\Developer`. Put `filmcraft-adzim.bundle` in that same folder first.
 
 ---
 
-You are setting up **VideoKraf with Adzim** on this Windows PC. It already works on my Mac, and you are making the
+You are setting up **VideoKraf with its ChatGPT panel** on this Windows PC. It already works on my Mac, and you are making the
 Windows version. Work step by step. Check that each step really works before moving on, and never say "done"
 without having checked. Ask me only when you are truly blocked. Explain to me in Malay what you did and what is
 left. Everything inside the app (interface, logs, docs) stays in English.
@@ -18,6 +18,8 @@ left. Everything inside the app (interface, logs, docs) stays in English.
 - **Adzim** is the AI chat panel inside VideoKraf (`crates/ui-egui/src/panels/adzim_ai.rs`). The panel has no AI of
   its own. A separate "brain" program (`adzim/adzim_otak.py`) talks to VideoKraf over its local control channel
   (`--control PORT`, `127.0.0.1` only, with a fresh 64-hex token on every start).
+- **On Windows the assistant is called "ChatGPT", not "Adzim".** The UI stays exactly like mine (same layout, look,
+  colours, menu and features); only the name changes. See step 4b.
 - **This Windows version uses ChatGPT only:** the **Codex CLI** (`codex exec`) on my own ChatGPT sign-in, with
   **no API keys**. There is no Claude brain on Windows.
 - **No Adzim-Ai-V1:** that is my separate cloud studio. Leave out everything that depends on it:
@@ -79,6 +81,26 @@ without changing behaviour. Upstream FilmCraft builds on Windows; its packaging 
   - the `videokraf` and `studio` MCP servers with `default_tools_approval_mode="approve"`
   - `tool_timeout_sec` long enough for renders
 - Read Codex usage from `%USERPROFILE%\.codex\sessions`.
+
+## 4b. Name the assistant "ChatGPT" (same UI as mine)
+
+- Add ONE setting for the assistant's display name, for example `ASSISTANT_NAME` in `adzim_ai.rs`: "ChatGPT" on
+  Windows, "Adzim" on macOS (`cfg!(target_os = "windows")`). The brain gets the same name from the
+  `ADZIM_ASSISTANT_NAME` environment variable, which the launcher sets. Never hard-code the name in more places.
+- Wherever the user sees the name, show "ChatGPT":
+  - the dock panel's title (`PanelKind::AdzimAi` in `dock.rs`);
+  - the header and status text;
+  - the avatar letter ("C" instead of "A");
+  - the welcome text and suggestions;
+  - the menu, tooltips and automation labels;
+  - the brain's system messages ("Sorry, ChatGPT ran into a problem: …", "Transcribed N clips.").
+- Instructions: `ADZIM.md` must say "You are **ChatGPT**, the AI assistant inside VideoKraf", with the same rules
+  (bilingual replies, how to work, references, motion graphics). `STUDIO.md` says "ChatGPT" wherever it says
+  "Adzim".
+- Keep internal names as they are, so the code stays shared with the Mac: `adzim.*` control methods, file and
+  module names, `ADZIM_DIR`, and the `%APPDATA%\VideoKraf\adzim` folder. The user never sees these.
+- Leave out the Claude/ChatGPT brain switch (there is one brain), but keep the model and effort pickers, the usage
+  ring and the logo menu exactly as they are.
 
 ## 5. Port the macOS-only parts (keep the Mac versions working: choose by platform)
 
@@ -148,7 +170,9 @@ without changing behaviour. Upstream FilmCraft builds on Windows; its packaging 
 
 Do these checks on a separate test instance: port 9878, `FILMCRAFT_DATA_DIR` and `ADZIM_DIR` in a temp folder.
 
-1. VideoKraf opens from the Start Menu. The Adzim panel shows only ChatGPT and says it is connected.
+1. VideoKraf opens from the Start Menu. The panel is titled "ChatGPT", looks exactly like the Mac's Adzim panel,
+   and says it is connected. "Adzim" appears nowhere the user can see (check the panel, its menu, tooltips and
+   replies), and the Mac build still says "Adzim".
 2. "Import <a short talking clip> and make a new sequence from it": the clip lands on the timeline.
 3. The usage ring shows Codex numbers.
 4. Proxy switch: the % rises to "All N clips ready".
@@ -166,4 +190,6 @@ Do these checks on a separate test instance: port 9878, `FILMCRAFT_DATA_DIR` and
 - The control channel stays on `127.0.0.1`, with the token in a private file.
 - The brain gets no shell tools. Codex keeps `-s read-only` and `--ignore-user-config`.
 - Never commit tokens, `.env` files, `node_modules` or build output.
+- "ChatGPT" is OpenAI's trademark; this is my personal build. Do not add OpenAI's logo; the avatar is a plain
+  letter.
 - Do not change how the Mac version works. If a shared file must change, keep the macOS path working.
