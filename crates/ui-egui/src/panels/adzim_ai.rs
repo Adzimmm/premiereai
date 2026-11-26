@@ -782,6 +782,9 @@ fn start_update(u: &mut Update) {
             cmd.stdout(log).stderr(l2);
         }
     }
+    // its own process group: the build goes on if VideoKraf is closed meanwhile
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     match cmd.spawn() {
         Ok(_) => {
             u.running = Some(now());
@@ -797,7 +800,12 @@ fn restart(ctx: &egui::Context) {
     let Some(app) = bundle() else { return };
     let pid = std::process::id();
     let sh = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; sleep 1; open \"$0\"");
-    let _ = std::process::Command::new("/bin/zsh").arg("-c").arg(sh).arg(app).stdin(std::process::Stdio::null()).spawn();
+    let mut cmd = std::process::Command::new("/bin/zsh");
+    cmd.arg("-c").arg(sh).arg(app).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // its own process group: VideoKraf's own end takes its group with it
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let _ = cmd.spawn();
     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 }
 
