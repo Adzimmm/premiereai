@@ -113,6 +113,60 @@ pub struct Chat {
     transcribe_lang: String,
     task: Option<Task>,
     task_note: String,
+    /// Lite mode (the menu's Standard | Lite), as kept in `<data>/adzim/lite.json`; None = not read yet.
+    lite: Option<bool>,
+    /// The playback settings Standard goes back to (saved when Lite was turned on).
+    lite_saved: Option<LiteSaved>,
+    /// This build and the fork's newer commits (see [`update_tick`]).
+    pub update: Update,
+}
+
+/// The playback settings before Lite: both monitors' Playback / Paused Resolution and High Quality Playback, and proxies.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct LiteSaved {
+    program: (crate::state::PlaybackRes, crate::state::PlaybackRes, bool),
+    source: (crate::state::PlaybackRes, crate::state::PlaybackRes, bool),
+    proxies: bool,
+}
+
+/// This build (`Contents/Resources/adzim/build.json`, written by `adzim/make_app.sh`): its version, the fork's commit
+/// it was built from, and where the fork is.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Build {
+    pub version: String,
+    pub commit: String,
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub built: String,
+}
+
+/// Auto-update: every 10 minutes the fork (`repo`, `branch`) is asked for commits newer than this build; Update builds
+/// and installs the new VideoKraf.app in the background (`adzim/update.sh`), then asks the editor to restart.
+#[derive(Debug, Default)]
+pub struct Update {
+    pub build: Option<Build>,
+    read: bool,
+    checked: f64,
+    rx: Option<std::sync::mpsc::Receiver<Option<Newer>>>,
+    /// Newer commits in the fork than this build.
+    pub newer: Option<Newer>,
+    /// The update is building (the time it started); its status line; it finished (installed); it failed.
+    running: Option<f64>,
+    status: String,
+    pub done: bool,
+    error: String,
+    status_check: f64,
+    /// The editor closed the banner for this commit.
+    dismissed: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Newer {
+    pub head: String,
+    pub count: usize,
+    pub subject: String,
 }
 
 /// A background task of the brain program (a transcript), as it reports it with `adzim.task`.
@@ -422,7 +476,7 @@ impl Chat {
                 } else {
                     json!(false)
                 };
-                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe }))
+                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe, "lite": self.lite == Some(true), "version": self.update.build.as_ref().map(|b| b.label()) }))
             }
             "adzim.task" => {
                 if p.get("done").and_then(Value::as_bool).unwrap_or(false) || p.get("error").is_some() {
@@ -465,6 +519,10 @@ impl Chat {
 /// Once a second (twice while proxies are made), from the app's frame (`app.rs`), panel open or not: the proxies' state, the running jobs' progress,
 /// and (switch on) proxies for clips that have none. While there is work, the app is woken each second to look again.
 pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    if app.adzim.lite.is_none() {
+        load_lite(app);
+    }
+    update_tick(app, ctx);
     let t = now();
     // twice a second while proxies are being made (the % moves), else once a second
     let every = if app.adzim.proxy_pct.is_some() { 0.5 } else { 1.0 };
@@ -485,7 +543,9 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
             let m = it.as_media()?;
             // file media only: generated clips (the demo project's) have nothing to make a proxy from
             let file = matches!(m.media, filmcraft_project::MediaRef::File { .. });
-            (file && matches!(m.info.kind, filmcraft_media::MediaKind::Movie) && m.info.video.is_some()).then_some((id.0, m.proxy.is_some()))
+            // and never a clip with alpha (an overlay): the proxies are ProRes 422, so it would turn black
+            let alpha = m.info.video.as_ref().is_some_and(|v| v.has_alpha);
+            (file && !alpha && matches!(m.info.kind, filmcraft_media::MediaKind::Movie) && m.info.video.is_some()).then_some((id.0, m.proxy.is_some()))
         })
         .collect();
     app.adzim.proxy_ready = (clips.iter().filter(|c| c.1).count(), clips.len());
@@ -525,6 +585,282 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
 }
 
 /// A switch: a pill with a knob, accent when on.
+// ---- Lite mode (Standard | Lite in Adzim's menu): for a Mac with little memory. Lite plays at ¼ resolution (½ when
+// paused), without High Quality Playback, from proxies (light copies made of every video clip). Export is never
+// touched: it always reads the originals at full resolution. Standard puts back the settings Lite replaced.
+
+/// VideoKraf's Adzim folder (`~/Library/Application Support/VideoKraf/adzim`).
+fn adzim_dir() -> Option<std::path::PathBuf> {
+    filmcraft_engine::autosave::default_data_dir().map(|d| d.join("adzim"))
+}
+
+fn lite_values(app: &mut FilmcraftApp) {
+    use crate::state::PlaybackRes;
+    for v in [&mut app.ui.program, &mut app.ui.source] {
+        v.res = PlaybackRes::Quarter;
+        v.paused_res = PlaybackRes::Half;
+        v.high_quality = false;
+    }
+}
+
+fn save_lite(chat: &Chat) {
+    if let Some(d) = adzim_dir() {
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join("lite.json"), json!({ "lite": chat.lite == Some(true), "saved": chat.lite_saved }).to_string());
+    }
+}
+
+/// Read Lite from its file once, and play lite again when it was on.
+fn load_lite(app: &mut FilmcraftApp) {
+    let v: Value = adzim_dir().and_then(|d| std::fs::read_to_string(d.join("lite.json")).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let on = v["lite"].as_bool().unwrap_or(false);
+    app.adzim.lite = Some(on);
+    app.adzim.lite_saved = serde_json::from_value(v["saved"].clone()).ok();
+    if on {
+        lite_values(app);
+        if !app.session.media.use_proxies() {
+            let _ = app.session.execute("media.toggleProxies", json!({ "enabled": true }));
+        }
+    }
+}
+
+pub fn lite(app: &FilmcraftApp) -> bool {
+    app.adzim.lite == Some(true)
+}
+
+/// Turn Lite on or off (the menu, or `adzim.lite` {"on"} on the control channel).
+pub fn set_lite(app: &mut FilmcraftApp, on: bool) {
+    if app.adzim.lite.is_none() {
+        load_lite(app);
+    }
+    if lite(app) == on {
+        return;
+    }
+    if on {
+        let (p, s) = (&app.ui.program, &app.ui.source);
+        app.adzim.lite_saved = Some(LiteSaved {
+            program: (p.res, p.paused_res, p.high_quality),
+            source: (s.res, s.paused_res, s.high_quality),
+            proxies: app.session.media.use_proxies(),
+        });
+        lite_values(app);
+    } else {
+        let d = crate::state::MonitorView::default();
+        let saved = app.adzim.lite_saved.take().unwrap_or(LiteSaved {
+            program: (d.res, d.paused_res, d.high_quality),
+            source: (d.res, d.paused_res, d.high_quality),
+            proxies: false,
+        });
+        for (v, (res, paused, hq)) in [(&mut app.ui.program, saved.program), (&mut app.ui.source, saved.source)] {
+            v.res = res;
+            v.paused_res = paused;
+            v.high_quality = hq;
+        }
+        app.adzim.lite_saved = Some(saved);
+    }
+    let proxies = if on { true } else { app.adzim.lite_saved.as_ref().is_some_and(|x| x.proxies) };
+    if !on {
+        app.adzim.lite_saved = None;
+    }
+    match app.session.execute("media.toggleProxies", json!({ "enabled": proxies })) {
+        Ok(_) => app.adzim.proxy_error.clear(),
+        Err(e) => app.adzim.proxy_error = e.to_string(),
+    }
+    app.adzim.proxy_check = 0.0;
+    app.adzim.lite = Some(on);
+    save_lite(&app.adzim);
+}
+
+// ---- Version and auto-update (from the fork on this Mac)
+
+fn read_build() -> Option<Build> {
+    let exe = std::env::current_exe().ok()?;
+    let f = exe.parent()?.parent()?.join("Resources/adzim/build.json");
+    serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()
+}
+
+/// The app bundle this runs from (`…/VideoKraf.app`).
+fn bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")).map(|p| p.to_path_buf())
+}
+
+impl Build {
+    /// "0.20.1 · 1a2b3c4"
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.version, &self.commit[..self.commit.len().min(7)])
+    }
+}
+
+fn check_newer(b: Build) -> Option<Newer> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/git")
+            .arg("-C")
+            .arg(&b.repo)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let branch = if b.branch.is_empty() { "HEAD" } else { b.branch.as_str() };
+    let head = git(&["rev-parse", branch])?;
+    if head == b.commit {
+        return None;
+    }
+    let count = git(&["rev-list", "--count", &format!("{}..{head}", b.commit)])?.parse().ok()?;
+    let subject = git(&["log", "-1", "--format=%s", &head]).unwrap_or_default();
+    Some(Newer { head, count, subject })
+}
+
+const UPDATE_EVERY: f64 = 600.0;
+
+/// Every frame (cheap): read this build once, ask the fork for newer commits every 10 minutes (on a thread), and follow a
+/// running update's status file.
+pub fn update_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let u = &mut app.adzim.update;
+    let t = now();
+    if !u.read {
+        u.read = true;
+        u.build = read_build();
+        u.checked = t - UPDATE_EVERY + 15.0; // the first check soon after the start
+    }
+    let Some(b) = u.build.clone() else { return };
+    if let Some(rx) = &u.rx {
+        match rx.try_recv() {
+            Ok(n) => {
+                u.newer = n.filter(|n| n.count > 0);
+                u.rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => u.rx = None,
+            Err(_) => {}
+        }
+    }
+    if u.rx.is_none() && u.running.is_none() && !u.done && t - u.checked >= UPDATE_EVERY {
+        u.checked = t;
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name("videokraf-update-check".into()).spawn(move || drop(tx.send(check_newer(b)))).is_ok() {
+            u.rx = Some(rx);
+        }
+    }
+    if u.running.is_some() && t - u.status_check >= 1.0 {
+        u.status_check = t;
+        let line = adzim_dir().and_then(|d| std::fs::read_to_string(d.join("update.status")).ok()).unwrap_or_default();
+        let (state, text) = line.trim().split_once('\t').unwrap_or((line.trim(), ""));
+        match state {
+            "done" => {
+                u.running = None;
+                u.done = true;
+                u.status.clear();
+            }
+            "failed" => {
+                u.running = None;
+                u.error = if text.is_empty() { "The update failed".into() } else { text.to_string() };
+                u.status.clear();
+            }
+            _ => u.status = text.to_string(),
+        }
+    }
+    let wait = if u.running.is_some() || u.rx.is_some() { 1.0 } else { (UPDATE_EVERY - (t - u.checked)).clamp(1.0, UPDATE_EVERY) };
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+}
+
+/// Update: build and install the fork's newest VideoKraf.app in the background (`<repo>/adzim/update.sh`).
+fn start_update(u: &mut Update) {
+    let (Some(b), Some(dir)) = (u.build.clone(), adzim_dir()) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let status = dir.join("update.status");
+    let _ = std::fs::write(&status, "building\tStarting…");
+    let log = std::fs::File::create(dir.join("update.log"));
+    let script = std::path::Path::new(&b.repo).join("adzim/update.sh");
+    let mut cmd = std::process::Command::new("/bin/zsh");
+    cmd.arg(&script).arg(&status).stdin(std::process::Stdio::null());
+    if let Ok(log) = log {
+        if let Ok(l2) = log.try_clone() {
+            cmd.stdout(log).stderr(l2);
+        }
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            u.running = Some(now());
+            u.status = "Starting…".into();
+            u.error.clear();
+        }
+        Err(e) => u.error = format!("Could not start the update: {e}"),
+    }
+}
+
+/// Restart: once this VideoKraf has quit (it may ask to save first), open the updated app.
+fn restart(ctx: &egui::Context) {
+    let Some(app) = bundle() else { return };
+    let pid = std::process::id();
+    let sh = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; sleep 1; open \"$0\"");
+    let _ = std::process::Command::new("/bin/zsh").arg("-c").arg(sh).arg(app).stdin(std::process::Stdio::null()).spawn();
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+}
+
+/// The update banner at the top of the panel: newer commits (Update / Later), the build's progress, or "restart".
+fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui::Response> {
+    let u = &mut chat.update;
+    let newer = u.newer.as_ref().filter(|n| n.head != u.dismissed);
+    if !(u.done || u.running.is_some() || newer.is_some() || !u.error.is_empty()) {
+        return None;
+    }
+    let mut resp = None;
+    let (mut update, mut later, mut again) = (false, false, false);
+    egui::Frame::new().fill(t.control_well).corner_radius(10.0).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if u.done {
+            ui.label(RichText::new("VideoKraf has been updated").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)));
+            ui.label(RichText::new("Restart to use the new version. Your project is kept.").font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.add_space(4.0);
+            let r = ui.add(egui::Button::new(RichText::new("Restart now").font(Tokens::semibold(12.0))).corner_radius(8.0));
+            if r.clicked() {
+                restart(ui.ctx());
+            }
+            resp = Some(r);
+        } else if let Some(at) = u.running {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0));
+                ui.label(RichText::new("Updating VideoKraf…").font(Tokens::semibold(12.5)).color(t.text));
+            });
+            let mins = ((now() - at) / 60.0).floor();
+            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing: it builds in the background.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
+        } else if !u.error.is_empty() {
+            ui.label(RichText::new("The update did not finish").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+            ui.label(RichText::new(short(&u.error, 160)).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.horizontal(|ui| {
+                again = ui.add(egui::Button::new(RichText::new("Try again").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
+                later = ui.add(egui::Button::new(RichText::new("Close").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
+            });
+        } else if let Some(n) = newer {
+            ui.label(RichText::new("A new VideoKraf is ready to install").font(Tokens::semibold(12.5)).color(t.text));
+            let what = if n.count == 1 { "1 change".to_string() } else { format!("{} changes", n.count) };
+            ui.label(RichText::new(format!("{what}: {}", short(&n.subject, 90))).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::Button::new(RichText::new("Update").font(Tokens::semibold(12.0))).fill(t.accent).corner_radius(8.0));
+                update = r.clicked();
+                resp = Some(r);
+                later = ui.add(egui::Button::new(RichText::new("Later").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
+            });
+        }
+    });
+    if update || again {
+        start_update(u);
+    }
+    if later {
+        u.error.clear();
+        if let Some(n) = &u.newer {
+            u.dismissed = n.head.clone();
+        }
+    }
+    ui.add_space(6.0);
+    resp
+}
+
 fn switch(ui: &mut egui::Ui, on: bool, t: &Tokens) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     let k = ui.ctx().animate_bool(resp.id, on);
@@ -786,6 +1122,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- Adzim's menu: smooth playback (proxies), with the % while proxies are made
     let mut proxy_resp = None;
     let mut transcribe_resp = None;
+    let mut lite_pick = None;
+    let mut lite_resp = None;
+    let lite_now = chat.lite == Some(true);
     if chat.menu_open {
         let proxies_on = app.session.media.use_proxies();
         let mut toggle = None;
@@ -797,6 +1136,39 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.set_width(250.0);
                     ui.label(RichText::new("Adzim").font(Tokens::semibold(13.0)).color(t.text));
                     ui.add_space(8.0);
+                    // ---- Standard | Lite
+                    ui.label(RichText::new("Performance").font(Tokens::ui(12.5)).color(t.text));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let w = (ui.available_width() - 4.0) / 2.0;
+                        for (on, label) in [(false, "Standard"), (true, "Lite")] {
+                            let sel = lite_now == on;
+                            let b = egui::Button::new(RichText::new(label).font(Tokens::semibold(12.0)).color(if sel { Color32::WHITE } else { t.text }))
+                                .fill(if sel { t.accent } else { t.control_well })
+                                .corner_radius(8.0)
+                                .min_size(vec2(w, 26.0));
+                            let r = ui.add(b).on_hover_text(if on {
+                                "For a Mac with little memory: plays at ¼ resolution from light proxies. Export stays full quality."
+                            } else {
+                                "Your usual playback settings"
+                            });
+                            if r.clicked() && !sel {
+                                lite_pick = Some(on);
+                            }
+                            if on {
+                                lite_resp = Some(r);
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(if lite_now { "Lite: ¼ playback, proxies on. Export always uses full quality." } else { "Standard: your own playback settings." })
+                            .font(Tokens::ui(11.0))
+                            .color(t.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(190.0);
@@ -890,6 +1262,29 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             ui.label(RichText::new(short(&chat.task_note, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
                         }
                     }
+                    // ---- this build
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let u = &chat.update;
+                    let ver = u.build.as_ref().map_or_else(|| "VideoKraf (dev build)".to_string(), |b| format!("VideoKraf {}", b.label()));
+                    let state = if u.done {
+                        "updated, restart".to_string()
+                    } else if u.running.is_some() {
+                        "updating…".to_string()
+                    } else if let Some(n) = &u.newer {
+                        format!("{} new", n.count)
+                    } else if u.build.is_some() {
+                        "up to date".to_string()
+                    } else {
+                        String::new()
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ver).font(Tokens::ui(11.0)).color(t.text_dim));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(state).font(Tokens::ui(11.0)).color(t.text_dim));
+                        });
+                    });
                 });
             });
         let at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
@@ -913,6 +1308,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(r) = &transcribe_resp {
         app.auto.add_response("adzim.transcribe", r, "Transcribe (Whisper)");
     }
+    if let Some(r) = &lite_resp {
+        app.auto.add_response("adzim.lite", r, "Lite mode");
+    }
+    if let Some(on) = lite_pick {
+        set_lite(app, on);
+    }
+    let chat = &mut app.adzim;
     // the brain's task moves on its own: keep drawing while it runs
     if chat.task.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
@@ -927,6 +1329,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let sep_y = ui.cursor().min.y;
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
+    if let Some(r) = update_banner(chat, ui, &t) {
+        app.auto.add_response("adzim.update", &r, "Update VideoKraf");
+    }
+    let chat = &mut app.adzim;
 
     // ---- the composer's height first, so the conversation takes the rest (the input never sinks below the panel)
     let lines = chat.draft.split('\n').count().clamp(1, INPUT_MAX_LINES);
