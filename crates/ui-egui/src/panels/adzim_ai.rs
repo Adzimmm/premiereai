@@ -518,6 +518,19 @@ impl Chat {
 
 /// Once a second (twice while proxies are made), from the app's frame (`app.rs`), panel open or not: the proxies' state, the running jobs' progress,
 /// and (switch on) proxies for clips that have none. While there is work, the app is woken each second to look again.
+/// A clip too heavy for Lite to play as it is, and the proxy it gets: bigger than 1080p, or 10-bit / 4:2:2 / 4:4:4 in a
+/// long-GOP codec (H.264, HEVC…; ProRes and DNx up to 1080p play well). `h264_quarter` above twice 1080p, else `h264_half`.
+fn heavy_preset(v: &filmcraft_media::VideoStreamInfo) -> Option<&'static str> {
+    let px = u64::from(v.width) * u64::from(v.height);
+    let full_hd = 1920 * 1080;
+    let f = v.pixel_format.to_ascii_lowercase();
+    let deep = ["10", "12", "16"].iter().any(|b| f.contains(&format!("{b}-bit")) || f.contains(&format!("p{b}")));
+    let chroma = ["4:2:2", "4:4:4", "422", "444"].iter().any(|c| f.contains(c));
+    let intra = ["prores", "dnx"].iter().any(|c| v.codec.to_ascii_lowercase().contains(c));
+    let heavy = px > 0 && (px > full_hd || (!intra && (deep || chroma)));
+    heavy.then_some(if px > 2 * full_hd { "h264_quarter" } else { "h264_half" })
+}
+
 pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if app.adzim.lite.is_none() {
         load_lite(app);
@@ -534,6 +547,7 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         return;
     }
     app.adzim.proxy_check = t;
+    let lite_on = lite(app);
     let clips: Vec<(u64, bool)> = app
         .session
         .project
@@ -545,7 +559,10 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
             let file = matches!(m.media, filmcraft_project::MediaRef::File { .. });
             // and never a clip with alpha (an overlay): the proxies are ProRes 422, so it would turn black
             let alpha = m.info.video.as_ref().is_some_and(|v| v.has_alpha);
-            (file && !alpha && matches!(m.info.kind, filmcraft_media::MediaKind::Movie) && m.info.video.is_some()).then_some((id.0, m.proxy.is_some()))
+            // Lite (as VibeVideo's, 26 Nov): only the heavy clips, the ones an 8 GB Mac cannot play
+            let heavy = m.info.video.as_ref().is_some_and(|v| heavy_preset(v).is_some());
+            (file && !alpha && (!lite_on || heavy) && matches!(m.info.kind, filmcraft_media::MediaKind::Movie) && m.info.video.is_some())
+                .then_some((id.0, m.proxy.is_some()))
         })
         .collect();
     app.adzim.proxy_ready = (clips.iter().filter(|c| c.1).count(), clips.len());
@@ -567,10 +584,26 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
     if app.session.media.use_proxies() {
-        let todo: Vec<u64> = clips.iter().filter(|(id, has)| !has && !app.adzim.proxy_queued.contains(id)).map(|c| c.0).collect();
+        let mut todo: Vec<u64> = clips.iter().filter(|(id, has)| !has && !app.adzim.proxy_queued.contains(id)).map(|c| c.0).collect();
+        // Lite: one clip at a time, as a light H.264 (½, or ¼ above twice 1080p); Standard: all at once, FilmCraft's preset
+        let mut params = json!({});
+        if lite_on {
+            if !app.adzim.proxy_jobs.is_empty() {
+                todo.clear();
+            }
+            todo.truncate(1);
+            let preset = todo.first().and_then(|id| {
+                let it = app.session.project.items.iter().find(|(i, _)| i.0 == *id)?.1.as_media()?;
+                heavy_preset(it.info.video.as_ref()?)
+            });
+            if let Some(p) = preset {
+                params["preset"] = json!(p);
+            }
+        }
         if !todo.is_empty() {
             app.adzim.proxy_queued.extend(todo.iter().copied());
-            match app.session.execute("media.createProxies", json!({ "items": todo })) {
+            params["items"] = json!(todo);
+            match app.session.execute("media.createProxies", params) {
                 Ok(v) => {
                     if let Some(j) = v.get("job").and_then(Value::as_u64) {
                         app.adzim.proxy_jobs.push(j);
@@ -799,7 +832,12 @@ fn start_update(u: &mut Update) {
 fn restart(ctx: &egui::Context) {
     let Some(app) = bundle() else { return };
     let pid = std::process::id();
-    let sh = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; sleep 1; open \"$0\"");
+    // detached twice (a grandchild of launchd), logged, and opened again until the new VideoKraf is running
+    let log = adzim_dir().map(|d| d.join("restart.log").to_string_lossy().into_owned()).unwrap_or_else(|| "/dev/null".into());
+    let sh = format!(
+        "( while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; for i in 1 2 3 4 5; do sleep 1; date; open \"$0\"; sleep 3; \
+         pgrep -qf \"$0/Contents/MacOS/videokraf-engine\" && break; done ) >> '{log}' 2>&1 < /dev/null &!"
+    );
     let mut cmd = std::process::Command::new("/bin/zsh");
     cmd.arg("-c").arg(sh).arg(app).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     // its own process group: VideoKraf's own end takes its group with it
@@ -1170,7 +1208,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         }
                     });
                     ui.label(
-                        RichText::new(if lite_now { "Lite: ¼ playback, proxies on. Export always uses full quality." } else { "Standard: your own playback settings." })
+                        RichText::new(if lite_now { "Lite: ¼ playback; heavy clips (4K, 10-bit) get light copies, one at a time. Export always uses full quality." } else { "Standard: your own playback settings." })
                             .font(Tokens::ui(11.0))
                             .color(t.text_dim),
                     );
