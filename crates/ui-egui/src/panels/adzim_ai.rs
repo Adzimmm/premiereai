@@ -800,51 +800,65 @@ pub fn update_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
 }
 
-/// Update: build and install the fork's newest VideoKraf.app in the background (`<repo>/adzim/update.sh`).
+/// Update: build and install the fork's newest VideoKraf.app in the background (`<repo>/adzim/update.sh`), as a launchd
+/// job of its own, so it goes on if VideoKraf is closed meanwhile; the job removes itself when the script ends.
 fn start_update(u: &mut Update) {
+    const LABEL: &str = "my.adzim.videokraf.update";
     let (Some(b), Some(dir)) = (u.build.clone(), adzim_dir()) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let status = dir.join("update.status");
     let _ = std::fs::write(&status, "building\tStarting…");
-    let log = std::fs::File::create(dir.join("update.log"));
+    let log = dir.join("update.log");
+    let _ = std::fs::write(&log, "");
     let script = std::path::Path::new(&b.repo).join("adzim/update.sh");
-    let mut cmd = std::process::Command::new("/bin/zsh");
-    cmd.arg(&script).arg(&status).stdin(std::process::Stdio::null());
-    if let Ok(log) = log {
-        if let Ok(l2) = log.try_clone() {
-            cmd.stdout(log).stderr(l2);
-        }
-    }
-    // its own process group: the build goes on if VideoKraf is closed meanwhile
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    match cmd.spawn() {
-        Ok(_) => {
+    let quiet = |c: &mut std::process::Command| {
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    };
+    let mut rm = std::process::Command::new("/bin/launchctl");
+    rm.args(["remove", LABEL]);
+    quiet(&mut rm);
+    let _ = rm.status();
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    cmd.args(["submit", "-l", LABEL, "-o"]).arg(&log).arg("-e").arg(&log);
+    cmd.args(["--", "/bin/zsh", "-c", &format!("/bin/zsh \"$0\" \"$1\"; launchctl remove {LABEL}")]).arg(&script).arg(&status);
+    quiet(&mut cmd);
+    match cmd.status() {
+        Ok(s) if s.success() => {
             u.running = Some(now());
             u.status = "Starting…".into();
             u.error.clear();
         }
+        Ok(s) => u.error = format!("Could not start the update (launchctl {s})"),
         Err(e) => u.error = format!("Could not start the update: {e}"),
     }
 }
 
-/// Restart: once this VideoKraf has quit (it may ask to save first), open the updated app.
+/// Restart: once this VideoKraf has quit (it may ask to save first), open the updated app. The waiter is a launchd job of
+/// its own (`launchctl submit`): launchd ends every process of an app's job when the app quits, a detached child too.
+/// The job removes itself when it is done; its lines go to `adzim/restart.log`.
 fn restart(ctx: &egui::Context) {
+    const LABEL: &str = "my.adzim.videokraf.restart";
     let Some(app) = bundle() else { return };
     let pid = std::process::id();
-    // detached twice (a grandchild of launchd), logged, and opened again until the new VideoKraf is running
     let log = adzim_dir().map(|d| d.join("restart.log").to_string_lossy().into_owned()).unwrap_or_else(|| "/dev/null".into());
     let sh = format!(
-        "( while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; for i in 1 2 3 4 5; do sleep 1; date; open \"$0\"; sleep 3; \
-         pgrep -qf \"$0/Contents/MacOS/videokraf-engine\" && break; done ) >> '{log}' 2>&1 < /dev/null &!"
+        "exec >> '{log}' 2>&1; while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; \
+         for i in 1 2 3 4 5; do sleep 1; date; open \"$0\"; sleep 3; pgrep -qf \"$0/Contents/MacOS/videokraf-engine\" && break; done; \
+         launchctl remove {LABEL}"
     );
-    let mut cmd = std::process::Command::new("/bin/zsh");
-    cmd.arg("-c").arg(sh).arg(app).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    // its own process group: VideoKraf's own end takes its group with it
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let _ = cmd.spawn();
-    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    let quiet = |c: &mut std::process::Command| {
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    };
+    let mut rm = std::process::Command::new("/bin/launchctl");
+    rm.args(["remove", LABEL]);
+    quiet(&mut rm);
+    let _ = rm.status();
+    let mut cmd = std::process::Command::new("/bin/launchctl");
+    cmd.args(["submit", "-l", LABEL, "--", "/bin/zsh", "-c", &sh]).arg(app);
+    quiet(&mut cmd);
+    if cmd.status().is_ok_and(|s| s.success()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
 }
 
 /// The update banner at the top of the panel: newer commits (Update / Later), the build's progress, or "restart".

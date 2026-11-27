@@ -5,6 +5,9 @@
 #   adzim/update.sh <status file>
 STATUS=${1:?status file}
 ROOT=${0:A:h:h}
+# a launchd job gets a bare PATH: where cargo, git and Homebrew's tools live
+path=($HOME/.cargo/bin /opt/homebrew/bin /usr/local/bin $path)
+export PATH
 say() { print -r -- "$1	$2" > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"; }
 fail() { say failed "$1"; exit 1; }
 cd "$ROOT" || fail "The fork is gone: $ROOT"
