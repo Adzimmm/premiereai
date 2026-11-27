@@ -833,30 +833,18 @@ fn start_update(u: &mut Update) {
     }
 }
 
-/// Restart: once this VideoKraf has quit (it may ask to save first), open the updated app. The waiter is a launchd job of
-/// its own (`launchctl submit`): launchd ends every process of an app's job when the app quits, a detached child too.
-/// The job removes itself when it is done; its lines go to `adzim/restart.log`.
+/// Restart: open a new VideoKraf at once (`open -n`, its own app, which launchd does not end with this one); its launcher
+/// waits until this one has quit (`--videokraf-after <pid>`, it may ask to save first), then starts.
 fn restart(ctx: &egui::Context) {
-    const LABEL: &str = "my.adzim.videokraf.restart";
     let Some(app) = bundle() else { return };
-    let pid = std::process::id();
-    let log = adzim_dir().map(|d| d.join("restart.log").to_string_lossy().into_owned()).unwrap_or_else(|| "/dev/null".into());
-    let sh = format!(
-        "exec >> '{log}' 2>&1; while kill -0 {pid} 2>/dev/null; do sleep 0.5; done; \
-         for i in 1 2 3 4 5; do sleep 1; date; open \"$0\"; sleep 3; pgrep -qf \"$0/Contents/MacOS/videokraf-engine\" && break; done; \
-         launchctl remove {LABEL}"
-    );
-    let quiet = |c: &mut std::process::Command| {
-        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    };
-    let mut rm = std::process::Command::new("/bin/launchctl");
-    rm.args(["remove", LABEL]);
-    quiet(&mut rm);
-    let _ = rm.status();
-    let mut cmd = std::process::Command::new("/bin/launchctl");
-    cmd.args(["submit", "-l", LABEL, "--", "/bin/zsh", "-c", &sh]).arg(app);
-    quiet(&mut cmd);
-    if cmd.status().is_ok_and(|s| s.success()) {
+    let ok = std::process::Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(app)
+        .args(["--args", "--videokraf-after", &std::process::id().to_string()])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 }
@@ -887,7 +875,7 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
                 ui.label(RichText::new("Updating VideoKraf…").font(Tokens::semibold(12.5)).color(t.text));
             });
             let mins = ((now() - at) / 60.0).floor();
-            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing: it builds in the background.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing, and keep VideoKraf open while it builds.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
         } else if !u.error.is_empty() {
             ui.label(RichText::new("The update did not finish").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
             ui.label(RichText::new(short(&u.error, 160)).font(Tokens::ui(11.0)).color(t.text_dim));

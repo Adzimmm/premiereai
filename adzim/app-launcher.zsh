@@ -11,6 +11,14 @@ PORT=${VIDEOKRAF_PORT:-9877}
 path=($HOME/.local/bin /opt/homebrew/bin /usr/local/bin $HOME/.npm-global/bin $HOME/.bun/bin $path)
 export PATH
 
+# Restart after an update (the Adzim panel opens a new VideoKraf with `--videokraf-after <pid>`): wait, up to two minutes
+# (a save prompt), for the old one to quit
+if [[ $1 == --videokraf-after ]]; then
+  OLD=$2; shift 2
+  for i in {1..240}; do kill -0 $OLD 2>/dev/null || break; sleep 0.5; done
+  sleep 1
+fi
+
 mkdir -p "$DIR"; chmod 700 "$DIR"
 if nc -z 127.0.0.1 $PORT 2>/dev/null; then
   osascript -e "display alert \"VideoKraf is already open\" message \"Port $PORT is in use. Close the other VideoKraf first.\"" >/dev/null 2>&1
