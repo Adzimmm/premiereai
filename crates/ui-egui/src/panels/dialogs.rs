@@ -38,8 +38,8 @@ pub fn show(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let mut open = true;
     match d {
         Dialog::About => {
-            egui::Window::new(tl!("About VideoKraf"))
-                .id(egui::Id::unique("About VideoKraf"))
+            egui::Window::new(tl!("About PremiereAI"))
+                .id(egui::Id::unique("About PremiereAI"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)

@@ -1,5 +1,5 @@
 #!/bin/zsh
-# VideoKraf.app's main executable: starts Adzim's brain beside VideoKraf, then becomes VideoKraf (exec, so the Dock,
+# PremiereAI.app's main executable: starts Adzim's brain beside VideoKraf, then becomes VideoKraf (exec, so the Dock,
 # the menu bar and "Quit" all belong to this app). Installed by adzim/make_app.sh as Contents/MacOS/VideoKraf.
 # A fresh control token per start, kept only in a private file (mode 600) that the brain and its MCP server read.
 CONTENTS=${0:A:h:h}
@@ -21,7 +21,7 @@ fi
 
 mkdir -p "$DIR"; chmod 700 "$DIR"
 if nc -z 127.0.0.1 $PORT 2>/dev/null; then
-  osascript -e "display alert \"VideoKraf is already open\" message \"Port $PORT is in use. Close the other VideoKraf first.\"" >/dev/null 2>&1
+  osascript -e "display alert \"PremiereAI is already open\" message \"Port $PORT is in use. Close the other PremiereAI first.\"" >/dev/null 2>&1
   exit 1
 fi
 print -r -- $PORT > "$DIR/port"

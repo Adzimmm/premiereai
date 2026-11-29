@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build VideoKraf.app (VideoKraf + Adzim in one app you can find in Spotlight and Launchpad) and install it.
+# Build PremiereAI.app (VideoKraf + Adzim in one app you can find in Spotlight and Launchpad) and install it.
 #   adzim/make_app.sh [--skip-build] [--dest /Applications]
 # The app holds its own copy of Adzim's brain, so rerun this after changing the code. Signed ad hoc: for this Mac only.
 set -e
@@ -11,13 +11,13 @@ done
 cd "$ROOT"
 (( SKIP )) || cargo build --release -p filmcraft -p filmcraft-cli
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)   # the workspace version
-WORK=target/videokraf-app; APP=$WORK/VideoKraf.app
+WORK=target/videokraf-app; APP=$WORK/PremiereAI.app
 rm -rf $WORK; mkdir -p $APP/Contents/{MacOS,Resources/adzim}
 
 cp target/release/filmcraft $APP/Contents/MacOS/videokraf-engine
-cp adzim/app-launcher.zsh $APP/Contents/MacOS/VideoKraf
-chmod 755 $APP/Contents/MacOS/VideoKraf
-cp assets/app-icon/filmcraft.icns $APP/Contents/Resources/VideoKraf.icns
+cp adzim/app-launcher.zsh $APP/Contents/MacOS/PremiereAI
+chmod 755 $APP/Contents/MacOS/PremiereAI
+cp adzim/brand/PremiereAI.icns $APP/Contents/Resources/PremiereAI.icns
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
 cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,cutout.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
 cp -R adzim/styles $APP/Contents/Resources/adzim/
@@ -34,9 +34,9 @@ cp adzim/overlay/src/{index.ts,lib.tsx,Root.tsx} $APP/Contents/Resources/adzim/o
 # FilmCraft.app keeps owning it if it is installed too.
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/${VERSION%%-*}/g" -e "s/@BUILD_SHA@/$(git rev-parse HEAD)/g" \
     -e 's|<string>ai.storyteller.filmcraft</string>|<string>my.adzim.videokraf</string>|' \
-    -e 's|<string>FilmCraft</string>|<string>VideoKraf</string>|g' \
-    -e 's|FilmCraft uses the microphone|VideoKraf uses the microphone|' \
-    -e 's|Copyright © the FilmCraft authors.|VideoKraf (AdzimKraf), built on FilmCraft © the FilmCraft authors.|' \
+    -e 's|<string>FilmCraft</string>|<string>PremiereAI</string>|g' \
+    -e 's|FilmCraft uses the microphone|PremiereAI uses the microphone|' \
+    -e 's|Copyright © the FilmCraft authors.|PremiereAI (AdzimKraf), built on FilmCraft © the FilmCraft authors.|' \
     -e 's|UTExportedTypeDeclarations|UTImportedTypeDeclarations|' \
     packaging/macos/Info.plist.in > $APP/Contents/Info.plist
 plutil -lint $APP/Contents/Info.plist >/dev/null
@@ -45,8 +45,15 @@ codesign --force --sign - $APP/Contents/MacOS/videokraf-engine $APP/Contents/Res
 codesign --force --sign - $APP
 codesign --verify --strict $APP
 
-rm -rf "$DEST/VideoKraf.app"
-ditto $APP "$DEST/VideoKraf.app"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/VideoKraf.app"
-mdimport "$DEST/VideoKraf.app" 2>/dev/null || true
-echo "Installed $DEST/VideoKraf.app ($VERSION)"
+rm -rf "$DEST/PremiereAI.app"
+ditto $APP "$DEST/PremiereAI.app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/PremiereAI.app"
+mdimport "$DEST/PremiereAI.app" 2>/dev/null || true
+echo "Installed $DEST/PremiereAI.app ($VERSION)"
+# the app was renamed from VideoKraf: the old one goes to the Trash (its settings and chats stay, in the same data folder)
+if [[ -d "$DEST/VideoKraf.app" ]] && pgrep -f "$DEST/VideoKraf.app/" >/dev/null; then
+  echo "The old $DEST/VideoKraf.app is still open: close it, then move it to the Trash"
+elif [[ -d "$DEST/VideoKraf.app" ]]; then
+  osascript -e "tell application \"Finder\" to delete POSIX file \"$DEST/VideoKraf.app\"" >/dev/null 2>&1 || mv "$DEST/VideoKraf.app" ~/.Trash/
+  echo "Moved the old $DEST/VideoKraf.app (old name) to the Trash"
+fi

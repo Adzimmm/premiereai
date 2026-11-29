@@ -861,7 +861,7 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
     egui::Frame::new().fill(t.control_well).corner_radius(10.0).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         if u.done {
-            ui.label(RichText::new("VideoKraf has been updated").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)));
+            ui.label(RichText::new("PremiereAI has been updated").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)));
             ui.label(RichText::new("Restart to use the new version. Your project is kept.").font(Tokens::ui(11.0)).color(t.text_dim));
             ui.add_space(4.0);
             let r = ui.add(egui::Button::new(RichText::new("Restart now").font(Tokens::semibold(12.0))).corner_radius(8.0));
@@ -872,10 +872,10 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
         } else if let Some(at) = u.running {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(12.0));
-                ui.label(RichText::new("Updating VideoKraf…").font(Tokens::semibold(12.5)).color(t.text));
+                ui.label(RichText::new("Updating PremiereAI…").font(Tokens::semibold(12.5)).color(t.text));
             });
             let mins = ((now() - at) / 60.0).floor();
-            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing, and keep VideoKraf open while it builds.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing, and keep PremiereAI open while it builds.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
         } else if !u.error.is_empty() {
             ui.label(RichText::new("The update did not finish").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
             ui.label(RichText::new(short(&u.error, 160)).font(Tokens::ui(11.0)).color(t.text_dim));
@@ -884,7 +884,7 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
                 later = ui.add(egui::Button::new(RichText::new("Close").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
             });
         } else if let Some(n) = newer {
-            ui.label(RichText::new("A new VideoKraf is ready to install").font(Tokens::semibold(12.5)).color(t.text));
+            ui.label(RichText::new("A new PremiereAI is ready to install").font(Tokens::semibold(12.5)).color(t.text));
             let what = if n.count == 1 { "1 change".to_string() } else { format!("{} changes", n.count) };
             ui.label(RichText::new(format!("{what}: {}", short(&n.subject, 90))).font(Tokens::ui(11.0)).color(t.text_dim));
             ui.add_space(4.0);
@@ -1315,7 +1315,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.separator();
                     ui.add_space(4.0);
                     let u = &chat.update;
-                    let ver = u.build.as_ref().map_or_else(|| "VideoKraf (dev build)".to_string(), |b| format!("VideoKraf {}", b.label()));
+                    let ver = u.build.as_ref().map_or_else(|| "PremiereAI (dev build)".to_string(), |b| format!("PremiereAI {}", b.label()));
                     let state = if u.done {
                         "updated, restart".to_string()
                     } else if u.running.is_some() {
@@ -1378,7 +1378,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
     if let Some(r) = update_banner(chat, ui, &t) {
-        app.auto.add_response("adzim.update", &r, "Update VideoKraf");
+        app.auto.add_response("adzim.update", &r, "Update PremiereAI");
     }
     let chat = &mut app.adzim;
 
