@@ -446,7 +446,10 @@ def main():
             if connected: log(f"disconnected: {e}")
             connected = False
             gone_since = gone_since or time.time()
-            if time.time() - gone_since > 60: log("VideoKraf closed: adzim-otak ends"); return
+            if time.time() - gone_since > 60:
+                # the app quit: its chat goes with it (the launcher clears it again on the next start, after a crash)
+                write_json(DIR / "sessions.json", {}); write_json(DIR / "history.json", [])
+                log("VideoKraf closed: the chat is cleared and adzim-otak ends"); return
             time.sleep(2); continue
         if not msgs:
             time.sleep(0.8); continue
