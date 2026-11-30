@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -413,6 +413,10 @@ def main():
     sessions = read_json(DIR / "sessions.json", {})
     history = read_json(DIR / "history.json", [])
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
+    def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them
+        write_json(DIR / "sessions.json", {}); write_json(DIR / "history.json", [])
+        log("VideoKraf quit: the chat is cleared"); os._exit(0)
+    signal.signal(signal.SIGTERM, quit_now)
     log("adzim-otak started")
     while True:
         try:

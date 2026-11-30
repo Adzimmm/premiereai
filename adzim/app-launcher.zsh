@@ -15,7 +15,6 @@ export PATH
 # (a save prompt), for the old one to quit
 if [[ $1 == --videokraf-after ]]; then
   OLD=$2; shift 2
-  AFTER_UPDATE=1
   for i in {1..240}; do kill -0 $OLD 2>/dev/null || break; sleep 0.5; done
   sleep 1
 fi
@@ -25,8 +24,8 @@ if nc -z 127.0.0.1 $PORT 2>/dev/null; then
   osascript -e "display alert \"PremiereAI is already open\" message \"Port $PORT is in use. Close the other PremiereAI first.\"" >/dev/null 2>&1
   exit 1
 fi
-# A fresh start begins with an empty chat (the brain clears it when the app quits, too); a restart after an update keeps it
-if [[ -z $AFTER_UPDATE ]]; then print -r -- '[]' > "$DIR/history.json"; print -r -- '{}' > "$DIR/sessions.json"; fi
+# A fresh start begins with an empty chat (the brain clears it when the app quits, too)
+print -r -- '[]' > "$DIR/history.json"; print -r -- '{}' > "$DIR/sessions.json"
 print -r -- $PORT > "$DIR/port"
 TOK=$(openssl rand -hex 32)
 ( umask 077; print -r -- $TOK > "$DIR/token" )
