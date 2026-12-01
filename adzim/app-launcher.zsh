@@ -24,8 +24,7 @@ if nc -z 127.0.0.1 $PORT 2>/dev/null; then
   osascript -e "display alert \"PremiereAI is already open\" message \"Port $PORT is in use. Close the other PremiereAI first.\"" >/dev/null 2>&1
   exit 1
 fi
-# A fresh start begins with an empty chat (the brain clears it when the app quits, too)
-print -r -- '[]' > "$DIR/history.json"; print -r -- '{}' > "$DIR/sessions.json"
+# Adzim's chat is kept per project (DIR/projects): the brain loads the open project's when it starts
 print -r -- $PORT > "$DIR/port"
 TOK=$(openssl rand -hex 32)
 ( umask 077; print -r -- $TOK > "$DIR/token" )

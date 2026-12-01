@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -458,6 +458,38 @@ def run_steps(steps):
     return None
 
 
+# ---------------------------------------------------------------- each project keeps its own conversation
+PROJECTS = DIR / "projects"
+
+
+def project_path():
+    """the open project's file ("" while it is not saved yet), or None when PremiereAI does not answer"""
+    try: return (ex("project.inspect") or {}).get("path") or ""
+    except Exception: return None
+
+
+def project_store(path): return PROJECTS / hashlib.sha1(path.encode()).hexdigest()[:16]
+
+
+def load_project(path):
+    if not path: return [], {}
+    d = project_store(path)
+    return read_json(d / "history.json", []), read_json(d / "sessions.json", {})
+
+
+def save_project(path, history, sessions):
+    if not path: return   # an unsaved project's chat lives until it is saved (then it moves with it) or the app quits
+    d = project_store(path); d.mkdir(parents=True, exist_ok=True)
+    write_json(d / "history.json", history[-200:]); write_json(d / "sessions.json", sessions)
+    write_json(d / "meta.json", {"path": path, "t": time.time()})
+
+
+def show_chat(history):
+    try: call("adzim.load", {"messages": [{"from": "editor" if h.get("who") == "editor" else "ai", "text": h.get("text", ""),
+                                            "t": h.get("t")} for h in history]})
+    except Exception as e: log(f"could not show the project's chat: {e}")
+
+
 def main():
     for tool in ("claude", "codex"):
         if not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
@@ -471,12 +503,12 @@ def main():
     if guide.is_dir():
         shutil.copytree(guide, WORK / "remotion-guide", dirs_exist_ok=True, ignore=shutil.ignore_patterns("agents", "assets"))
     settings = read_json(DIR / "settings.json", {})
-    sessions = read_json(DIR / "sessions.json", {})
-    history = read_json(DIR / "history.json", [])
+    sessions, history = {}, []          # the open project's, loaded once PremiereAI answers
+    proj, proj_checked = None, 0.0
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
     def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them
-        write_json(DIR / "sessions.json", {}); write_json(DIR / "history.json", [])
-        log("VideoKraf quit: the chat is cleared"); os._exit(0)
+        save_project(proj, history, sessions)
+        log("VideoKraf quit: the project's chat is saved"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
     log("adzim-otak started")
     while True:
@@ -493,6 +525,9 @@ def main():
                 except Exception: pass
                 connected, gone_since = True, None
                 log("connected to VideoKraf")
+                proj = project_path() or ""
+                history, sessions = load_project(proj); show_chat(history); proj_checked = time.time()
+                log(f"project: {proj or '(not saved yet)'}, {len(history)} messages")
             cur = call("adzim.settings") or {}
             brain, model, effort = cur.get("brain", "claude"), cur.get("model", ""), cur.get("effort", "")
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
@@ -506,15 +541,26 @@ def main():
             if tr and not transcribing.is_set():
                 transcribing.set(); task(label="Transcribing", pct=0.0, detail="Getting ready")
                 threading.Thread(target=transcribe_all, args=(tr if isinstance(tr, str) else "auto",), daemon=True).start()
+            if time.time() - proj_checked > 2:   # another project opened (or this one saved for the first time)
+                proj_checked = time.time()
+                now_proj = project_path()
+                if now_proj is not None and now_proj != proj:
+                    if not proj and now_proj and not (project_store(now_proj) / "history.json").exists():
+                        log(f"project saved as {now_proj}: its chat goes with it")
+                    else:
+                        save_project(proj, history, sessions)
+                        history, sessions = load_project(now_proj); show_chat(history)
+                        log(f"project: {now_proj or '(not saved yet)'}, {len(history)} messages")
+                    proj = now_proj
+                    save_project(proj, history, sessions)
             msgs = (call("adzim.inbox") or {}).get("messages") or []
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"disconnected: {e}")
             connected = False
             gone_since = gone_since or time.time()
             if time.time() - gone_since > 60:
-                # the app quit: its chat goes with it (the launcher clears it again on the next start, after a crash)
-                write_json(DIR / "sessions.json", {}); write_json(DIR / "history.json", [])
-                log("VideoKraf closed: the chat is cleared and adzim-otak ends"); return
+                save_project(proj, history, sessions)
+                log("VideoKraf closed: the project's chat is saved and adzim-otak ends"); return
             time.sleep(2); continue
         if not msgs:
             time.sleep(0.8); continue
@@ -531,6 +577,7 @@ def main():
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
         history = history[-200:]
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)
+        save_project(proj, history, sessions)
         try: call("adzim.reply", {"text": reply})
         except Exception as e: log(f"the answer did not reach VideoKraf: {e}")
         log(f"answered in {time.time() - t0:.0f} s")
