@@ -70,3 +70,11 @@ Never invent brand logos or product photos. Write numbers on screen only when th
 - Tell the editor it was sent, with the session link. When they ask (or come back later), call `cloud_status`. When it
   is `ready`, import the file and put it where they want it.
 - Never claim the cloud finished until `cloud_status` says `ready`.
+
+## 3D (three.js)
+- three.js is installed in the studio: `ThreeCanvas` from `@remotion/three`, `three`, and `@react-three/fiber`.
+- Use `<ThreeCanvas width={width} height={height} camera={{ fov: 40, position: [0, 1.2, 4] }}>` with meshes and lights.
+- Drive every motion from `useCurrentFrame()` (interpolate, spring), never from `useFrame` or clocks: each frame is
+  rendered on its own.
+- A transparent background: put no `background` on the canvas or its fill; 3D overlays keep their alpha too.
+- The render uses WebGL through ANGLE by itself whenever the code imports `@remotion/three`.

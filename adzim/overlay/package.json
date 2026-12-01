@@ -7,15 +7,18 @@
     "@fontsource-variable/inter": "5.3.0",
     "@fontsource-variable/playfair-display": "5.3.0",
     "@fontsource/bebas-neue": "5.3.0",
+    "@react-three/fiber": "9.8.2",
     "@remotion/cli": "4.0.541",
     "@remotion/layout-utils": "4.0.541",
     "@remotion/motion-blur": "4.0.541",
     "@remotion/noise": "4.0.541",
     "@remotion/paths": "4.0.541",
     "@remotion/shapes": "4.0.541",
+    "@remotion/three": "4.0.541",
     "@remotion/transitions": "4.0.541",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "remotion": "4.0.541"
+    "remotion": "4.0.541",
+    "three": "0.187.0"
   }
 }

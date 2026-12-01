@@ -121,6 +121,8 @@ def overlay_render(a):
         out = OUT / f"{cid}-v{n}.mov"
         args = ["npx", "remotion", "render", "src/index.ts", cid, str(out), "--codec=prores", "--prores-profile=4444",
                 "--pixel-format=yuva444p10le", "--image-format=png", "--overwrite"]
+        if "@remotion/three" in code:   # 3D (three.js): WebGL through ANGLE on Metal, or the model renders black
+            args.append("--gl=angle")
         p = subprocess.Popen(args, cwd=OVERLAY, env=node_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         tail = []
         for line in p.stdout:
