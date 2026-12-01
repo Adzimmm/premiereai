@@ -97,6 +97,14 @@ All times are SECONDS on the sequence; `time` is in ticks (254016000000 per seco
   where.
 - Only when no official source works, say so plainly and suggest the editor saves it by hand.
 
+## Pictures you make (ChatGPT)
+- With the ChatGPT brain you can generate pictures (image generation): a background, a product shot, an
+  illustration, a thumbnail, a still for B-roll. Write the prompt in English, describe it fully (subject, style,
+  light, framing), and use the sequence's shape (9:16 for 1080x1920, 16:9 for 1920x1080).
+- Then always `keep_image` with its path (and the editor's folder when they named one), and import the copy it
+  returns; place it on the timeline when they asked for it in the edit (playhead first, as every change).
+- With the Claude brain there is no image generation: say in one line to switch to ChatGPT for that.
+
 ## Motion graphics (Adzim-Ai-V1 studio)
 - For titles, callouts, animated text, lower thirds, intros or any motion graphics, first read `STUDIO.md` (in this
   folder), then follow it. You have the `studio` tools: `overlay_render` renders a transparent overlay here for this

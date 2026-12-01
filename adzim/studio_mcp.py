@@ -8,6 +8,7 @@ Cloud (Adzim-Ai-V1 on Claude Code cloud, delivered through Google Drive):
   cloud_status     whether a brief's render is in Drive (synced to this Mac) yet, and its path
 Media from the web:
   download_media   save a video or picture from a URL (a file, or a page yt-dlp knows) into a folder under the home folder
+  keep_image       copy a picture ChatGPT generated (~/.codex/generated_images) into the editor's folder
 
 Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.task).
 """
@@ -289,6 +290,24 @@ def download_media(a):
         task(done="Download finished")
 
 
+GENERATED = Path.home() / ".codex/generated_images"
+
+
+def keep_image(a):
+    """a picture made by ChatGPT's image generation, copied out of Codex's own folder into one the editor can use"""
+    src = Path(os.path.expanduser(str(a.get("path") or ""))).resolve()
+    if GENERATED.resolve() not in src.parents or not src.is_file():
+        return err(f"`path` must be a picture ChatGPT generated, inside {GENERATED}")
+    folder = target_folder(a.get("folder") or (Path.home() / "Adzim/PremiereAI/Images"))
+    name = safe_name(str(a.get("name") or src.stem))
+    out = folder / (name + src.suffix.lower())
+    n = 2
+    while out.exists():
+        out = folder / f"{name}-{n}{src.suffix.lower()}"; n += 1
+    shutil.copyfile(src, out)
+    return ok({"file": str(out), "next": "Import it if the editor wants it in the edit."})
+
+
 # ---------------------------------------------------------------- MCP plumbing
 
 def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
@@ -335,8 +354,16 @@ TOOLS = [
          "url": {"type": "string"},
          "folder": {"type": "string", "description": "absolute path of the folder to save into"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
+    {"name": "keep_image",
+     "description": "Copy a picture YOU generated with image generation (ChatGPT; it lands in ~/.codex/generated_images) "
+                    "into a folder the editor can use: the folder they named, else ~/Adzim/PremiereAI/Images. Returns "
+                    "the new path, ready to import onto the timeline.",
+     "inputSchema": {"type": "object", "required": ["path"], "properties": {
+         "path": {"type": "string", "description": "the generated picture's path"},
+         "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
+         "name": {"type": "string", "description": "file name without extension (optional)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media}
+CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image}
 
 
 def main():
