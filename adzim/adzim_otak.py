@@ -379,7 +379,31 @@ def transcribe_all(language="auto"):
 
 
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
+CATALOG = {"t": 0.0, "cat": {}}
+
+
+def fresh_catalog(force=False):
+    """the models each brain offers now (Codex's list changes with its updates), read again every 10 minutes"""
+    if force or time.time() - CATALOG["t"] > 600:
+        CATALOG["cat"], CATALOG["t"] = catalog(), time.time()
+        try: call("adzim.settings", {"catalog": CATALOG["cat"]})
+        except Exception: pass
+    return CATALOG["cat"]
+
+
+def usable_model(brain, model):
+    """the picked model, or "" (the brain's default) when it is gone from the brain's list; the panel is told"""
+    ids = {m["id"] for m in fresh_catalog().get(brain, [])}
+    if model and ids and model not in ids:
+        log(f"{brain}: model {model} is no longer offered; using the default")
+        try: call("adzim.settings", {"brain": brain, "model": ""})
+        except Exception: pass
+        return ""
+    return model
+
+
 def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
+    model = usable_model(brain, model)
     parts = [f"Current state:\n{state()}"]
     if sessions.get("summary") and not sessions.get(brain):   # a fresh session after /compact: the project's memory
         parts.append(f"(Your memory of this project, compacted at the editor's request:\n{sessions['summary']})")
@@ -397,7 +421,16 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     prompt = "\n\n".join(parts)
     status(f"Adzim is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
     if brain == "chatgpt":
-        text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
+        try:
+            text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
+        except RuntimeError as e:
+            if not model or "not supported" not in str(e): raise
+            log(f"chatgpt: {model} refused ({e}); again with the default model")
+            fresh_catalog(force=True)
+            try: call("adzim.settings", {"brain": "chatgpt", "model": ""})
+            except Exception: pass
+            model = ""
+            text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
     else:
         text, sessions["claude"], usage = run_claude(prompt, sessions.get("claude"), images, model, effort)
     if usage: publish_usage(brain, usage)
@@ -537,7 +570,7 @@ def main():
     while True:
         try:
             if not connected:
-                call("adzim.settings", {"catalog": catalog()})
+                fresh_catalog(force=True)
                 for b in ("claude", "chatgpt"):   # each brain's model and effort saved last time
                     call("adzim.settings", {"brain": b, "model": settings.get("model", {}).get(b, ""), "effort": settings.get("effort", {}).get(b, "")})
                 call("adzim.settings", {"brain": settings.get("brain", "claude")})   # the brain picked last time
