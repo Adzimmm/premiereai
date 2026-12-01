@@ -1443,7 +1443,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         // exactly `want` wide: in the right-to-left row of the editor's message it sits at the right
                         ui.allocate_ui_with_layout(vec2(want, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_max_width(want);
-                            ui.label(RichText::new(&l.text).font(Tokens::ui(13.0)).color(t.text));
+                            let said = ui.label(RichText::new(&l.text).font(Tokens::ui(13.0)).color(t.text));
+                            // drag over the text to select part of it (⌘C), or copy the whole message here
+                            said.context_menu(|ui| {
+                                if ui.button("Copy message").clicked() {
+                                    ui.ctx().copy_text(l.text.clone());
+                                    ui.close();
+                                }
+                            });
                             if !l.files.is_empty() {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {

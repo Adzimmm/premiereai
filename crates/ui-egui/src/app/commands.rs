@@ -26,6 +26,12 @@ impl FilmcraftApp {
                 it.enabled = true;
             }
         }
+        if menus::label_selected(ctx) {
+            // text selected in a label (an Adzim chat bubble): Copy copies it
+            for it in items.iter_mut().filter(|it| it.id == "edit.copy") {
+                it.enabled = true;
+            }
+        }
         if items == self.menu_sent {
             return;
         }

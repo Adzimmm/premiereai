@@ -188,7 +188,7 @@ pub fn targets_source(app: &FilmcraftApp, params: &Value) -> bool {
 
 /// Route menu editing to the focused text field; automation can explicitly invoke the engine.
 pub fn invoke(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
-    if text_field_window(ctx).is_some() && edits_text(id) {
+    if (text_field_window(ctx).is_some() && edits_text(id)) || (id == "edit.copy" && label_selected(ctx)) {
         return activate_native(app, ctx, id);
     }
     invoke_command(app, ctx, id, params)
@@ -729,6 +729,12 @@ pub(crate) fn saved_status(app: &mut FilmcraftApp, id: &str, path: &str) {
 /// the keyboard, in the main window or a floating panel's own window, the field gets the key
 /// and the project command does not run.
 pub fn activate_native(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str) -> Result<Value, String> {
+    // Text selected in a label (an Adzim chat bubble): ⌘C copies that text, not the timeline's clips
+    if id == "edit.copy" && text_field_window(ctx).is_none() && label_selected(ctx) {
+        app.synthetic.push(egui::Event::Copy);
+        ctx.request_repaint();
+        return Ok(Value::Null);
+    }
     // Select All of a graphic's text is already handled in `invoke`
     if text_field_window(ctx).is_none() && app.ui.gfx_edit.is_some() && matches!(id, "edit.copy" | "edit.cut" | "edit.paste") {
         return Ok(graphic_text_command(app, ctx, id));
@@ -758,6 +764,11 @@ fn select_all_in_text_field(ctx: &egui::Context) -> bool {
     state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(usize::MAX))));
     state.store(ctx, id);
     true
+}
+
+/// Whether some label's text is selected (dragged over), e.g. in an Adzim chat bubble.
+pub fn label_selected(ctx: &egui::Context) -> bool {
+    ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false)
 }
 
 /// The window whose text field has the keyboard. next's dock tells no floating OS window's text
