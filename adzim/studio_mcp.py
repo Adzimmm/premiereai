@@ -9,6 +9,7 @@ Cloud (Adzim-Ai-V1 on Claude Code cloud, delivered through Google Drive):
 Media from the web:
   download_media   save a video or picture from a URL (a file, or a page yt-dlp knows) into a folder under the home folder
   keep_image       copy a picture ChatGPT generated (~/.codex/generated_images) into the editor's folder
+  generate_image   make a picture with ChatGPT's image generation (Codex), whatever brain asks, and save it
 
 Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.task).
 """
@@ -308,6 +309,31 @@ def keep_image(a):
     return ok({"file": str(out), "next": "Import it if the editor wants it in the edit."})
 
 
+
+def generate_image(a):
+    """a picture from ChatGPT's image generation (Codex CLI on the editor's own sign-in), for either brain"""
+    prompt = str(a.get("prompt") or "").strip()
+    if not prompt:
+        return err("`prompt` is empty")
+    shape = {"9:16": "portrait 9:16", "16:9": "landscape 16:9", "1:1": "square 1:1", "4:5": "portrait 4:5"}.get(str(a.get("aspect") or ""), "")
+    folder = target_folder(a.get("folder") or (Path.home() / "Adzim/PremiereAI/Images"))
+    t0 = time.time()
+    task("Making a picture", None, prompt[:80])
+    try:
+        ask = (f"Generate one image{(' in ' + shape) if shape else ''}: {prompt}\n"
+               "Use image generation only (no code, no files). Reply with nothing but the image's file path.")
+        p = subprocess.run(["codex", "exec", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only",
+                            "-c", 'approval_policy="never"', ask],
+                           cwd=str(WORK), env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        made = sorted((f for f in GENERATED.glob("*/*") if f.is_file() and f.stat().st_mtime >= t0 - 1),
+                      key=lambda f: f.stat().st_mtime)
+        if not made:
+            return err("no picture came back: " + (p.stderr or p.stdout).strip()[-400:])
+        r = keep_image({"path": str(made[-1]), "folder": str(folder), "name": a.get("name") or "gambar"})
+        return r
+    finally:
+        task(done="Picture ready")
+
 # ---------------------------------------------------------------- MCP plumbing
 
 def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
@@ -362,8 +388,17 @@ TOOLS = [
          "path": {"type": "string", "description": "the generated picture's path"},
          "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
+    {"name": "generate_image",
+     "description": "Make a NEW picture with image generation (ChatGPT, on the editor's own sign-in): a background, a "
+                    "product shot, an illustration, a thumbnail, a still for B-roll. Always use this for any picture to "
+                    "be made. Takes 30-90 s. Returns the saved file, ready to import.",
+     "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
+         "prompt": {"type": "string", "description": "the picture, fully, in English: subject, style, light, framing"},
+         "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "the sequence's shape"},
+         "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
+         "name": {"type": "string", "description": "file name without extension (optional)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image}
+CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image}
 
 
 def main():
