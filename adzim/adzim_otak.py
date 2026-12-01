@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -399,7 +399,63 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     else:
         text, sessions["claude"], usage = run_claude(prompt, sessions.get("claude"), images, model, effort)
     if usage: publish_usage(brain, usage)
-    return text.strip() or "Done."
+    # The fast way (as Aiman in VibeVideo): an answer of `fc:` lines is run here, one step at a time, so the editor
+    # sees each change land; a step PremiereAI refuses goes back to the brain to fix (at most twice)
+    for attempt in range(3):
+        steps = fc_steps(text)
+        if steps is None:
+            return text.strip() or "Siap."
+        bad = run_steps(steps)
+        if bad is None:
+            return random.choice(DONE_WORDS)
+        n, line, error = bad
+        if attempt == 2:
+            return f"Tak jadi kat langkah {n}: {error[:120]}"
+        status("Adzim is fixing a step")
+        fix = (f"Current state:\n{state()}\n\nPremiereAI refused step {n} (`{line}`): {error}\n"
+               f"The steps before it are done. Answer again with only the remaining fc: lines, fixed, or one short "
+               f"sentence in the editor's language saying why it cannot be done.")
+        if brain == "chatgpt":
+            text, sessions["chatgpt"], usage = run_codex(fix, sessions.get("chatgpt"), (), model, effort)
+        else:
+            text, sessions["claude"], usage = run_claude(fix, sessions.get("claude"), (), model, effort)
+    return text.strip() or "Siap."
+
+
+DONE_WORDS = ["Siap.", "Dah.", "Beres.", "Okay, dah.", "Siap!"]
+
+
+def fc_steps(text):
+    """An answer made of `fc: <command id> <json params>` lines (short words beside them are dropped), as
+    [(line, command, params)]; None when it is an ordinary answer"""
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    fc = [l for l in lines if l.lower().startswith("fc:")]
+    if not fc or any(len(l) > 40 for l in lines if not l.lower().startswith("fc:")):
+        return None
+    steps = []
+    for l in fc:
+        body = l[3:].strip()
+        cmd, _, raw = body.partition(" ")
+        try: params = json.loads(raw) if raw.strip() else {}
+        except ValueError as e: params = e
+        steps.append((l, cmd.strip(), params))
+    return steps
+
+
+def run_steps(steps):
+    """run the steps in order, each its own undo step; the first one refused as (number, line, error)"""
+    for i, (line, cmd, params) in enumerate(steps, 1):
+        if isinstance(params, Exception):
+            return i, line, f"its JSON is not valid: {params}"
+        status(f"Langkah {i}/{len(steps)}: {cmd}")
+        try:
+            ex(cmd, params if isinstance(params, dict) else {})
+        except Exception as e:
+            log(f"step {i} refused: {line[:160]} -> {e}")
+            return i, line, str(e)[:300]
+        log(f"step {i}: {line[:160]}")
+        time.sleep(0.15)   # a beat, so each change shows on its own
+    return None
 
 
 def main():
