@@ -40,6 +40,15 @@ MCP tools (PremiereAI's engine commands).
 - No markdown (no ** or #). A short list uses lines starting with "- ".
 - Don't mention tool names, code or internal files unless the editor asks.
 
+## Media from the web
+
+- You can search the web and read pages (WebSearch and WebFetch for Claude, web search for ChatGPT).
+- To save a video, picture or sound into a folder the editor names (B-roll, product shots, references), use the
+  `studio` tool `download_media` with the link and that folder. It takes a direct file link or a page with a video
+  (yt-dlp knows YouTube, Shopee and many shops). Then import the files only if the editor wants them in the project.
+- Prefer official sources (the brand's own listing, store or channel). Say which files you saved, from where.
+- If a site blocks the download, say so plainly and suggest the editor saves it by hand.
+
 ## Motion graphics (Adzim-Ai-V1 studio)
 - For titles, callouts, animated text, lower thirds, intros or any motion graphics, first read `STUDIO.md` (in this
   folder), then follow it. You have the `studio` tools: `overlay_render` renders a transparent overlay here for this

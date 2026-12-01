@@ -120,7 +120,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
     args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", model or os.environ.get("ADZIM_CLAUDE_MODEL", "opus"), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            "--allowedTools", "mcp__videokraf,mcp__studio,Read", "--disallowedTools", "mcp__videokraf__ui_screenshot",
+            "--allowedTools", "mcp__videokraf,mcp__studio,Read,WebSearch,WebFetch", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
@@ -188,7 +188,9 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
            "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = "{DIR}" }}',
            "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
-           "-c", 'approval_policy="never"']
+           "-c", 'approval_policy="never"',
+           # the web: search and read pages (downloads go through the studio's download_media)
+           "-c", 'web_search="live"']
     if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config

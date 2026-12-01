@@ -6,10 +6,12 @@ Local (rendered on this Mac, then put on the timeline):
 Cloud (Adzim-Ai-V1 on Claude Code cloud, delivered through Google Drive):
   cloud_brief      send a brief to the Adzim-Ai-V1 cloud studio; its render lands in Drive
   cloud_status     whether a brief's render is in Drive (synced to this Mac) yet, and its path
+Media from the web:
+  download_media   save a video or picture from a URL (a file, or a page yt-dlp knows) into a folder under the home folder
 
 Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.task).
 """
-import datetime, glob, json, os, re, shutil, socket, subprocess, sys, threading, time
+import datetime, glob, json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -228,6 +230,63 @@ def cloud_status(a):
                "next": "Import the ready file and put it where the editor wants it." if ready else "Not in Drive yet: try again later."})
 
 
+# ---------------------------------------------------------------- media from the web
+
+MEDIA_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp3", ".m4a", ".wav"}
+MAX_BYTES = 2 * 1024 ** 3
+
+
+def target_folder(folder):
+    """A folder the editor named, inside their home folder (not ~/Library or a hidden folder): made if missing."""
+    f = Path(os.path.expanduser(str(folder or ""))).resolve()
+    home = Path.home().resolve()
+    if not f.is_absolute() or home not in f.parents:
+        raise ValueError(f"the folder must be inside {home}")
+    rel = f.relative_to(home).parts
+    if rel[0] == "Library" or any(x.startswith(".") for x in rel):
+        raise ValueError("not inside ~/Library or a hidden folder")
+    f.mkdir(parents=True, exist_ok=True)
+    return f
+
+
+def safe_name(name):
+    return re.sub(r"[^\w .()+-]", "_", name).strip(" .")[:120] or "media"
+
+
+def download_media(a):
+    url = str(a.get("url") or "")
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        return err("`url` must be an http(s) link")
+    folder = target_folder(a.get("folder"))
+    name = safe_name(str(a.get("name") or ""))
+    task("Downloading", 0.0, url[:80])
+    try:
+        ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh)"})
+        if ext in MEDIA_EXT:   # a direct file: stream it
+            out = folder / ((name if Path(name).suffix else name + ext) if a.get("name") else safe_name(Path(urllib.parse.urlparse(url).path).name))
+            n = 0
+            with urllib.request.urlopen(req, timeout=60) as r, open(out, "wb") as f:
+                total = int(r.headers.get("Content-Length") or 0)
+                while chunk := r.read(1 << 20):
+                    n += len(chunk)
+                    if n > MAX_BYTES: raise ValueError("bigger than 2 GB")
+                    f.write(chunk)
+                    if total: task("Downloading", n / total, out.name)
+            return ok({"files": [str(out)], "bytes": n})
+        # a page (a product listing, a video page): yt-dlp finds its media
+        tmpl = (name + ".%(ext)s") if a.get("name") else "%(title).80B.%(ext)s"
+        cmd = ["yt-dlp", "--no-playlist", "--max-filesize", "2G", "-f", "bv*+ba/b", "--merge-output-format", "mp4",
+               "-P", str(folder), "-o", tmpl, "--print", "after_move:filepath", "--no-progress", url]
+        p = subprocess.run(cmd, env=node_env(), capture_output=True, text=True, timeout=1800)
+        files = [l for l in p.stdout.splitlines() if l.strip() and Path(l).exists()]
+        if not files:
+            return err(f"no media found at that page: {(p.stderr or p.stdout).strip()[-400:]}")
+        return ok({"files": files})
+    finally:
+        task(done="Download finished")
+
+
 # ---------------------------------------------------------------- MCP plumbing
 
 def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
@@ -265,8 +324,17 @@ TOOLS = [
     {"name": "cloud_status",
      "description": "Whether a cloud brief's render has arrived in Google Drive on this Mac. Without `job`: the latest brief.",
      "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}}}},
+    {"name": "download_media",
+     "description": "Save a video, picture or sound from the web into a folder the editor named (inside their home "
+                    "folder), e.g. their project's BROLL folder. `url` is a direct file link (.mp4, .jpg ...) or a page "
+                    "with a video (yt-dlp: YouTube, Shopee and many shops and sites). Find links with WebSearch/WebFetch "
+                    "first. Returns the saved files' paths; import them afterwards if the editor wants them in the project.",
+     "inputSchema": {"type": "object", "required": ["url", "folder"], "properties": {
+         "url": {"type": "string"},
+         "folder": {"type": "string", "description": "absolute path of the folder to save into"},
+         "name": {"type": "string", "description": "file name without extension (optional)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status}
+CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media}
 
 
 def main():
