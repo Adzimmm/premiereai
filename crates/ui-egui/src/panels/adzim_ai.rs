@@ -8,6 +8,8 @@
 //! - `adzim.reply`   {"text"}           -> adds the assistant's answer to the chat
 //! - `adzim.status`  {"busy"?, "line"?} -> the status line under the name ("Working: …")
 //! - `adzim.history` {}                 -> the whole chat, for a brain that restarted
+//! - `adzim.load` {"messages": [{"from": "editor"|"ai", "text", "files"?, "t"?}]} -> the chat replaced by a
+//!   project's own (each project keeps its conversation; the brain loads it when that project opens)
 //! - `adzim.settings` {"brain"?, "model"?, "effort"?, "catalog"?} -> `{"brain", "model", "effort"}`: the brain the
 //!   editor picked and its model and effort ("" = the brain's default). The brain program sends `catalog`, the models
 //!   and effort levels each brain offers (`{"claude": [{"id", "label", "efforts": [...]}], "chatgpt": [...]}`), so
@@ -503,6 +505,24 @@ impl Chat {
                 let paths: Vec<String> = p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
                 self.attach(paths);
                 return Some(Ok(json!({ "attached": self.attachments })));
+            }
+            "adzim.load" => {
+                // the chat of the project now open; messages the brain has not taken yet stay at the end
+                let waiting: Vec<Line> = self.lines.iter().filter(|l| self.pending.contains(&l.id)).cloned().collect();
+                self.lines.clear();
+                for m in p.get("messages").and_then(Value::as_array).into_iter().flatten() {
+                    let text = m.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let files = m.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                    let id = self.push(m.get("from").and_then(Value::as_str) == Some("editor"), text, files);
+                    if let (Some(t), Some(l)) = (m.get("t").and_then(Value::as_f64), self.lines.iter_mut().find(|l| l.id == id)) {
+                        l.t = t;
+                    }
+                }
+                self.lines.extend(waiting);
+                Ok(json!({ "lines": self.lines.len() }))
             }
             "adzim.history" => Ok(json!({
                 "messages": self.lines.iter().map(|l| json!({
