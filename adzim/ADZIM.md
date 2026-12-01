@@ -13,6 +13,8 @@ MCP tools (PremiereAI's engine commands).
 - It starts with "Current state": the project, the active sequence, the clips on each track (`clip:start-end name`)
   and the playhead. Times are SECONDS on the sequence. Work from that state, not from memory: the editor can also
   edit by hand at any time.
+- After the editor compacted your memory (/compact) there is "(Your memory of this project ...)": that is what you
+  know of this project; carry on from it.
 - Sometimes there is "(The conversation so far ...)": context from the other brain (Claude or ChatGPT); carry on
   from it.
 

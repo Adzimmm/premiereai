@@ -381,6 +381,8 @@ def transcribe_all(language="auto"):
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
 def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     parts = [f"Current state:\n{state()}"]
+    if sessions.get("summary") and not sessions.get(brain):   # a fresh session after /compact: the project's memory
+        parts.append(f"(Your memory of this project, compacted at the editor's request:\n{sessions['summary']})")
     if last_brain and last_brain != brain and history:
         recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else 'Adzim'}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
         parts.append(f"(The conversation so far, with the {LABEL.get(last_brain, last_brain)} brain:\n{recent})")
@@ -420,6 +422,27 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
         else:
             text, sessions["claude"], usage = run_claude(fix, sessions.get("claude"), (), model, effort)
     return text.strip() or "Siap."
+
+
+COMPACT_WORDS = {"/compact", "compact", "compact session", "/padat", "padatkan ingatan"}
+
+
+def compact(brain, sessions, model="", effort=""):
+    """/compact: the brain sums up what it knows of this project; its sessions end and the next message starts a
+    fresh one with that summary (the chat on screen stays)"""
+    sid = sessions.get(brain) or sessions.get("chatgpt" if brain == "claude" else "claude")
+    if not sid and not sessions.get("summary"):
+        return "Belum ada apa-apa nak dipadatkan."
+    status("Adzim is compacting its memory")
+    ask = ("Compact your memory of this project. Write a summary, in English, at most about 400 words, of everything "
+           "needed to keep working on it: the project and its sequence, what the editor wants, what is done and where on "
+           "the timeline, files and folders used, open tasks, and the editor's preferences. Only the summary."
+           + (f"\n\nAn earlier compacted summary to fold in:\n{sessions['summary']}" if sessions.get("summary") else ""))
+    use = brain if sessions.get(brain) else ("chatgpt" if brain == "claude" else "claude")
+    run = run_codex if use == "chatgpt" else run_claude
+    text, _, _ = run(ask, sessions.get(use), (), model if use == brain else "", effort if use == brain else "")
+    sessions.clear(); sessions["summary"] = text.strip()
+    return "Ingatan dah dipadatkan. Aku masih ingat benda penting projek ni."
 
 
 DONE_WORDS = ["Siap.", "Dah.", "Beres.", "Okay, dah.", "Siap!"]
@@ -480,7 +503,7 @@ def load_project(path):
 def save_project(path, history, sessions):
     if not path: return   # an unsaved project's chat lives until it is saved (then it moves with it) or the app quits
     d = project_store(path); d.mkdir(parents=True, exist_ok=True)
-    write_json(d / "history.json", history[-200:]); write_json(d / "sessions.json", sessions)
+    write_json(d / "history.json", history); write_json(d / "sessions.json", sessions)
     write_json(d / "meta.json", {"path": path, "t": time.time()})
 
 
@@ -569,13 +592,15 @@ def main():
         log(f"message ({brain}): {texts[-1][:120]!r}")
         t0 = time.time()
         try:
-            reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
+            if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
+                reply = compact(brain, sessions, model, effort)
+            else:
+                reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
             reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
             log(f"error: {e}")
         last_brain = brain; settings["last_brain"] = brain
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
-        history = history[-200:]
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)
         save_project(proj, history, sessions)
         try: call("adzim.reply", {"text": reply})
