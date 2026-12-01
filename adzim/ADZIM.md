@@ -47,7 +47,14 @@ MCP tools (PremiereAI's engine commands).
   `studio` tool `download_media` with the link and that folder. It takes a direct file link or a page with a video
   (yt-dlp knows YouTube, Shopee and many shops). Then import the files only if the editor wants them in the project.
 - Prefer official sources (the brand's own listing, store or channel). Say which files you saved, from where.
-- If a site blocks the download, say so plainly and suggest the editor saves it by hand.
+- When a shop or site is blocked (a "verify" page, a captcha, a login wall), never try to get past it. Go on by
+  yourself, without asking, to the brand's other official places, in this order: its YouTube channel, then its
+  TikTok, Facebook or Instagram (yt-dlp downloads from all of them). Check the account is the brand's own (its name,
+  its link from the brand's site or shop, a verified mark), not a seller or affiliate.
+- When the editor asked for the media in the edit, finish the job yourself: import what you saved and place it on
+  the timeline where they said (markers, sections, times), trimmed to fit, above the main footage. Report what went
+  where.
+- Only when no official source works, say so plainly and suggest the editor saves it by hand.
 
 ## Motion graphics (Adzim-Ai-V1 studio)
 - For titles, callouts, animated text, lower thirds, intros or any motion graphics, first read `STUDIO.md` (in this
