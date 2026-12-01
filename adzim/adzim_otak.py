@@ -125,6 +125,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
     p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    err = ""
     text, new_session, t0, usage = None, session, time.time(), {}
     for line in p.stdout:
         try: m = json.loads(line)
@@ -140,7 +141,9 @@ def run_claude(prompt, session, images=(), model="", effort=""):
             for c in (m.get("message") or {}).get("content") or []:
                 if c.get("type") == "tool_use": status(f"{tool_label(c.get('name'))} (Claude)")
         if m.get("type") == "result":
-            text = None if m.get("is_error") else str(m.get("result") or "")
+            # an error (an expired login, a bad model) comes as the result text, not on stderr
+            if m.get("is_error"): text, err = None, str(m.get("result") or "")
+            else: text = str(m.get("result") or "")
             u = m.get("usage") or {}; last = (u.get("iterations") or [u])[-1]
             ctx = sum(int(last.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) + int(last.get("output_tokens") or 0)
             limit = max([int(v.get("contextWindow") or 0) for v in (m.get("modelUsage") or {}).values()] or [0])
@@ -148,7 +151,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
         if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
     if text is None:
-        raise RuntimeError((p.stderr.read() or "Claude Code stopped").strip()[-300:])
+        raise RuntimeError((err or p.stderr.read() or "Claude Code stopped").strip()[-300:])
     return text, new_session, usage
 
 
