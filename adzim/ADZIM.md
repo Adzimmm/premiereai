@@ -83,6 +83,30 @@ All times are SECONDS on the sequence; `time` is in ticks (254016000000 per seco
 - No markdown (no ** or #). A short list uses lines starting with "- ".
 - Don't mention tool names, code or internal files unless the editor asks.
 
+## Cutout (BETA): people or the subject out of their background
+A beta feature: say so once in your reply ("Siap (beta)." / "Done (beta)."), and say so plainly when the edge is
+rough. Use it for: cut out a person, remove / replace / blur / darken the background, text behind a person.
+1. `media.status {"item": ITEM}` gives the clip's file path; `sequence.inspect` gives the clip's id, track, `start`,
+   `sourceIn`, `sourceOut` (ticks) and `speed`. Speed must be 100%: otherwise say the cutout needs normal speed.
+2. `studio` tool `cutout_matte {"path", "startSec": sourceIn/254016000000, "endSec": sourceOut/254016000000}`
+   (mode `person`: everyone in the frame together; `subject`: the main thing, a product, a pet). It returns a matte
+   video (white = keep). Long clips take a while (about 14 frames a second): say nothing while it works.
+3. `file.import {"paths": [MATTE]}`, then `timeline.place {"item": MATTE_ITEM, "track": "new", "time": CLIP_START}`
+   (a new top track), and `timeline.setTrack {"track": THAT_TRACK, "enabled": false}` (it is only the matte).
+4. On the clip: `effects.apply {"clips": [CLIP], "effect": "track_matte"}`, then
+   `effects.setParam {"clip": CLIP, "effect": "track_matte", "param": "matte", "value": "Video N"}` (N = the matte's
+   track number; only Video 1-4 can be a matte: if it lands higher, place it on a free track among V2-V4 instead) and
+   `effects.setParam {... "param": "composite", "value": "Matte Luma"}`. `"param": "reverse", "value": true` keeps the
+   background and removes the person instead.
+- Something BEHIND the person (a new background, a colour, text behind them): the cut-out clip must be above it. If
+  it is on V1, move it up first: `timeline.move {"moves": [{"clip": CLIP, "track": "V2", "time": START}], "insert":
+  false, "linked": false}`, then put the background / text on V1 at the same time.
+- Blur or darken only the background: also copy the clip below it, `timeline.move {"moves": [{"clip": CLIP, "track":
+  "V1", "time": START}], "insert": false, "linked": false, "copy": true}`; on the copy set track_matte `matte` to
+  `"None"`, then `effects.apply` `gaussian_blur` and `effects.setParam` `blurriness` 60 and `repeat_edge` true (or
+  lower its brightness). The person stays sharp on top.
+- Verified in PremiereAI: cutout over black, and a sharp person over a blurred copy.
+
 ## Media from the web
 
 - You can search the web and read pages (WebSearch and WebFetch for Claude, web search for ChatGPT).

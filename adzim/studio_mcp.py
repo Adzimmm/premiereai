@@ -10,6 +10,8 @@ Media from the web:
   download_media   save a video or picture from a URL (a file, or a page yt-dlp knows) into a folder under the home folder
   keep_image       copy a picture ChatGPT generated (~/.codex/generated_images) into the editor's folder
   generate_image   make a picture with ChatGPT's image generation (Codex), whatever brain asks, and save it
+Beta:
+  cutout_matte     BETA: a black-and-white matte video of the people (or main subject) in a clip, by Apple Vision on this Mac
 
 Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.task).
 """
@@ -334,6 +336,59 @@ def generate_image(a):
     finally:
         task(done="Picture ready")
 
+
+# ---------------------------------------------------------------- BETA: cutout mattes (Apple Vision)
+
+MATTES = Path.home() / "Adzim/PremiereAI/Mattes"
+
+
+def vision_matte_tool():
+    """adzim/vision_matte.swift, compiled once into the data folder (rebuilt when the source is newer)."""
+    exe, src = DIR / "bin/vision_matte", HERE / "vision_matte.swift"
+    if not exe.exists() or exe.stat().st_mtime < src.stat().st_mtime:
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        task("Cutout (beta)", None, "Preparing Apple Vision (first time only)")
+        r = subprocess.run(["swiftc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
+        if r.returncode: raise RuntimeError("could not build the matte tool: " + r.stderr[-500:])
+    return str(exe)
+
+
+def cutout_matte(a):
+    src = Path(os.path.expanduser(a.get("path") or "")).resolve()
+    if not src.is_file():
+        return err(f"no such video: {src}")
+    mode = a.get("mode") or "person"
+    if mode not in ("person", "subject"):
+        return err("mode is person or subject")
+    quality = a.get("quality") or "accurate"
+    start, end = float(a.get("startSec") or 0), a.get("endSec")
+    MATTES.mkdir(parents=True, exist_ok=True)
+    tag = f"{int(start)}s" + (f"-{int(float(end))}s" if end is not None else "")
+    out = MATTES / f"{safe_name(src.stem)}-{mode}-{tag}-matte.mp4"
+    cmd = [vision_matte_tool(), str(src), str(out), "--mode", mode, "--quality", quality, "--start", str(start)]
+    if end is not None: cmd += ["--end", str(float(end))]
+    task("Cutout (beta)", 0, f"Apple Vision: {src.name}")
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        frames = fps = None
+        for line in p.stdout:
+            w = line.split()
+            if w[:1] == ["progress"] and len(w) == 3:
+                task("Cutout (beta)", min(99, int(100 * int(w[1]) / max(1, int(w[2])))), f"Apple Vision: frame {w[1]}")
+            elif w[:1] == ["done"]:
+                frames, fps = int(w[-2]), float(w[-1])
+        p.wait()
+        if p.returncode or not out.exists():
+            return err("the matte failed: " + p.stderr.read().strip()[-400:])
+        return ok({"matte": str(out), "frames": frames, "fps": fps, "mode": mode, "startSec": start, "beta": True,
+                   "how": "white = keep, black = cut away. Import it, place it on the track ABOVE the clip at the same "
+                          "start (it starts at the source's startSec), set that track's output off, then give the clip "
+                          "Track Matte Key with matte = that track and Composite Using = Matte Luma (Reverse to keep the "
+                          "background instead). See 'Cutout (beta)' in your instructions."})
+    finally:
+        task(done="Cutout (beta) ready")
+
+
 # ---------------------------------------------------------------- MCP plumbing
 
 def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
@@ -397,8 +452,20 @@ TOOLS = [
          "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "the sequence's shape"},
          "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
+    {"name": "cutout_matte",
+     "description": "BETA. Cut out the PEOPLE (mode person) or the MAIN SUBJECT (mode subject) of a video clip with "
+                    "Apple Vision, on this Mac: makes a black-and-white matte video (white = keep) the same size and "
+                    "timing as the source, for Track Matte Key. Use it for: cutout a person, remove/replace/blur/darken "
+                    "the background, text behind a person. person mode takes everyone in the frame together (it can't "
+                    "pick one person). About 14 frames a second. Tell the editor it is a beta feature.",
+     "inputSchema": {"type": "object", "required": ["path"], "properties": {
+         "path": {"type": "string", "description": "the clip's source media file (absolute path)"},
+         "mode": {"type": "string", "enum": ["person", "subject"], "description": "default person"},
+         "quality": {"type": "string", "enum": ["fast", "balanced", "accurate"], "description": "default accurate (about 14 frames a second); fast or balanced for long clips (about 30 a second)"},
+         "startSec": {"type": "number", "description": "source time where the clip's in point is (default 0)"},
+         "endSec": {"type": "number", "description": "source time of the clip's out point (default: the end)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image}
+CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte}
 
 
 def main():
