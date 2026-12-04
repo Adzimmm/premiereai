@@ -1376,24 +1376,95 @@ pub(crate) fn row_fill(r: Rect) -> Rect {
 /// with no value change — so a Scale scrub that pauses between percents is still one undo (#887). A
 /// change that brings its own `merge` key (a Program monitor handle changing several parameters)
 /// keeps it.
+/// PremiereAI: an edit of the clip shown here goes to every other selected clip of the same kind (video or audio)
+/// too, so several clips selected in the Timeline change together. An effect given by its index is matched by its
+/// kind and order on each clip (the second Gaussian Blur to the second Gaussian Blur); a clip without it is left
+/// alone. Keyframe edits stay on the clip shown (their times are that clip's).
+fn fan_out(app: &FilmcraftApp, actions: Vec<(String, Value)>) -> (Vec<(String, Value)>, usize) {
+    let selection = &app.session.state.selection;
+    let Some(seq) = app.session.active_sequence() else { return (actions, 0) };
+    if selection.len() < 2 {
+        return (actions, 0);
+    }
+    let kind_of = |c: ClipId| seq.find_item(c).and_then(|(tid, it)| Some((it, seq.track(tid)?.kind)));
+    let mut out = Vec::with_capacity(actions.len());
+    let mut extra = Vec::new();
+    for (cmd, p) in actions {
+        let fans = matches!(cmd.as_str(), "effects.setParam" | "effects.reset");
+        let src = p.get("clip").and_then(Value::as_u64).map(ClipId);
+        if let (true, Some(src)) = (fans, src)
+            && selection.contains(&src)
+            && let Some((src_it, src_kind)) = kind_of(src)
+        {
+            // the effect: by id (motion, opacity, volume …) or by its index on the shown clip
+            let key = if cmd == "effects.reset" { "index" } else { "effect" };
+            let by_index = p.get(key).and_then(Value::as_u64).map(|i| i as usize);
+            let nth = by_index.and_then(|i| {
+                let id = &src_it.effects.get(i)?.effect;
+                Some((id.clone(), src_it.effects[..i].iter().filter(|e| &e.effect == id).count()))
+            });
+            for &c in selection.iter().filter(|c| **c != src) {
+                let Some((it, kind)) = kind_of(c) else { continue };
+                if kind != src_kind {
+                    continue;
+                }
+                let mut q = p.clone();
+                q["clip"] = json!(c.0);
+                if let Some((id, n)) = &nth {
+                    let Some(i) = it.effects.iter().enumerate().filter(|(_, e)| &e.effect == id).nth(*n).map(|(i, _)| i) else { continue };
+                    q[key] = json!(i);
+                } else if by_index.is_some() {
+                    continue;
+                }
+                extra.push((cmd.clone(), q));
+            }
+        }
+        out.push((cmd, p));
+    }
+    let n = extra.len();
+    out.extend(extra);
+    (out, n)
+}
+
 pub(crate) fn run(app: &mut FilmcraftApp, ctx: &egui::Context, actions: Vec<(String, Value)>) {
+    let primary = actions.len();
+    let (actions, _) = fan_out(app, actions);
     let (down, press) = ctx.input(|i| (i.pointer.any_down(), i.pointer.press_start_time()));
     let key = egui::Id::unique("effect-controls-drag-step");
     let begun = ctx.data(|d| d.get_temp::<Option<f64>>(key)).flatten();
     let mut wrote = false;
-    for (cmd, mut p) in actions {
-        if cmd == "effects.setParam" && down {
-            if p.get("merge").is_none() {
-                p["merge"] = json!(true);
+    let fanned = actions.len() > primary && !down;
+    let mut error = None;
+    let mut each = |s: &mut filmcraft_engine::Session| {
+        for (k, (cmd, mut p)) in actions.into_iter().enumerate() {
+            if cmd == "effects.setParam" && down {
+                if p.get("merge").is_none() {
+                    p["merge"] = json!(true);
+                }
+                // only the first write of a frame begins the step: a handle that changes several
+                // parameters at once (position and anchor point) sends them together
+                p["begin"] = json!(begun != press && !wrote);
+                wrote = true;
             }
-            // only the first write of a frame begins the step: a handle that changes several
-            // parameters at once (position and anchor point) sends them together
-            p["begin"] = json!(begun != press && !wrote);
-            wrote = true;
+            // the other selected clips follow quietly: one without this setting is just left as it is
+            if let Err(e) = s.execute(&cmd, p)
+                && k < primary
+            {
+                error = Some(e.to_string());
+            }
         }
-        if let Err(e) = app.session.execute(&cmd, p) {
-            app.ui.status = e.to_string();
-        }
+    };
+    if fanned {
+        // a click or typed value on several clips: one undo step
+        let _ = app.session.edit_group("Change Selected Clips", |s| {
+            each(s);
+            Ok(())
+        });
+    } else {
+        each(&mut app.session);
+    }
+    if let Some(e) = error {
+        app.ui.status = e;
     }
     if down && (wrote || begun.is_some()) {
         ctx.data_mut(|d| d.insert_temp(key, press));
