@@ -31,3 +31,18 @@ pub fn paint_wordmark(ui: &egui::Ui, left_center: egui::Pos2, height: f32, dark:
     ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
     Some(r)
 }
+
+const TIKTOK_GUIDE: &[u8] = include_bytes!("../../../assets/adzim/tiktok-guide-9x16.png");
+
+/// PremiereAI: the TikTok UI guide (1080x1920, transparent) drawn over a 9:16 monitor picture.
+pub fn tiktok_guide(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("adzim-tiktok-guide");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(t);
+    }
+    let img = image::load_from_memory_with_format(TIKTOK_GUIDE, image::ImageFormat::Png).ok()?.to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let tex = ctx.load_texture("adzim-tiktok-guide", color, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}

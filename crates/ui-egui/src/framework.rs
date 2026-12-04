@@ -78,9 +78,25 @@ pub fn install_headless_with(ctx: &Context, system: Arc<dyn WindowSystem>) {
 /// Scale, View ▸ Reset Interface Zoom, [`zoom_keys`]); the runtime writes it back unchanged. With
 /// `--control-input-only` the runtime drops the window system's input of the OS windows it hosts (a floated panel);
 /// the app's `raw_input_hook` drops the main window's.
+/// PremiereAI's craft-ui theme (`assets/adzim/premiereai-theme.json`).
+static PREMIEREAI_THEME: LazyLock<Option<Arc<craft_theme::ThemeDef>>> = LazyLock::new(|| {
+    match craft_theme::format::parse(include_bytes!("../../../assets/adzim/premiereai-theme.json")) {
+        Ok(file) => Some(Arc::new(file.theme)),
+        Err(e) => {
+            log::warn!("PremiereAI theme: {}", e.0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
+            None
+        }
+    }
+});
+
 pub fn before_input(ctx: &Context, app: &FilmcraftApp) {
     let mode = if app.ui.dark { Mode::Dark } else { Mode::Light };
-    let root = RootEnv::new().mode(mode).scale(Scale::new(ctx.zoom_factor()));
+    let mut root = RootEnv::new().mode(mode).scale(Scale::new(ctx.zoom_factor()));
+    // PremiereAI: craft-ui's tab strips, frames and controls in the app's own darkest greys (its
+    // built-in theme paints them a light #424242), with the Settings ▸ Appearance highlight as accent.
+    if let Some(def) = PREMIEREAI_THEME.as_ref() {
+        root = root.library_theme(Arc::clone(def)).accent(craft_theme::Rgba::from_hex(&app.session.prefs.appearance.highlight_color));
+    }
     let window_input = if app.control_input_only { WindowInput::Dropped } else { WindowInput::Live };
     embed::before_input(ctx, |_output| {
         FrameInput::new(root).commands(CommandInput::new().overrides(Arc::clone(&OVERRIDES))).host(Arc::clone(&HOST)).window_input(window_input)
@@ -308,5 +324,13 @@ pub fn zoom_keys(ctx: &Context) {
     }
     if ctx.input_mut(|input| input.consume_shortcut(&ZOOM_OUT)) {
         egui::gui_zoom::zoom_out(ctx);
+    }
+}
+
+#[cfg(test)]
+mod premiereai_theme_tests {
+    #[test]
+    fn premiereai_theme_parses() {
+        assert!(super::PREMIEREAI_THEME.is_some());
     }
 }

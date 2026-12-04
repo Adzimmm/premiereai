@@ -41,6 +41,8 @@ use crate::theme::Tokens;
 
 /// Chat lines kept in memory (oldest dropped first).
 const MAX_LINES: usize = 200;
+/// History steps kept (oldest dropped first).
+const MAX_ACTIVITY: usize = 2000;
 /// Longest message accepted from the editor or the brain (characters).
 const MAX_CHARS: usize = 8000;
 /// Files attached to one message at most.
@@ -63,6 +65,33 @@ pub struct Line {
     /// Media the editor attached as references (absolute paths on this Mac).
     pub files: Vec<String>,
     /// Seconds since the Unix epoch.
+    pub t: f64,
+    /// PremiereAI: this reply says the brain ("claude" or "chatgpt") must log in again: a button opens a Terminal for it.
+    pub login: Option<String>,
+}
+
+/// One step Adzim took (its status line) or a message, with its time: the History window.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Activity {
+    pub t: f64,
+    pub line: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// One fork commit in this build's release notes (`Resources/adzim/release-notes.json`, written by make_app.sh).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Note {
+    pub commit: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// A build of PremiereAI this Mac ran (`<data>/adzim/versions.json`), newest last.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Installed {
+    pub commit: String,
+    pub label: String,
     pub t: f64,
 }
 
@@ -121,6 +150,15 @@ pub struct Chat {
     lite_saved: Option<LiteSaved>,
     /// This build and the fork's newer commits (see [`update_tick`]).
     pub update: Update,
+    /// PremiereAI: what Adzim did, with times (History), read from `<data>/adzim/activity.jsonl` once.
+    activity: Vec<Activity>,
+    activity_loaded: bool,
+    history_open: bool,
+    /// Release notes: this build's notes, the builds this Mac ran, the window, and whether this build's notes were seen.
+    notes: Option<Vec<Note>>,
+    installed: Vec<Installed>,
+    notes_open: bool,
+    notes_unseen: bool,
 }
 
 /// The playback settings before Lite: both monitors' Playback / Paused Resolution and High Quality Playback, and proxies.
@@ -316,7 +354,7 @@ impl Chat {
     fn push(&mut self, from_editor: bool, text: String, files: Vec<String>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
-        self.lines.push(Line { id, from_editor, text, files, t: now() });
+        self.lines.push(Line { id, from_editor, text, files, t: now(), login: None });
         if self.lines.len() > MAX_LINES {
             let drop = self.lines.len() - MAX_LINES;
             self.lines.drain(..drop);
@@ -388,9 +426,48 @@ impl Chat {
         if text.is_empty() {
             text = "(references attached)".to_string();
         }
+        self.log(format!("You: {}", short(&text, 120)), "editor");
         let id = self.push(true, text, files);
         self.pending.push(id);
         self.draft.clear();
+    }
+
+    /// Adds a step to History (and to `<data>/adzim/activity.jsonl`); the same line twice in a row is kept once.
+    fn log(&mut self, line: String, kind: &str) {
+        self.load_activity();
+        if line.trim().is_empty() || self.activity.last().is_some_and(|a| a.line == line) {
+            return;
+        }
+        let a = Activity { t: now(), line, kind: kind.to_string() };
+        if let Some(d) = adzim_dir() {
+            use std::io::Write as _;
+            let _ = std::fs::create_dir_all(&d);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join("activity.jsonl")) {
+                let _ = writeln!(f, "{}", serde_json::to_string(&a).unwrap_or_default());
+            }
+        }
+        self.activity.push(a);
+        if self.activity.len() > MAX_ACTIVITY {
+            let drop = self.activity.len() - MAX_ACTIVITY;
+            self.activity.drain(..drop);
+        }
+    }
+
+    fn load_activity(&mut self) {
+        if std::mem::replace(&mut self.activity_loaded, true) {
+            return;
+        }
+        let text = adzim_dir().and_then(|d| std::fs::read_to_string(d.join("activity.jsonl")).ok()).unwrap_or_default();
+        let mut all: Vec<Activity> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if all.len() > MAX_ACTIVITY {
+            all.drain(..all.len() - MAX_ACTIVITY);
+            // keep the file short too
+            if let Some(d) = adzim_dir() {
+                let body: String = all.iter().filter_map(|a| serde_json::to_string(a).ok()).map(|l| l + "\n").collect();
+                let _ = std::fs::write(d.join("activity.jsonl"), body);
+            }
+        }
+        self.activity = all;
     }
 
     /// One control request for the panel (`adzim.*`), or None when the method is not ours.
@@ -411,7 +488,16 @@ impl Chat {
             }
             "adzim.reply" => match p.get("text").and_then(Value::as_str).map(clip) {
                 Some(text) if !text.is_empty() => {
+                    let login = p.get("login").and_then(Value::as_str).map(str::to_string);
+                    if login.is_some() {
+                        self.log(format!("{} needs a new login", if login.as_deref() == Some("chatgpt") { "ChatGPT" } else { "Claude" }), "error");
+                    } else if p.get("done").and_then(Value::as_bool).unwrap_or(true) {
+                        self.log(format!("Adzim: {}", short(&text, 120)), "reply");
+                    }
                     let id = self.push(false, text, Vec::new());
+                    if let Some(l) = self.lines.iter_mut().find(|l| l.id == id) {
+                        l.login = login;
+                    }
                     if p.get("done").and_then(Value::as_bool).unwrap_or(true) {
                         self.busy = false;
                         self.status.clear();
@@ -426,6 +512,8 @@ impl Chat {
                 }
                 if let Some(l) = p.get("line").and_then(Value::as_str) {
                     self.status = l.chars().take(200).collect();
+                    let line = self.status.clone();
+                    self.log(line, "step");
                 }
                 Ok(Value::Null)
             }
@@ -1397,6 +1485,31 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let sep_y = ui.cursor().min.y;
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
+    // PremiereAI: History (what Adzim did, with times) and Release notes (what each build changed)
+    load_notes(chat);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        let small = |label: &str| egui::Button::new(RichText::new(label).font(Tokens::ui(11.5)).color(t.text_dim)).fill(t.control_well).corner_radius(10.0);
+        let h = ui.add(small("History")).on_hover_text("What Adzim did, with times");
+        if h.clicked() {
+            chat.history_open = !chat.history_open;
+            chat.load_activity();
+        }
+        app.auto.add_response("adzim.history", &h, "History");
+        let label = if chat.notes_unseen { "What's new •" } else { "What's new" };
+        let n = ui.add(small(label)).on_hover_text("Release notes: what each PremiereAI build changed");
+        if n.clicked() {
+            chat.notes_open = !chat.notes_open;
+            if chat.notes_unseen {
+                chat.notes_unseen = false;
+                save_seen(chat);
+            }
+        }
+        app.auto.add_response("adzim.releaseNotes", &n, "Release notes");
+    });
+    ui.add_space(4.0);
+    history_window(chat, ui.ctx(), &t);
+    notes_window(chat, ui.ctx(), &t);
     if let Some(r) = update_banner(chat, ui, &t) {
         app.auto.add_response("adzim.update", &r, "Update PremiereAI");
     }
@@ -1479,6 +1592,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                         chip(ui, &t, f, false);
                                     }
                                 });
+                            }
+                            if let Some(b) = &l.login {
+                                ui.add_space(6.0);
+                                let name = if b == "chatgpt" { "ChatGPT" } else { "Claude" };
+                                let r = ui.add(egui::Button::new(RichText::new(format!("Log in to {name}")).font(Tokens::semibold(12.0)).color(Color32::WHITE)).fill(t.accent).corner_radius(8.0))
+                                    .on_hover_text("Opens Terminal with the login command");
+                                if r.clicked() {
+                                    open_login(b);
+                                }
                             }
                         });
                     });
@@ -1672,4 +1794,172 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if app.adzim.busy || !app.adzim.pending.is_empty() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
+}
+
+// ---- PremiereAI: login, History and Release notes
+
+/// Opens Terminal with the brain's login command (`claude auth login` or `codex login`).
+fn open_login(brain: &str) {
+    let cmd = if brain == "chatgpt" { "codex login" } else { "claude auth login" };
+    let script = format!(
+        "tell application \"Terminal\"\nactivate\ndo script \"export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; clear; echo 'PremiereAI: log in, then go back to PremiereAI and send your message again.'; {cmd}\"\nend tell"
+    );
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// This Mac's offset from UTC (seconds), read once from `date +%z` (Malaysia: +0800).
+fn utc_offset() -> i32 {
+    static OFF: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let z = std::process::Command::new("/bin/date").arg("+%z").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let (sign, d) = if let Some(r) = z.strip_prefix('-') { (-1, r) } else { (1, z.trim_start_matches('+')) };
+        let n: i32 = d.parse().unwrap_or(0);
+        sign * ((n / 100) * 3600 + (n % 100) * 60)
+    })
+}
+
+/// "14:05:09", or "4 Dec 2026" with `with_day`, in this Mac's time zone.
+fn clock(t: f64, with_day: bool) -> String {
+    let off = chrono::FixedOffset::east_opt(utc_offset()).unwrap_or(chrono::FixedOffset::east_opt(0).expect("zero offset"));
+    let Some(d) = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&off)) else { return String::new() };
+    if with_day { d.format("%-d %b %Y").to_string() } else { d.format("%H:%M:%S").to_string() }
+}
+
+fn history_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
+    if !chat.history_open {
+        return;
+    }
+    let mut open = true;
+    let mut clear = false;
+    egui::Window::new("Adzim History").id(egui::Id::unique("adzim-history-window")).open(&mut open).default_size(vec2(460.0, 420.0)).collapsible(false).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} steps", chat.activity.len())).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clear = ui.small_button("Clear").clicked();
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if chat.activity.is_empty() {
+                ui.label(RichText::new("Nothing yet: what Adzim does shows here, with the time.").color(t.text_dim));
+            }
+            let mut day = String::new();
+            for a in chat.activity.iter().rev() {
+                let d = clock(a.t, true);
+                if d != day {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&d).font(Tokens::semibold(11.5)).color(t.text));
+                    day = d;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(clock(a.t, false)).font(Tokens::mono(11.0)).color(t.text_faint));
+                    let c = match a.kind.as_str() {
+                        "editor" => t.accent_hover,
+                        "error" => Color32::from_rgb(0xff, 0x4d, 0x5e),
+                        "reply" => Color32::from_rgb(0x3f, 0xd0, 0x8a),
+                        _ => t.text,
+                    };
+                    ui.label(RichText::new(&a.line).font(Tokens::ui(12.0)).color(c));
+                });
+            }
+        });
+    });
+    if clear {
+        chat.activity.clear();
+        if let Some(d) = adzim_dir() {
+            let _ = std::fs::write(d.join("activity.jsonl"), "");
+        }
+    }
+    chat.history_open = open;
+}
+
+/// Reads this build's release notes and records this build in `versions.json` (once).
+fn load_notes(chat: &mut Chat) {
+    if chat.notes.is_some() {
+        return;
+    }
+    let notes: Vec<Note> = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent()?.parent().map(|c| c.join("Resources/adzim/release-notes.json")))
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    chat.notes = Some(notes);
+    let Some(dir) = adzim_dir() else { return };
+    let f = dir.join("versions.json");
+    let v: Value = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    chat.installed = v.get("installed").cloned().and_then(|x| serde_json::from_value(x).ok()).unwrap_or_default();
+    let seen = v.get("seen").and_then(Value::as_str).unwrap_or_default().to_string();
+    if chat.update.build.is_none() {
+        chat.update.build = read_build();
+    }
+    let Some(b) = chat.update.build.clone() else { return };
+    if chat.installed.last().is_none_or(|i| i.commit != b.commit) {
+        chat.installed.push(Installed { commit: b.commit.clone(), label: b.label(), t: now() });
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&f, json!({ "installed": chat.installed, "seen": seen }).to_string());
+    }
+    // a new build since the notes were last opened (not the very first one this Mac ran)
+    chat.notes_unseen = seen != b.commit && chat.installed.len() > 1;
+}
+
+fn save_seen(chat: &Chat) {
+    let (Some(dir), Some(b)) = (adzim_dir(), chat.update.build.as_ref()) else { return };
+    let _ = std::fs::write(dir.join("versions.json"), json!({ "installed": chat.installed, "seen": b.commit }).to_string());
+}
+
+fn notes_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
+    if !chat.notes_open {
+        return;
+    }
+    let mut open = true;
+    let notes = chat.notes.clone().unwrap_or_default();
+    let installed = chat.installed.clone();
+    let this = chat.update.build.clone();
+    egui::Window::new("PremiereAI Release Notes").id(egui::Id::unique("adzim-notes-window")).open(&mut open).default_size(vec2(520.0, 480.0)).collapsible(false).show(ctx, |ui| {
+        if let Some(b) = &this {
+            ui.label(RichText::new(format!("This build: PremiereAI {}", b.label())).font(Tokens::semibold(12.5)).color(t.text));
+            if !b.built.is_empty() {
+                ui.label(RichText::new(format!("Built {}", b.built.replace('T', " ").trim_end_matches('Z'))).font(Tokens::ui(11.0)).color(t.text_dim));
+            }
+        } else {
+            ui.label(RichText::new("Development build: no release notes").color(t.text_dim));
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // the notes are newest first; each build this Mac ran heads the changes it brought
+            let pos = |c: &str| notes.iter().position(|n| n.commit == c);
+            let mut starts: Vec<(usize, &Installed)> = installed.iter().rev().filter_map(|i| pos(&i.commit).map(|p| (p, i))).collect();
+            starts.sort_by_key(|(p, _)| *p);
+            starts.dedup_by_key(|(p, _)| *p);
+            let mut shown_head = None;
+            for (k, n) in notes.iter().enumerate() {
+                if let Some((_, i)) = starts.iter().find(|(p, _)| *p == k) {
+                    ui.add_space(8.0);
+                    let new = this.as_ref().is_some_and(|b| b.commit == i.commit);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Build {}", i.label)).font(Tokens::semibold(13.0)).color(if new { t.accent_hover } else { t.text }));
+                        ui.label(RichText::new(format!("installed {} {}", clock(i.t, true), &clock(i.t, false)[..5])).font(Tokens::ui(11.0)).color(t.text_dim));
+                    });
+                    shown_head = Some(k);
+                } else if shown_head.is_none() && k == 0 {
+                    ui.label(RichText::new("Changes").font(Tokens::semibold(13.0)).color(t.text));
+                    shown_head = Some(0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(n.date.get(..10).unwrap_or(&n.date)).font(Tokens::mono(11.0)).color(t.text_faint));
+                    ui.label(RichText::new(&n.subject).font(Tokens::ui(12.0)).color(t.text));
+                });
+            }
+            if notes.is_empty() {
+                ui.label(RichText::new("No release notes in this build.").color(t.text_dim));
+            }
+        });
+    });
+    chat.notes_open = open;
 }

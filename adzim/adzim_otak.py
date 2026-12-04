@@ -104,14 +104,62 @@ def catalog():
 def mcp_env(): return {"ADZIM_DIR": str(DIR)}
 
 
-def tool_label(name):
-    t = str(name).split("__")[-1]
+STEP = {   # engine command prefix -> what the editor reads while Adzim works (English)
+    "timeline.place": "Placing a clip on the timeline", "timeline.move": "Moving clips on the timeline",
+    "timeline.setTrack": "Changing a track", "timeline.razor": "Cutting clips", "timeline.cut": "Cutting clips",
+    "timeline.delete": "Removing clips", "timeline.ripple": "Closing gaps", "timeline.trim": "Trimming clips",
+    "timeline.speed": "Changing clip speed", "timeline": "Editing the timeline",
+    "effects.apply": "Adding the {effect} effect", "effects.setParam": "Setting {param} on {effect}",
+    "effects.remove": "Removing an effect", "effects": "Working on effects",
+    "file.import": "Importing media", "file.newSequence": "Creating a sequence", "file.newSequenceFromClip": "Creating a sequence from a clip",
+    "file.exportFrame": "Looking at a frame", "file.exportMedia": "Exporting the video", "file.save": "Saving the project", "file": "Working with files",
+    "sequence.inspect": "Checking the timeline", "project.inspect": "Checking the project", "media.status": "Checking the media",
+    "captions": "Working on captions", "audio": "Adjusting the audio", "graphics": "Working on titles and graphics",
+    "markers": "Adding markers", "playhead": "Moving the playhead", "color": "Grading the colour", "transitions": "Adding a transition",
+}
+TOOL = {"overlay_render": "Rendering an overlay", "cloud_brief": "Sending a brief to the cloud studio", "cloud_status": "Checking the cloud studio",
+        "download_media": "Downloading media", "keep_image": "Saving an image", "generate_image": "Generating an image",
+        "cutout_matte": "Cutting out the subject (beta)", "command_list": "Finding commands", "describe_command": "Reading a command's options",
+        "doc_inspect": "Checking the timeline", "project_inspect": "Checking the project", "render_preview": "Looking at the result",
+        "render_frame": "Looking at a frame", "Read": "Reading a file", "WebFetch": "Reading a web page"}
+
+
+def step_label(cid, params=None):
+    """an engine command as a short English line: "Adding the gaussian_blur effect" """
+    cid, params = str(cid or ""), params if isinstance(params, dict) else {}
+    for k in (cid, cid.split(".")[0]):
+        if k in STEP:
+            try: return STEP[k].format(effect=params.get("effect", "an"), param=params.get("param", "a setting")).replace("the an effect", "an effect")
+            except (KeyError, IndexError): return STEP[k]
+    return f"Running {cid}" if cid else "Working"
+
+
+def tool_label(name, args=None):
+    """what a tool call is doing, in English, from its name and arguments"""
+    t, a = str(name).split("__")[-1], args if isinstance(args, dict) else {}
+    if t == "command_run": return step_label(a.get("id") or a.get("command"), a.get("params"))
+    if t in ("command_batch", "batch"):
+        steps = a.get("steps") or a.get("commands") or []
+        if steps and isinstance(steps[0], dict):
+            more = len(steps) - 1
+            return step_label(steps[0].get("id") or steps[0].get("command"), steps[0].get("params")) + (f" (+{more} more steps)" if more > 0 else "")
+    if t == "WebSearch": return f"Searching the web: {str(a.get('query', ''))[:80]}"
+    if t in TOOL: return TOOL[t]
     if "list" in t or "describe" in t: return "Finding commands"
     if "inspect" in t: return "Checking the timeline"
     if "import" in t: return "Importing media"
     if "run" in t or "batch" in t or "exec" in t: return "Editing the timeline"
     if "render" in t or "export" in t: return "Looking at the result"
     return "Working"
+
+
+LOGIN_WORDS = ("log in", "login", "logged out", "not logged", "authenticat", "unauthori", "status 401", "error 401", " 401 ", "expired",
+               "invalid api key", "oauth", "token has expired", "please run /login", "sign in")
+
+
+def needs_login(err):
+    e = str(err).lower()
+    return any(w in e for w in LOGIN_WORDS)
 
 
 def run_claude(prompt, session, images=(), model="", effort=""):
@@ -139,7 +187,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
                                [{"label": info.get("rateLimitType", "limit"), "used": float(info.get("utilization") or 0), "resets": info.get("resetsAt")}]
         if m.get("type") == "assistant":
             for c in (m.get("message") or {}).get("content") or []:
-                if c.get("type") == "tool_use": status(f"{tool_label(c.get('name'))} (Claude)")
+                if c.get("type") == "tool_use": status(tool_label(c.get("name"), c.get("input")))
         if m.get("type") == "result":
             # an error (an expired login, a bad model) comes as the result text, not on stderr
             if m.get("is_error"): text, err = None, str(m.get("result") or "")
@@ -205,7 +253,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
         new_thread = m.get("thread_id") or new_thread
         item = m.get("item") or {}
         if m.get("type") == "item.started" and "tool" in str(item.get("type", "")):
-            status(f"{tool_label(item.get('tool') or item.get('name') or '')} (ChatGPT)")
+            status(tool_label(item.get("tool") or item.get("name") or "", item.get("arguments")))
         if m.get("type") in ("error", "turn.failed"): err = json.dumps(m, ensure_ascii=False)[:300]
         if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
@@ -623,20 +671,25 @@ def main():
         texts = [m["text"] + (f" (attached: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
         log(f"message ({brain}): {texts[-1][:120]!r}")
-        t0 = time.time()
+        t0, login = time.time(), None
         try:
             if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
                 reply = compact(brain, sessions, model, effort)
             else:
                 reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
-            reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
+            if needs_login(e):
+                login = brain
+                reply = (f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
+                         f"a Terminal opens, finish the login there, then send your message again.")
+            else:
+                reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
             log(f"error: {e}")
         last_brain = brain; settings["last_brain"] = brain
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)
         save_project(proj, history, sessions)
-        try: call("adzim.reply", {"text": reply})
+        try: call("adzim.reply", {"text": reply, **({"login": login} if login else {})})
         except Exception as e: log(f"the answer did not reach VideoKraf: {e}")
         log(f"answered in {time.time() - t0:.0f} s")
 

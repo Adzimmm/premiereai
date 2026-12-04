@@ -167,6 +167,12 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
         let bar = Rect::from_min_max(pos2(ra.min.x, ra.max.y + 2.0), pos2(video_area.max.x, ra.max.y + 22.0));
         monitor_view::compare_bar(app, ui, bar, rate, drop_frame, time_display);
     }
+    // PremiereAI: the TikTok UI guide, only over a vertical 9:16 picture
+    if mv.tiktok_guide && pic.width() > 0.0 && (pic.height() / pic.width() - 16.0 / 9.0).abs() < 0.03
+        && let Some(tex) = crate::brand::tiktok_guide(&ctx)
+    {
+        ui.painter().image(tex.id(), pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(0.5));
+    }
     if mv.safe_margins {
         for (f, c) in [(0.9, Color32::from_white_alpha(120)), (0.8, Color32::from_white_alpha(90))] {
             let r = Rect::from_center_size(pic.center(), pic.size() * f);
@@ -206,6 +212,7 @@ fn shown_view(saved: &crate::state::MonitorView, cinema: bool) -> crate::state::
         mv.display = DisplayMode::Composite;
         mv.multicam = false;
         mv.safe_margins = false;
+        mv.tiktok_guide = false;
         mv.transparency_grid = false;
         mv.zoom = None;
         mv.show_rulers = false;
@@ -523,6 +530,7 @@ fn controls_row(
         monitor_view::wrench_items(app, ui, which);
         let mv = monitor_view::view_mut(app, which);
         ui.checkbox(&mut mv.safe_margins, tl!("Safe Margins"));
+        ui.checkbox(&mut mv.tiktok_guide, tl!("TikTok Guide"));
         ui.checkbox(&mut mv.show_transport, tl!("Show Transport Controls"));
         if which == Which::Source {
             let mut looping = app.source_playback.clock.looping;

@@ -25,6 +25,12 @@ cp -R adzim/styles $APP/Contents/Resources/adzim/
 cat > $APP/Contents/Resources/adzim/build.json <<JSON
 {"version": "$VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$ROOT", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 JSON
+# release notes: the fork's own commits (newest first), shown in Adzim's "What's new"
+BASE=$(git merge-base HEAD upstream/main 2>/dev/null || true)
+git log --no-merges --format='%H%x09%cI%x09%s' ${BASE:+$BASE..}HEAD -n 400 | python3 -c '
+import json, sys
+print(json.dumps([dict(zip(("commit", "date", "subject"), l.rstrip("\n").split("\t", 2))) for l in sys.stdin if l.count("\t") >= 2], ensure_ascii=False))
+' > $APP/Contents/Resources/adzim/release-notes.json
 # the overlay template (Remotion); its node_modules are installed on first use in VideoKraf's data folder
 mkdir -p $APP/Contents/Resources/adzim/overlay/src
 cp adzim/overlay/package.json $APP/Contents/Resources/adzim/overlay/
