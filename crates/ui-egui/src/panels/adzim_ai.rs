@@ -1502,8 +1502,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // PremiereAI: History (what Adzim did, with times); the release notes are in the window's header (What's new)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        let small = |label: &str| egui::Button::new(RichText::new(label).font(Tokens::ui(11.5)).color(t.text_dim)).fill(t.control_well).corner_radius(10.0);
-        let h = ui.add(small("History")).on_hover_text("What Adzim did, with times");
+        let h = round_button(ui, "adzim-history", Icon::Clock, 26.0, None, if chat.history_open { t.accent_hover } else { t.text_dim }, &t, true)
+            .on_hover_text("History: what Adzim did, with times");
         if h.clicked() {
             chat.history_open = !chat.history_open;
             chat.load_activity();
