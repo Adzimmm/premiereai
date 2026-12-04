@@ -126,10 +126,22 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let wresp = ui.interact(wr, egui::Id::unique("hdr-ws-name"), Sense::click());
     app.auto.add("header.workspaceName", wr, &ws);
     p.galley_with_override_text_color(pos2(wr.min.x + 4.0, rect.center().y - wg.size().y / 2.0), wg, if wresp.hovered() { t.text } else { t.text_dim });
+    // PremiereAI: What's new (every build's release notes), left of the workspace switch
+    let unseen = crate::panels::adzim_ai::notes_unseen(app);
+    let ng = p.layout_no_wrap(if unseen { "What's new  •".to_string() } else { "What's new".to_string() }, Tokens::ui(11.0), t.text_dim);
+    let nr = Rect::from_min_size(pos2(wr.min.x - 12.0 - ng.size().x - 16.0, rect.center().y - 11.0), vec2(ng.size().x + 16.0, 22.0));
+    let nresp = ui.interact(nr, egui::Id::unique("hdr-whats-new"), Sense::click()).on_hover_text("PremiereAI release notes, build by build");
+    app.auto.add("header.whatsNew", nr, "What's new");
+    p.rect_filled(nr, 11.0, if nresp.hovered() { t.hover } else { t.control_well });
+    p.galley_with_override_text_color(pos2(nr.min.x + 8.0, rect.center().y - ng.size().y / 2.0), ng, if unseen { t.accent_hover } else if nresp.hovered() { t.text } else { t.text_dim });
+    if nresp.clicked() {
+        crate::panels::adzim_ai::toggle_notes(app);
+    }
+    crate::panels::adzim_ai::release_notes(app, ui.ctx());
     // VideoKraf: no community button (FilmCraft's links to the ArtCraft Discord); the title uses the room
     {
         let left = left_end + 12.0;
-        let right = wr.min.x - 12.0;
+        let right = nr.min.x - 12.0;
         if right > left + 40.0 {
             let mut job = egui::text::LayoutJob::simple_singleline(title, Tokens::ui(14.0), t.tab_text_active);
             job.wrap.max_width = right - left;

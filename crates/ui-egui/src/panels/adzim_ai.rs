@@ -79,12 +79,22 @@ pub struct Activity {
     pub kind: String,
 }
 
-/// One fork commit in this build's release notes (`Resources/adzim/release-notes.json`, written by make_app.sh).
+/// One change in the release notes (`Resources/adzim/release-notes.json`, written by make_app.sh): a fork commit.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct Note {
     pub commit: String,
     pub date: String,
     pub subject: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// One PremiereAI build version (a day of development) and its changes, newest first.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Release {
+    pub version: String,
+    pub date: String,
+    pub notes: Vec<Note>,
 }
 
 /// A build of PremiereAI this Mac ran (`<data>/adzim/versions.json`), newest last.
@@ -155,7 +165,7 @@ pub struct Chat {
     activity_loaded: bool,
     history_open: bool,
     /// Release notes: this build's notes, the builds this Mac ran, the window, and whether this build's notes were seen.
-    notes: Option<Vec<Note>>,
+    notes: Option<Vec<Release>>,
     installed: Vec<Installed>,
     notes_open: bool,
     notes_unseen: bool,
@@ -180,6 +190,9 @@ pub struct Build {
     pub branch: String,
     #[serde(default)]
     pub built: String,
+    /// PremiereAI's own version ("1.7": one step per day of development), from make_app.sh.
+    #[serde(default)]
+    pub pai_version: String,
 }
 
 /// Auto-update: every 10 minutes the fork (`repo`, `branch`) is asked for commits newer than this build; Update builds
@@ -827,9 +840,10 @@ fn bundle() -> Option<std::path::PathBuf> {
 }
 
 impl Build {
-    /// "0.20.1 · 1a2b3c4"
+    /// "1.7 · 1a2b3c4" (FilmCraft's version for a build made before PremiereAI had its own)
     pub fn label(&self) -> String {
-        format!("{} · {}", self.version, &self.commit[..self.commit.len().min(7)])
+        let v = if self.pai_version.is_empty() { &self.version } else { &self.pai_version };
+        format!("{v} · {}", &self.commit[..self.commit.len().min(7)])
     }
 }
 
@@ -1485,8 +1499,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let sep_y = ui.cursor().min.y;
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
-    // PremiereAI: History (what Adzim did, with times) and Release notes (what each build changed)
-    load_notes(chat);
+    // PremiereAI: History (what Adzim did, with times); the release notes are in the window's header (What's new)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
         let small = |label: &str| egui::Button::new(RichText::new(label).font(Tokens::ui(11.5)).color(t.text_dim)).fill(t.control_well).corner_radius(10.0);
@@ -1496,20 +1509,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             chat.load_activity();
         }
         app.auto.add_response("adzim.history", &h, "History");
-        let label = if chat.notes_unseen { "What's new •" } else { "What's new" };
-        let n = ui.add(small(label)).on_hover_text("Release notes: what each PremiereAI build changed");
-        if n.clicked() {
-            chat.notes_open = !chat.notes_open;
-            if chat.notes_unseen {
-                chat.notes_unseen = false;
-                save_seen(chat);
-            }
-        }
-        app.auto.add_response("adzim.releaseNotes", &n, "Release notes");
     });
     ui.add_space(4.0);
     history_window(chat, ui.ctx(), &t);
-    notes_window(chat, ui.ctx(), &t);
     if let Some(r) = update_banner(chat, ui, &t) {
         app.auto.add_response("adzim.update", &r, "Update PremiereAI");
     }
@@ -1883,7 +1885,7 @@ fn load_notes(chat: &mut Chat) {
     if chat.notes.is_some() {
         return;
     }
-    let notes: Vec<Note> = std::env::current_exe()
+    let notes: Vec<Release> = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent()?.parent().map(|c| c.join("Resources/adzim/release-notes.json")))
         .and_then(|f| std::fs::read_to_string(f).ok())
@@ -1913,53 +1915,79 @@ fn save_seen(chat: &Chat) {
     let _ = std::fs::write(dir.join("versions.json"), json!({ "installed": chat.installed, "seen": b.commit }).to_string());
 }
 
-fn notes_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
+/// Whether a build newer than the last one whose notes were opened is running (the header's dot).
+pub fn notes_unseen(app: &mut FilmcraftApp) -> bool {
+    load_notes(&mut app.adzim);
+    app.adzim.notes_unseen
+}
+
+/// The header's What's new: opens or closes the release notes.
+pub fn toggle_notes(app: &mut FilmcraftApp) {
+    let chat = &mut app.adzim;
+    load_notes(chat);
+    chat.notes_open = !chat.notes_open;
+    if chat.notes_unseen {
+        chat.notes_unseen = false;
+        save_seen(chat);
+    }
+}
+
+/// The release notes window: every build version since PremiereAI began, newest first, each opened with a click.
+pub fn release_notes(app: &mut FilmcraftApp, ctx: &egui::Context) {
+    let t = app.tokens;
+    let chat = &mut app.adzim;
     if !chat.notes_open {
         return;
     }
     let mut open = true;
-    let notes = chat.notes.clone().unwrap_or_default();
+    let releases = chat.notes.clone().unwrap_or_default();
     let installed = chat.installed.clone();
     let this = chat.update.build.clone();
-    egui::Window::new("PremiereAI Release Notes").id(egui::Id::unique("adzim-notes-window")).open(&mut open).default_size(vec2(520.0, 480.0)).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("PremiereAI Release Notes").id(egui::Id::unique("adzim-notes-window")).open(&mut open).default_size(vec2(560.0, 520.0)).collapsible(false).show(ctx, |ui| {
         if let Some(b) = &this {
-            ui.label(RichText::new(format!("This build: PremiereAI {}", b.label())).font(Tokens::semibold(12.5)).color(t.text));
-            if !b.built.is_empty() {
-                ui.label(RichText::new(format!("Built {}", b.built.replace('T', " ").trim_end_matches('Z'))).font(Tokens::ui(11.0)).color(t.text_dim));
-            }
+            ui.label(RichText::new(format!("You are running PremiereAI {}", b.label())).font(Tokens::semibold(12.5)).color(t.text));
         } else {
-            ui.label(RichText::new("Development build: no release notes").color(t.text_dim));
+            ui.label(RichText::new("Development build").color(t.text_dim));
         }
+        let total: usize = releases.iter().map(|r| r.notes.len()).sum();
+        ui.label(RichText::new(format!("{} builds · {total} changes since development began. Click a build to see its changes.", releases.len())).font(Tokens::ui(11.0)).color(t.text_dim));
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // the notes are newest first; each build this Mac ran heads the changes it brought
-            let pos = |c: &str| notes.iter().position(|n| n.commit == c);
-            let mut starts: Vec<(usize, &Installed)> = installed.iter().rev().filter_map(|i| pos(&i.commit).map(|p| (p, i))).collect();
-            starts.sort_by_key(|(p, _)| *p);
-            starts.dedup_by_key(|(p, _)| *p);
-            let mut shown_head = None;
-            for (k, n) in notes.iter().enumerate() {
-                if let Some((_, i)) = starts.iter().find(|(p, _)| *p == k) {
-                    ui.add_space(8.0);
-                    let new = this.as_ref().is_some_and(|b| b.commit == i.commit);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Build {}", i.label)).font(Tokens::semibold(13.0)).color(if new { t.accent_hover } else { t.text }));
-                        ui.label(RichText::new(format!("installed {} {}", clock(i.t, true), &clock(i.t, false)[..5])).font(Tokens::ui(11.0)).color(t.text_dim));
-                    });
-                    shown_head = Some(k);
-                } else if shown_head.is_none() && k == 0 {
-                    ui.label(RichText::new("Changes").font(Tokens::semibold(13.0)).color(t.text));
-                    shown_head = Some(0);
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(n.date.get(..10).unwrap_or(&n.date)).font(Tokens::mono(11.0)).color(t.text_faint));
-                    ui.label(RichText::new(&n.subject).font(Tokens::ui(12.0)).color(t.text));
-                });
-            }
-            if notes.is_empty() {
+            if releases.is_empty() {
                 ui.label(RichText::new("No release notes in this build.").color(t.text_dim));
+            }
+            for (k, r) in releases.iter().enumerate() {
+                let current = this.as_ref().is_some_and(|b| b.pai_version == r.version);
+                let ran = installed.iter().any(|i| r.notes.iter().any(|n| n.commit == i.commit));
+                let mut title = format!("PremiereAI {}   ·   {}   ·   {} change{}", r.version, nice_date(&r.date), r.notes.len(), if r.notes.len() == 1 { "" } else { "s" });
+                if current {
+                    title.push_str("   ·   this build");
+                } else if ran {
+                    title.push_str("   ·   installed here");
+                }
+                let head = RichText::new(title).font(Tokens::semibold(12.5)).color(if current { t.accent_hover } else { t.text });
+                egui::CollapsingHeader::new(head).id_salt(("release", &r.version)).default_open(k == 0).show(ui, |ui| {
+                    for n in &r.notes {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("•").color(t.accent_hover));
+                            ui.label(RichText::new(&n.subject).font(Tokens::ui(12.0)).color(t.text));
+                        });
+                        if !n.body.trim().is_empty() {
+                            ui.indent(("note-body", &n.commit), |ui| {
+                                ui.label(RichText::new(n.body.trim()).font(Tokens::ui(11.0)).color(t.text_dim));
+                            });
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+                ui.add_space(2.0);
             }
         });
     });
     chat.notes_open = open;
+}
+
+/// "2026-12-04" -> "4 Dec 2026"
+fn nice_date(d: &str) -> String {
+    chrono::NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d").map_or_else(|_| d.to_string(), |x| x.format("%-d %b %Y").to_string())
 }

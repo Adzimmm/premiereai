@@ -21,16 +21,30 @@ cp adzim/brand/PremiereAI.icns $APP/Contents/Resources/PremiereAI.icns
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
 cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
 cp -R adzim/styles $APP/Contents/Resources/adzim/
+# release notes: every PremiereAI commit since the fork began (newest first), one build version per day of
+# development (1.0 the first day), shown in the header's "What's new"
+FIRST=$(git log --format=%H --grep='^VideoKraf: rebrand the fork' | tail -1)
+git log --first-parent --format='%H%x1f%cI%x1f%s%x1f%b%x1e' ${FIRST:+$FIRST^..}HEAD | python3 -c '
+import json, sys
+notes = []
+for rec in sys.stdin.read().split("\x1e"):
+    f = rec.strip("\n").split("\x1f")
+    if len(f) < 4: continue
+    body = "\n".join(l for l in f[3].strip().splitlines() if not l.startswith("Co-Authored-By"))
+    subj = f[2]
+    if subj.startswith("Merge"):   # the FilmCraft changes brought in, one line
+        subj, body = "FilmCraft update: the latest fixes and features from upstream FilmCraft", ""
+    notes.append({"commit": f[0], "date": f[1], "subject": subj, "body": body.strip()})
+days = sorted({n["date"][:10] for n in notes})
+rel = [{"version": f"1.{i}", "date": d, "notes": [n for n in notes if n["date"][:10] == d]} for i, d in enumerate(days)]
+print(json.dumps(rel[::-1], ensure_ascii=False))
+' > $WORK/release-notes.json
+PAI_VERSION=$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r[0]["version"] if r else "1.0")' $WORK/release-notes.json)
+cp $WORK/release-notes.json $APP/Contents/Resources/adzim/
 # this build, for the version in Adzim's menu and its auto-update (adzim/update.sh)
 cat > $APP/Contents/Resources/adzim/build.json <<JSON
-{"version": "$VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$ROOT", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+{"version": "$VERSION", "pai_version": "$PAI_VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$ROOT", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 JSON
-# release notes: the fork's own commits (newest first), shown in Adzim's "What's new"
-BASE=$(git merge-base HEAD upstream/main 2>/dev/null || true)
-git log --no-merges --format='%H%x09%cI%x09%s' ${BASE:+$BASE..}HEAD -n 400 | python3 -c '
-import json, sys
-print(json.dumps([dict(zip(("commit", "date", "subject"), l.rstrip("\n").split("\t", 2))) for l in sys.stdin if l.count("\t") >= 2], ensure_ascii=False))
-' > $APP/Contents/Resources/adzim/release-notes.json
 # the overlay template (Remotion); its node_modules are installed on first use in VideoKraf's data folder
 mkdir -p $APP/Contents/Resources/adzim/overlay/src
 cp adzim/overlay/package.json $APP/Contents/Resources/adzim/overlay/
