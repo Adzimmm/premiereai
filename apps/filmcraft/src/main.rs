@@ -69,7 +69,19 @@ fn app_icon() -> egui::IconData {
         include_bytes!("../../../assets/app-icon/filmcraft-nightly.png"),
     );
     let png = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 { nightly } else { stable };
+    if let Some(icon) = client_icon().and_then(|c| eframe::icon_data::from_png_bytes(&c).ok()) {
+        return icon;
+    }
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
+}
+
+/// A client build's own icon (AiClient: the app's icon with a red "CLIENT" ribbon), staged beside its brain as
+/// `adzim/app-icon.png` (Windows: `<app>\adzim\`, the Mac: `Contents/Resources/adzim/`); none in the editor's own app.
+fn client_icon() -> Option<Vec<u8>> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let mac = dir.parent().map(|c| c.join("Resources/adzim/app-icon.png"));
+    std::iter::once(dir.join("adzim/app-icon.png")).chain(mac).find(|f| f.is_file()).and_then(|f| std::fs::read(f).ok())
 }
 
 /// Print `text` (stdout, or stderr for an error). A Windows release build has no console

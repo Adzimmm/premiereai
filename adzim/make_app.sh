@@ -23,7 +23,14 @@ cp target/release/filmcraft $APP/Contents/MacOS/videokraf-engine
 cp adzim/app-launcher.zsh "$APP/Contents/MacOS/$NAME"
 (( CLIENT )) && sed -i '' "s|^CLIENT_NAME=\"\"|CLIENT_NAME=\"$NAME\"|" "$APP/Contents/MacOS/$NAME"
 chmod 755 "$APP/Contents/MacOS/$NAME"
-cp adzim/brand/PremiereAI.icns $APP/Contents/Resources/PremiereAI.icns
+# a client build has its own icon, with a red CLIENT ribbon (adzim/brand/make_client_icon.py), in the Dock while it runs
+# too (Resources/adzim/app-icon.png, read by main.rs)
+if (( CLIENT )); then
+  cp adzim/brand/PremiereAI-Client.icns "$APP/Contents/Resources/$NAME.icns"   # CFBundleIconFile is the name
+  cp adzim/brand/premiereai-client-512.png $APP/Contents/Resources/adzim/app-icon.png
+else
+  cp adzim/brand/PremiereAI.icns "$APP/Contents/Resources/$NAME.icns"
+fi
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
 cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,mcp_videokraf.py,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
 cp -R adzim/styles $APP/Contents/Resources/adzim/

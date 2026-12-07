@@ -110,6 +110,10 @@ foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_video
   Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $Adz
 }
 Copy-Item -LiteralPath (Join-Path $Root 'adzim\styles') -Destination $Adz -Recurse
+# its own icon, with a red CLIENT ribbon: the window and taskbar (app-icon.png, read by the engine) and the Start menu
+# shortcut (app.ico)
+Copy-Item -LiteralPath (Join-Path $Root 'adzim\brand\premiereai-client-256.png') -Destination (Join-Path $Adz 'app-icon.png')
+Copy-Item -LiteralPath (Join-Path $Root 'adzim\brand\premiereai-client.ico') -Destination (Join-Path $Adz 'app.ico')
 $Ov = Join-Path $Adz 'overlay\src'; New-Item -ItemType Directory -Force -Path $Ov | Out-Null
 Copy-Item -LiteralPath (Join-Path $Root 'adzim\overlay\package.json') -Destination (Join-Path $Adz 'overlay')
 foreach ($f in 'index.ts', 'lib.tsx', 'Root.tsx') { Copy-Item -LiteralPath (Join-Path $Root "adzim\overlay\src\$f") -Destination $Ov }
@@ -147,7 +151,11 @@ if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip }
 Compress-Archive -Path $Stage -DestinationPath $Zip
 
 $apps = Get-ChildItem -LiteralPath $Stage -Directory | ForEach-Object { $_.Name }
-$icons = ($apps | ForEach-Object { "Name: ""{autoprograms}\AiClient\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""" }) -join "`r`n"
+# each app's shortcut shows its own icon (adzim\app.ico, with the red CLIENT ribbon) when it has one
+$icons = ($apps | ForEach-Object {
+  $ico = if (Test-Path -LiteralPath (Join-Path $Stage "$_\adzim\app.ico")) { "; IconFilename: ""{app}\$_\adzim\app.ico""" } else { '' }
+  "Name: ""{autoprograms}\AiClient\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico"
+}) -join "`r`n"
 $iss = @"
 [Setup]
 AppId={{6E3B1C7A-5A41-4E0B-9C1E-AD21A1C1E0A1}
