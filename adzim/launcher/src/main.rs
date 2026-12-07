@@ -99,6 +99,10 @@ fn main() {
     if let Some(pid) = std::fs::read_to_string(dir.join("brain.pid")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         let _ = no_window(Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null())).status();
     }
+    // the login screen's flags and state from before: the brain checks the login again when it starts
+    for f in ["login", "login_cancel", "logout", "login.json"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
     let otak = dir.join("otak.log");
     if otak.is_file() {
         let _ = std::fs::rename(&otak, dir.join("otak.prev.log"));

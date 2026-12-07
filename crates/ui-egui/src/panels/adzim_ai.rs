@@ -169,6 +169,13 @@ pub struct Chat {
     installed: Vec<Installed>,
     notes_open: bool,
     notes_unseen: bool,
+    /// ChatGPT's login on this computer, from the brain's `<data>/adzim/login.json`: "in", "out", "waiting", "error"
+    /// ("" = not known yet), what it says, OpenAI's sign-in page while waiting, and when the file was last read.
+    login_state: String,
+    login_detail: String,
+    login_url: String,
+    login_mtime: Option<std::time::SystemTime>,
+    login_read: f64,
 }
 
 /// The playback settings before Lite: both monitors' Playback / Paused Resolution and High Quality Playback, and proxies.
@@ -380,6 +387,46 @@ fn short(name: &str, n: usize) -> String {
 }
 
 impl Chat {
+    /// Reads the brain's login.json again (at most twice a second, only when it changed).
+    fn login_tick(&mut self) {
+        let t = now();
+        if t - self.login_read < 0.5 {
+            return;
+        }
+        self.login_read = t;
+        let Some(f) = adzim_dir().map(|d| d.join("login.json")) else { return };
+        let m = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
+        if m == self.login_mtime {
+            return;
+        }
+        self.login_mtime = m;
+        let v: Value = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        self.login_state = v["state"].as_str().unwrap_or_default().to_string();
+        self.login_detail = v["detail"].as_str().unwrap_or_default().to_string();
+        self.login_url = v["url"].as_str().unwrap_or_default().to_string();
+    }
+
+    /// ChatGPT is the brain and is not signed in on this computer: the panel shows its login screen.
+    pub fn needs_login(&self) -> bool {
+        self.brain_id() == "chatgpt" && matches!(self.login_state.as_str(), "out" | "waiting" | "error")
+    }
+
+    /// A flag for the brain (login, login_cancel, logout) in Adzim's folder.
+    fn login_flag(&self, name: &str) {
+        if let Some(d) = adzim_dir() {
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(d.join(name), b"1");
+        }
+    }
+
+    /// Starts ChatGPT's sign-in: the brain runs `codex login` with no window, which opens OpenAI's page in the browser.
+    fn start_login(&mut self) {
+        self.login_flag("login");
+        self.login_state = "waiting".into();
+        self.login_detail = "Opening the sign-in page in your browser…".into();
+        self.login_url.clear();
+    }
+
     fn push(&mut self, from_editor: bool, text: String, files: Vec<String>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
@@ -1231,7 +1278,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         chat.usage_open = false;
     }
     app.auto.add_response("adzim.menu", &mark_resp, "Adzim menu");
-    let (dot, words) = if chat.busy {
+    chat.login_tick();
+    let (dot, words) = if chat.needs_login() {
+        (Color32::from_rgb(0xff, 0xb0, 0x20), if chat.login_state == "waiting" { "ChatGPT · signing in…".to_string() } else { "ChatGPT · not signed in".to_string() })
+    } else if chat.busy {
         (t.accent_hover, if chat.status.is_empty() { "Working…".to_string() } else { chat.status.clone() })
     } else if let Some(k) = &chat.task {
         (t.accent_hover, k.pct.map_or_else(|| k.label.clone(), |f| format!("{} · {:.0}%", k.label, f * 100.0)))
@@ -1534,6 +1584,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             ui.label(RichText::new(short(&chat.task_note, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
                         }
                     }
+                    // ---- ChatGPT's sign-in, through the browser (no terminal)
+                    if chat.brain_id() == "chatgpt" {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let full_w = ui.available_width();
+                        let wide = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(full_w, 26.0));
+                        if chat.login_state == "in" {
+                            ui.label(RichText::new("Signed in to ChatGPT").font(Tokens::ui(11.0)).color(t.text_dim));
+                            ui.add_space(2.0);
+                            if ui.add(wide("Log out of ChatGPT")).on_hover_text("Sign out of ChatGPT on this computer").clicked() {
+                                chat.login_flag("logout");
+                                chat.menu_open = false;
+                            }
+                        } else if ui.add(wide("Log in with ChatGPT")).on_hover_text("Opens ChatGPT's sign-in page in your browser").clicked() {
+                            chat.start_login();
+                            chat.menu_open = false;
+                        }
+                    }
                     // ---- this build
                     ui.add_space(8.0);
                     ui.separator();
@@ -1621,6 +1690,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let chat = &mut app.adzim;
 
+    // ---- ChatGPT not signed in: the login screen takes the place of the chat
+    if chat.needs_login() {
+        login_screen(chat, ui, &t);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        return;
+    }
+
     // ---- the composer's height first, so the conversation takes the rest (the input never sinks below the panel)
     let lines = chat.draft.split('\n').count().clamp(1, INPUT_MAX_LINES);
     let row_h = 18.0;
@@ -1632,6 +1708,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let roomy = list_h > 230.0;
 
     // ---- the conversation
+    let mut login_now = false;
     egui::ScrollArea::vertical()
         .id_salt("adzim-chat-scroll")
         .max_height(list_h)
@@ -1702,10 +1779,19 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             if let Some(b) = &l.login {
                                 ui.add_space(6.0);
                                 let name = if b == "chatgpt" { "ChatGPT" } else { "Claude" };
-                                let r = ui.add(egui::Button::new(RichText::new(format!("Log in to {name}")).font(Tokens::semibold(12.0)).color(Color32::WHITE)).fill(t.accent).corner_radius(8.0))
-                                    .on_hover_text("Opens Terminal with the login command");
+                                let (label, tip) = if b == "chatgpt" {
+                                    ("Log in with ChatGPT".to_string(), "Opens ChatGPT's sign-in page in your browser")
+                                } else {
+                                    (format!("Log in to {name}"), "Opens Terminal with the login command")
+                                };
+                                let r = ui.add(egui::Button::new(RichText::new(label).font(Tokens::semibold(12.0)).color(Color32::WHITE)).fill(t.accent).corner_radius(8.0))
+                                    .on_hover_text(tip);
                                 if r.clicked() {
-                                    open_login(b);
+                                    if b == "chatgpt" {
+                                        login_now = true;
+                                    } else {
+                                        open_login(b);
+                                    }
                                 }
                             }
                         });
@@ -1872,6 +1958,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if send {
         chat.send();
     }
+    if login_now {
+        chat.start_login();
+    }
 
     // ---- files dragged over the panel: it is the drop target (app/input.rs attaches them on drop)
     if chat.drop_hover {
@@ -1903,6 +1992,65 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 }
 
 // ---- PremiereAI: login, History and Release notes
+
+/// The login screen: ChatGPT is signed in to in the browser (the brain runs `codex login` with no window), and the panel
+/// follows it through `login.json`. The editor never sees a terminal.
+fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
+    let waiting = chat.login_state == "waiting";
+    ui.add_space((ui.available_height() * 0.12).min(48.0));
+    ui.vertical_centered(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+        avatar(ui.painter(), r.center(), 28.0, t);
+        ui.add_space(12.0);
+        ui.label(RichText::new("Sign in to ChatGPT").font(Tokens::semibold(16.0)).color(t.text));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Adzim works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.")
+                .font(Tokens::ui(12.0))
+                .color(t.text_dim),
+        );
+        ui.add_space(16.0);
+        if waiting {
+            ui.horizontal(|ui| {
+                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap("Waiting for you in the browser…".into(), Tokens::ui(12.0), t.text).size().x;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+                ui.label(RichText::new("Waiting for you in the browser…").font(Tokens::ui(12.0)).color(t.text));
+            });
+            if !chat.login_detail.is_empty() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(&chat.login_detail).font(Tokens::ui(11.0)).color(t.text_dim));
+            }
+            ui.add_space(12.0);
+            let again = egui::Button::new(RichText::new("Open the sign-in page again").font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
+            if ui.add_enabled(!chat.login_url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
+                open_url(&chat.login_url);
+            }
+            ui.add_space(4.0);
+            if ui.add(egui::Button::new(RichText::new("Cancel").font(Tokens::ui(12.0))).frame(false)).clicked() {
+                chat.login_flag("login_cancel");
+            }
+        } else {
+            let b = egui::Button::new(RichText::new("Log in with ChatGPT").font(Tokens::semibold(13.5)).color(Color32::WHITE))
+                .fill(t.accent)
+                .corner_radius(10.0)
+                .min_size(vec2(220.0, 36.0));
+            if ui.add(b).on_hover_text("Opens ChatGPT's sign-in page in your browser").clicked() {
+                chat.start_login();
+            }
+            if chat.login_state == "error" || chat.login_detail.contains("Try again") {
+                ui.add_space(8.0);
+                ui.label(RichText::new(&chat.login_detail).font(Tokens::ui(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+            }
+        }
+        ui.add_space(18.0);
+        ui.label(
+            RichText::new("Your password goes only to OpenAI's own page.\nAdzim's work counts toward your ChatGPT plan.")
+                .font(Tokens::ui(10.5))
+                .color(t.text_faint),
+        );
+    });
+}
 
 /// Opens a command window with the brain's login command (Windows: the app's own tools come first on PATH).
 #[cfg(windows)]

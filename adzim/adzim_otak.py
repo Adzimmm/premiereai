@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import hashlib, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -23,6 +23,9 @@ CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
 BRAINS = ("chatgpt",) if CLIENT else ("claude", "chatgpt")
 DEFAULT_BRAIN = BRAINS[0]
 WIN = os.name == "nt"
+
+
+NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: no console flashing up
 
 
 def exe(name):
@@ -102,7 +105,7 @@ def catalog():
     Codex's from `codex debug models` (what this login can use now; "ultra" left out: it hands work to helpers)"""
     cat = {"chatgpt": []} if CLIENT else {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
     try:
-        r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, text=True, timeout=30, **NO_WINDOW)
         for m in json.loads(r.stdout or "{}").get("models", []):
             if m.get("visibility") != "list": continue
             eff = [x["effort"] for x in m.get("supported_reasoning_levels", []) if x.get("effort") != "ultra"]
@@ -194,7 +197,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
-    p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
     err = ""
     text, new_session, t0, usage = None, session, time.time(), {}
     for line in p.stdout:
@@ -269,7 +272,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     pics = [a for i in images for a in ("-i", str(i))]
     base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
-    p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
     new_thread, t0, err = thread, time.time(), ""
     for line in p.stdout:
         try: m = json.loads(line)
@@ -303,7 +306,7 @@ def probe(path):
     """(seconds, "WxH" or "", audio channels) of a media file, from ffprobe"""
     try:
         r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,channels", "-of", "json", str(path)],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30, **NO_WINDOW)
         j = json.loads(r.stdout or "{}"); st = j.get("streams", [])
         v = next((x for x in st if x.get("codec_type") == "video"), {}); a = next((x for x in st if x.get("codec_type") == "audio"), {})
         return float(j.get("format", {}).get("duration") or 0), (f"{v['width']}x{v['height']}" if v.get("width") else ""), a.get("channels")
@@ -336,7 +339,7 @@ def references(files, mid):
             for k in range(6):   # six frames across the clip, small: enough to see its look, framing and content
                 at = secs * (k + 0.5) / 6 if secs else k
                 fr = out / f"{src.stem}-frame-{k + 1}.jpg"
-                subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", str(fr)], capture_output=True, timeout=60)
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{at:.2f}", "-i", str(src), "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4", str(fr)], capture_output=True, timeout=60, **NO_WINDOW)
                 if fr.exists(): frames.append(fr)
             images += frames
             lines.append(f"- Video {src.name}: {secs:.1f} s{', ' + size if size else ''} (original: {f}); frames: " + (", ".join(rel(x) for x in frames) or "none"))
@@ -424,7 +427,7 @@ def transcribe_all(language="auto"):
             detail = f"{name} ({k + 1} of {len(clips)})"
             task(label="Transcribing", pct=base, detail=detail)
             w = subprocess.Popen([exe("uv"), "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, language or "auto"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
             result, last = None, 0.0
             for line in w.stdout:
                 line = line.strip()
@@ -618,6 +621,69 @@ def show_chat(history):
     except Exception as e: log(f"could not show the project's chat: {e}")
 
 
+# ---- ChatGPT login, without a terminal: the panel's login screen drops a flag file in DIR, `codex login` runs here with
+# no window and opens OpenAI's own sign-in page in the browser (its URL is passed on too, for "Open again"), and the
+# result goes to DIR/login.json {"state": "in"|"out"|"waiting"|"error", "detail", "url", "t"}, which the panel reads.
+LOGIN = {"proc": None}
+
+
+def login_state(state, detail="", url=""):
+    write_json(DIR / "login.json", {"brain": "chatgpt", "state": state, "detail": detail, "url": url, "t": time.time()})
+
+
+def check_login():
+    """ChatGPT's login on this computer (`codex login status`: exit 0 when logged in), written to login.json"""
+    try:
+        r = subprocess.run([exe("codex"), "login", "status"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30, **NO_WINDOW)
+        out = (r.stdout + r.stderr).strip().splitlines()
+        login_state("in" if r.returncode == 0 else "out", out[-1] if out else "")
+        return r.returncode == 0
+    except FileNotFoundError:
+        login_state("error", "Codex (the ChatGPT helper) is missing from this app's tools.")
+    except Exception as e:
+        login_state("error", str(e)[:200])
+    return False
+
+
+def run_login():
+    """`codex login` in the background: it opens the browser; this waits until the editor finishes there (10 min)"""
+    try:
+        p = subprocess.Popen([exe("codex"), "login"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, encoding="utf-8", errors="replace", **NO_WINDOW)
+    except FileNotFoundError:
+        login_state("error", "Codex (the ChatGPT helper) is missing from this app's tools."); return
+    LOGIN["proc"] = p
+    login_state("waiting", "Finish signing in in your browser.")
+    timer = threading.Timer(600, p.kill); timer.start()
+    url = ""
+    for line in p.stdout:
+        log(f"codex login: {line.rstrip()[:200]}")
+        m = re.search(r"https://\S+", line)
+        if m and not url:
+            url = m.group(0); login_state("waiting", "Finish signing in in your browser.", url)
+    p.wait(); timer.cancel(); LOGIN["proc"] = None
+    if check_login():
+        log("ChatGPT: logged in"); fresh_catalog(force=True)   # the models this account can use
+    elif p.returncode not in (0, None):
+        login_state("out", "The sign-in was not finished. Try again.")
+
+
+def login_flags():
+    """the panel's login screen: login, login_cancel, logout (flag files in DIR, present once)"""
+    if (DIR / "login").exists():
+        (DIR / "login").unlink(missing_ok=True)
+        if not LOGIN["proc"]: threading.Thread(target=run_login, daemon=True).start()
+    if (DIR / "login_cancel").exists():
+        (DIR / "login_cancel").unlink(missing_ok=True)
+        if LOGIN["proc"]: LOGIN["proc"].kill()
+    if (DIR / "logout").exists():
+        (DIR / "logout").unlink(missing_ok=True)
+        try: subprocess.run([exe("codex"), "logout"], capture_output=True, timeout=30, **NO_WINDOW)
+        except Exception as e: log(f"codex logout: {e}")
+        check_login()
+
+
 def main():
     for tool in ("codex",) if CLIENT else ("claude", "codex"):
         if not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
@@ -639,7 +705,10 @@ def main():
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
     log("adzim-otak started")
+    for f in ("login_cancel", "logout"): (DIR / f).unlink(missing_ok=True)   # "login" may be the panel's, just pressed
+    threading.Thread(target=check_login, daemon=True).start()
     while True:
+        login_flags()
         try:
             if not connected:
                 fresh_catalog(force=True)
@@ -705,7 +774,10 @@ def main():
         except Exception as e:
             if needs_login(e):
                 login = brain
-                reply = (f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
+                if brain == "chatgpt": check_login()   # the panel shows its login screen
+                reply = ("ChatGPT needs you to sign in. Press \"Log in with ChatGPT\": the sign-in page opens in your browser. "
+                         "Finish there, then send your message again." if brain == "chatgpt" else
+                         f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
                          f"a {'command window' if WIN else 'Terminal'} opens, finish the login there, then send your message again.")
             else:
                 reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"

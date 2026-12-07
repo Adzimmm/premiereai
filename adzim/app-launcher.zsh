@@ -41,6 +41,7 @@ TOK=$(openssl rand -hex 32)
 # this app's own brain left from before (its pid file: another PremiereAI's brain is not touched)
 [[ -s "$DIR/brain.pid" ]] && kill $(<"$DIR/brain.pid") 2>/dev/null
 [ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
+rm -f "$DIR"/{login,login_cancel,logout,login.json}   # the brain checks the login again when it starts
 ( sleep 3; exec python3 -I "$RES/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
 print -r -- $! > "$DIR/brain.pid"
 

@@ -72,7 +72,7 @@ How to work:
      - the window opens;
      - the Adzim panel shows "ChatGPT · Ready" within about a minute (the first start downloads Python);
      - there is no Claude anywhere.
-   - Press **Log in to ChatGPT** and ask me to sign in to ChatGPT. Then send "tambah satu sequence baru" and check
+   - The panel shows a "Sign in to ChatGPT" screen. Press **Log in with ChatGPT**: the sign-in page opens in the browser, with no command window. Ask me to sign in there; the panel then switches to the chat by itself. Then send "tambah satu sequence baru" and check
      that a sequence appears.
    - Import a short video, place it on the timeline, and ask Adzim to cut it in half.
    - Adzim menu → Transcribe: a short clip gets captions (the first time downloads the model).
