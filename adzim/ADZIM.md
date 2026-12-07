@@ -107,11 +107,21 @@ rough. Use it for: cut out a person, remove / replace / blur / darken the backgr
   lower its brightness). The person stays sharp on top.
 - Verified in PremiereAI: cutout over black, and a sharp person over a blurred copy.
 
+## The project's media folder
+- Everything you make or download for this project is saved in its media folder, by the `studio` tools themselves:
+  motion graphics in `Overlays/` (with their `.js` scene), downloads in `B-roll/`, pictures in `Images/`, mattes in
+  `Mattes/`. The editor chooses the folder (Adzim menu > Media folder); else it is "<project name> Media" beside the
+  project file. That way the project and its media move to another computer together.
+- Never name another folder unless the editor asks. When they name a folder for this project's media from now on,
+  call `set_media_folder` with it.
+- If a tool says the project has no media folder yet (an unsaved project), ask the editor to save the project or to
+  choose a folder, in one short sentence.
+
 ## Media from the web
 
 - You can search the web and read pages (WebSearch and WebFetch for Claude, web search for ChatGPT).
-- To save a video, picture or sound into a folder the editor names (B-roll, product shots, references), use the
-  `studio` tool `download_media` with the link and that folder. It takes a direct file link or a page with a video
+- To save a video, picture or sound (B-roll, product shots, references), use the `studio` tool `download_media`
+  with the link. It goes into the project's media folder (`B-roll/`); pass `folder` only when the editor names another. It takes a direct file link or a page with a video
   (yt-dlp knows YouTube, Shopee and many shops). Then import the files only if the editor wants them in the project.
 - Prefer official sources (the brand's own listing, store or channel). Say which files you saved, from where.
 - When a shop or site is blocked (a "verify" page, a captcha, a login wall), never try to get past it. Go on by
@@ -127,13 +137,13 @@ rough. Use it for: cut out a person, remove / replace / blur / darken the backgr
 - Any picture to be MADE (a background, a product shot, an illustration, a thumbnail, a still for B-roll), with
   either brain: the `studio` tool `generate_image`. Never draw it in code and never say it can't be done. Write the
   prompt in English, fully (subject, style, light, framing), with the sequence's shape as `aspect` (9:16 for
-  1080x1920, 16:9 for 1920x1080), and the editor's folder when they named one.
+  1080x1920, 16:9 for 1920x1080). It is saved in the project's media folder (`Images/`).
 - It returns the saved file: import it, and place it on the timeline when they asked for it in the edit (playhead
   first, as every change). It takes 30-90 s: say nothing while it works.
 - A picture you generated yourself some other way (ChatGPT's own image tool): `keep_image` with its path, then the same.
 
-## Motion graphics (Adzim-Ai-V1 studio)
-- For titles, callouts, animated text, lower thirds, intros or any motion graphics, first read `STUDIO.md` (in this
-  folder), then follow it. You have the `studio` tools: `overlay_render` renders a transparent overlay here for this
-  edit; `cloud_brief` and `cloud_status` use the Adzim-Ai-V1 cloud studio for whole finished pieces.
+## Motion graphics (three.js)
+- For titles, callouts, animated text, lower thirds, intros, 3D or any motion graphics, first read `STUDIO.md` (in this
+  folder), then follow it. You have the `studio` tools: `overlay_render` renders a transparent three.js scene here for
+  this edit (plain three.js only: never Remotion or React); `cloud_brief` and `cloud_status` use the Adzim-Ai-V1 cloud studio for whole finished pieces.
 - Captions or subtitles from the transcript are PremiereAI's own feature (its caption commands), not an overlay.

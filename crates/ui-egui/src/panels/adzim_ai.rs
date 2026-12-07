@@ -23,7 +23,7 @@
 //! (`app/input.rs` hands a drop over the panel here instead of importing it). Nothing here opens a network
 //! port of its own, so only a program holding the control token can read or answer the chat.
 //!
-//! Adzim's menu (a click on the "A" mark): the "Smooth playback (proxies)" switch. On, it turns FilmCraft's proxies on
+//! Adzim's menu (a click on the robot mark): the "Smooth playback (proxies)" switch. On, it turns FilmCraft's proxies on
 //! (`media.toggleProxies`) and makes a light copy of every video clip that has none (`media.createProxies`, once per
 //! clip, also for clips imported later), with the jobs' progress as a % (`jobs.list`) around the mark, in the status
 //! line and in the menu; export always uses full quality. Off, playback uses the originals again.
@@ -35,7 +35,7 @@
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
 
-use crate::FilmcraftApp;
+use crate::{FileDialog, FilmcraftApp};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 
@@ -160,6 +160,10 @@ pub struct Chat {
     transcribe_lang: String,
     task: Option<Task>,
     task_note: String,
+    /// The open project's media folder, where Adzim puts what it makes (as the brain reports it), and a folder
+    /// chosen in the menu that the brain has not seen yet.
+    media_folder: String,
+    media_pick: Option<String>,
     /// Lite mode (the menu's Standard | Lite), as kept in `<data>/adzim/lite.json`; None = not read yet.
     lite: Option<bool>,
     /// The playback settings Standard goes back to (saved when Lite was turned on).
@@ -169,7 +173,6 @@ pub struct Chat {
     /// PremiereAI: what Adzim did, with times (History), read from `<data>/adzim/activity.jsonl` once.
     activity: Vec<Activity>,
     activity_loaded: bool,
-    history_open: bool,
     /// Release notes: this build's notes, the builds this Mac ran, the window, and whether this build's notes were seen.
     notes: Option<Vec<Release>>,
     installed: Vec<Installed>,
@@ -720,13 +723,17 @@ impl Chat {
                     .collect();
                 // a Refresh pressed in the usage details, handed to the brain program once
                 let refresh = std::mem::take(&mut self.refresh);
+                if let Some(f) = p.get("mediaFolder").and_then(Value::as_str) {
+                    self.media_folder = f.to_string();
+                }
+                let media_pick = self.media_pick.take();
                 // Transcribe pressed: its language ("auto", "ms", "en"), else false
                 let transcribe = if std::mem::take(&mut self.transcribe) {
                     json!(if self.transcribe_lang.is_empty() { "auto" } else { self.transcribe_lang.as_str() })
                 } else {
                     json!(false)
                 };
-                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe, "lite": self.lite == Some(true), "version": self.update.build.as_ref().map(|b| b.label()) }))
+                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe, "lite": self.lite == Some(true), "mediaPick": media_pick, "version": self.update.build.as_ref().map(|b| b.label()) }))
             }
             "adzim.task" => {
                 if p.get("done").and_then(Value::as_bool).unwrap_or(false) || p.get("error").is_some() {
@@ -1313,10 +1320,29 @@ fn switch(ui: &mut egui::Ui, on: bool, t: &Tokens) -> egui::Response {
     resp
 }
 
-/// Adzim's round mark: the accent disc with an "A".
+/// Adzim's round mark: the accent disc with a robot agent's head (antenna, ears, eyes and a smile).
 fn avatar(p: &egui::Painter, center: Pos2, r: f32, t: &Tokens) {
     p.circle_filled(center, r, t.accent);
-    p.text(center, Align2::CENTER_CENTER, "A", Tokens::semibold(r * 1.05), Color32::WHITE);
+    let w = Color32::WHITE;
+    let c = center + vec2(0.0, r * 0.12);
+    // the head
+    let head = Rect::from_center_size(c, vec2(r * 1.06, r * 0.82));
+    p.rect_filled(head, CornerRadius::same((r * 0.22).round().clamp(1.0, 255.0) as u8), w);
+    // the ears
+    for dx in [-1.0, 1.0] {
+        let ear = Rect::from_center_size(c + vec2(dx * r * 0.62, 0.0), vec2(r * 0.14, r * 0.34));
+        p.rect_filled(ear, CornerRadius::same((r * 0.06).round().clamp(0.0, 255.0) as u8), w);
+    }
+    // the antenna
+    let top = head.top();
+    p.line_segment([pos2(c.x, top), pos2(c.x, top - r * 0.2)], Stroke::new((r * 0.09).max(1.0), w));
+    p.circle_filled(pos2(c.x, top - r * 0.26), (r * 0.1).max(1.0), w);
+    // the eyes and the smile, in the disc's colour
+    for dx in [-1.0, 1.0] {
+        p.circle_filled(c + vec2(dx * r * 0.22, -r * 0.08), (r * 0.11).max(1.0), t.accent);
+    }
+    let sm = r * 0.16;
+    p.line_segment([c + vec2(-sm, r * 0.18), c + vec2(sm, r * 0.18)], Stroke::new((r * 0.08).max(1.0), t.accent));
 }
 
 /// A reference chip: its kind's icon and its name; `remove` draws a ✕ and returns its click.
@@ -1568,6 +1594,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- Adzim's menu: smooth playback (proxies), with the % while proxies are made
     let mut proxy_resp = None;
     let mut transcribe_resp = None;
+    let mut media_browse = false;
+    let mut app_auto_media = None;
     let mut lite_pick = None;
     let mut lite_resp = None;
     let lite_now = chat.lite == Some(true);
@@ -1708,6 +1736,27 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             ui.label(RichText::new(short(&chat.task_note, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
                         }
                     }
+                    // ---- Media folder: where Adzim puts what it makes for this project (motion graphics, B-roll,
+                    // pictures), so the project and its media move to another computer together
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Media folder").font(Tokens::ui(12.5)).color(t.text));
+                    let shown = if chat.media_folder.is_empty() { "Save the project first, or choose a folder" } else { chat.media_folder.as_str() };
+                    ui.label(RichText::new(short(shown, 90)).font(Tokens::ui(11.0)).color(t.text_dim)).on_hover_text(shown);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let c = ui.add_enabled(chat.brain_connected(), egui::Button::new(RichText::new("Choose…").font(Tokens::ui(12.0))).corner_radius(8.0))
+                            .on_hover_text("Where Adzim saves motion graphics, B-roll and pictures for this project");
+                        media_browse = c.clicked();
+                        app_auto_media = Some(c);
+                        if !chat.media_folder.is_empty()
+                            && ui.add(egui::Button::new(RichText::new(if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }).font(Tokens::ui(12.0))).corner_radius(8.0)).clicked()
+                        {
+                            let _ = std::fs::create_dir_all(&chat.media_folder);
+                            open_url(&chat.media_folder);
+                        }
+                    });
                     // ---- ChatGPT's sign-in, through the browser (no terminal)
                     if chat.brain_id() == "chatgpt" {
                         ui.add_space(8.0);
@@ -1802,6 +1851,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(r) = &lite_resp {
         app.auto.add_response("adzim.lite", r, "Lite mode");
     }
+    if let Some(r) = &app_auto_media {
+        app.auto.add_response("adzim.media", r, "Media folder");
+    }
+    if media_browse {
+        let at = (!app.adzim.media_folder.is_empty()).then(|| app.adzim.media_folder.clone());
+        app.pick_ui(FileDialog::Folder { at }, |app, paths| {
+            if let Some(dir) = paths.into_iter().next() {
+                app.adzim.media_folder = dir.clone();
+                app.adzim.media_pick = Some(dir);
+            }
+        });
+    }
     if let Some(on) = lite_pick {
         set_lite(app, on);
     }
@@ -1820,19 +1881,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let sep_y = ui.cursor().min.y;
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
-    // PremiereAI: History (what Adzim did, with times); the release notes are in the window's header (What's new)
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        let h = round_button(ui, "adzim-history", Icon::Clock, 26.0, None, if chat.history_open { t.accent_hover } else { t.text_dim }, &t, true)
-            .on_hover_text("History: what Adzim did, with times");
-        if h.clicked() {
-            chat.history_open = !chat.history_open;
-            chat.load_activity();
-        }
-        app.auto.add_response("adzim.history", &h, "History");
-    });
-    ui.add_space(4.0);
-    history_window(chat, ui.ctx(), &t);
     unlock_window(chat, ui.ctx(), &t);
     if let Some(r) = update_banner(chat, ui, &t) {
         app.auto.add_response("adzim.update", &r, "Update PremiereAI");
@@ -2239,12 +2287,6 @@ fn open_login(brain: &str) {
         .spawn();
 }
 
-/// "14:05:09", or "4 Dec 2026" with `with_day`, in this computer's time zone.
-fn clock(t: f64, with_day: bool) -> String {
-    let Some(d) = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
-    if with_day { d.format("%-d %b %Y").to_string() } else { d.format("%H:%M:%S").to_string() }
-}
-
 /// AiClient's "Unlock Claude": the code box.
 fn unlock_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
     if !chat.unlock_open {
@@ -2272,54 +2314,6 @@ fn unlock_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
         chat.unlock_open = false;
         chat.unlock_text.clear();
     }
-}
-
-fn history_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
-    if !chat.history_open {
-        return;
-    }
-    let mut open = true;
-    let mut clear = false;
-    egui::Window::new("Adzim History").id(egui::Id::unique("adzim-history-window")).open(&mut open).default_size(vec2(460.0, 420.0)).collapsible(false).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} steps", chat.activity.len())).font(Tokens::ui(11.0)).color(t.text_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                clear = ui.small_button("Clear").clicked();
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if chat.activity.is_empty() {
-                ui.label(RichText::new("Nothing yet: what Adzim does shows here, with the time.").color(t.text_dim));
-            }
-            let mut day = String::new();
-            for a in chat.activity.iter().rev() {
-                let d = clock(a.t, true);
-                if d != day {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&d).font(Tokens::semibold(11.5)).color(t.text));
-                    day = d;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(clock(a.t, false)).font(Tokens::mono(11.0)).color(t.text_faint));
-                    let c = match a.kind.as_str() {
-                        "editor" => t.accent_hover,
-                        "error" => Color32::from_rgb(0xff, 0x4d, 0x5e),
-                        "reply" => Color32::from_rgb(0x3f, 0xd0, 0x8a),
-                        _ => t.text,
-                    };
-                    ui.label(RichText::new(&a.line).font(Tokens::ui(12.0)).color(c));
-                });
-            }
-        });
-    });
-    if clear {
-        chat.activity.clear();
-        if let Some(d) = adzim_dir() {
-            let _ = std::fs::write(d.join("activity.jsonl"), "");
-        }
-    }
-    chat.history_open = open;
 }
 
 /// Reads this build's release notes and records this build in `versions.json` (once).

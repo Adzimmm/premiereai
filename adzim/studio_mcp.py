@@ -2,7 +2,10 @@
 """Adzim's studio: the motion-graphics tools of Adzim-Ai-V1, as an MCP server (stdio) for Adzim's brain in VideoKraf.
 
 Local (rendered on this Mac, then put on the timeline):
-  overlay_render   write a Remotion overlay (TSX) and render it as ProRes 4444 with alpha, with preview stills
+  overlay_render   write a three.js scene (an ES module) and render it as ProRes 4444 with alpha, with preview stills
+The project's media folder (ADZIM_MEDIA_DIR, chosen per project): everything made goes there, in Overlays/, B-roll/,
+Images/ and Mattes/, so the project and its media move to another computer together.
+  set_media_folder change the open project's media folder
 Cloud (Adzim-Ai-V1 on Claude Code cloud, delivered through Google Drive):
   cloud_brief      send a brief to the Adzim-Ai-V1 cloud studio; its render lands in Drive
   cloud_status     whether a brief's render is in Drive (synced to this Mac) yet, and its path
@@ -21,8 +24,33 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DIR = Path(os.environ.get("ADZIM_DIR", Path.home() / "Library/Application Support/VideoKraf/adzim"))
 WORK = DIR / "work"
-OVERLAY = DIR / "overlay"                  # the Remotion workspace (seeded from adzim/overlay)
-OUT = WORK / "overlays"
+THREE = DIR / "three"                      # the three.js studio (seeded from adzim/three), node_modules installed once
+MEDIA_DIR = {"dir": os.environ.get("ADZIM_MEDIA_DIR", "")}   # the open project's media folder (set_media_folder changes it)
+
+
+class NoMediaFolder(Exception): pass
+
+
+def media_dir(sub):
+    """<the project's media folder>/<sub>, made if missing"""
+    if not MEDIA_DIR["dir"]:
+        raise NoMediaFolder("the project has no media folder yet: ask the editor to save the project (File > Save) or to "
+                            "choose one (Adzim menu > Media folder), or call set_media_folder with the folder they name")
+    d = Path(MEDIA_DIR["dir"]) / sub
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def set_media_folder(a):
+    f = Path(os.path.expanduser(str(a.get("folder") or ""))).resolve()
+    if not str(a.get("folder") or "").strip() or not f.is_absolute():
+        return err("`folder` must be an absolute path")
+    if (Path.home() / "Library") in [f, *f.parents] or any(x.startswith(".") for x in f.parts[1:]):
+        return err("not inside ~/Library or a hidden folder")
+    f.mkdir(parents=True, exist_ok=True)
+    MEDIA_DIR["dir"] = str(f)
+    (DIR / "media_pick.json").write_text(json.dumps({"folder": str(f)}))   # the brain keeps it for the project and tells the panel
+    return ok({"folder": str(f), "next": "From now on what you make for this project is saved there."})
 STUDIO_REPO = Path(os.environ.get("ADZIM_STUDIO_REPO", Path.home() / "Developer/Adzim-Ai-V1"))
 JOBS = DIR / "cloud_jobs.json"
 SETTINGS = DIR / "settings.json"
@@ -60,21 +88,23 @@ def node_env():
 
 
 def ensure_workspace():
-    """The Remotion workspace in VideoKraf's data folder: the template's files, then npm install once."""
-    src = HERE / "overlay"
-    (OVERLAY / "src/overlays").mkdir(parents=True, exist_ok=True)
-    for rel in ("package.json", "src/index.ts", "src/lib.tsx"):
-        a, b = src / rel, OVERLAY / rel
+    """The three.js studio in the data folder: the template's files, then npm install once (three, puppeteer and its
+    headless Chrome, the fonts)."""
+    src = HERE / "three"
+    THREE.mkdir(parents=True, exist_ok=True)
+    for rel in ("package.json", "page.html", "lib.js", "render.mjs"):
+        a, b = src / rel, THREE / rel
         if not b.exists() or a.read_bytes() != b.read_bytes():
             shutil.copyfile(a, b)
-            if rel == "package.json": shutil.rmtree(OVERLAY / "node_modules", ignore_errors=True)
-    if not (OVERLAY / "node_modules/@remotion/cli").exists():
-        task("Setting up the studio", None, "Installing Remotion (first time only)")
+            if rel == "package.json": shutil.rmtree(THREE / "node_modules", ignore_errors=True)
+    if not (THREE / "node_modules/puppeteer").exists() or not (THREE / "node_modules/three").exists():
+        task("Setting up the studio", None, "Installing three.js and its renderer (first time only)")
         # its own npm cache: the user's ~/.npm may hold root-owned files from old npm versions
         r = subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--loglevel=error", "--cache", str(DIR / "npm-cache")],
-                           cwd=OVERLAY, env=node_env(),
-                           capture_output=True, text=True, timeout=900)
+                           cwd=THREE, env=node_env(), capture_output=True, text=True, timeout=1800, shell=os.name == "nt")
         if r.returncode: raise RuntimeError("npm install failed: " + (r.stderr or r.stdout)[-800:])
+    old = DIR / "overlay"   # the Remotion studio from before: not used any more
+    if old.is_dir(): shutil.rmtree(old, ignore_errors=True)
 
 
 def cutout_tool():
@@ -96,51 +126,49 @@ def comp_id(name):
 def overlay_render(a):
     name, code = a.get("name") or "overlay", a.get("code") or ""
     if "export default" not in code:
-        return err("`code` must be a TSX module whose `export default` is the overlay component")
+        return err("`code` must be an ES module whose `export default` is the scene's setup function (see STUDIO.md)")
+    if re.search(r"""from\s+['"](react|remotion|@remotion)""", code):
+        return err("the studio is plain three.js now: no React or Remotion imports (see STUDIO.md)")
     dur = float(a.get("durationSec") or 3)
     if not 0.2 <= dur <= 120: return err("durationSec must be between 0.2 and 120")
     w, h, fps = int(a.get("width") or 1080), int(a.get("height") or 1920), float(a.get("fps") or 30)
     cid = comp_id(name)
-    task("Making overlay", 0.0, cid)
+    try: out_dir = media_dir("Overlays")
+    except NoMediaFolder as e: return err(str(e))
+    task("Making motion graphic", 0.0, cid)
     try:
         ensure_workspace()
-        # pictures the overlay uses (the editor's cutouts, textures): copied into public/, used as staticFile('<name>')
-        (OVERLAY / "public").mkdir(exist_ok=True)
+        # pictures and models the scene uses (the editor's cutouts, textures, .glb): load('<file name>') in the scene
+        assets = THREE / "assets" / cid
+        shutil.rmtree(assets, ignore_errors=True); assets.mkdir(parents=True)
         for f in a.get("assets") or []:
             src = Path(os.path.expanduser(f))
             if not src.is_file(): return err(f"asset not found: {f}")
-            shutil.copyfile(src, OVERLAY / "public" / src.name)
+            shutil.copyfile(src, assets / src.name)
         for f in a.get("cutouts") or []:   # the subject cut out of its background (macOS Vision), as <name>-cutout.png
             src = Path(os.path.expanduser(f))
             if not src.is_file(): return err(f"picture not found: {f}")
-            r = subprocess.run([cutout_tool(), str(src), str(OVERLAY / "public" / f"{src.stem}-cutout.png")], capture_output=True, text=True)
+            r = subprocess.run([cutout_tool(), str(src), str(assets / f"{src.stem}-cutout.png")], capture_output=True, text=True)
             if r.returncode: return err(f"could not cut out {src.name}: {r.stderr.strip()}")
-        (OVERLAY / f"src/overlays/{cid}.tsx").write_text(code)
-        (OVERLAY / "src/Root.tsx").write_text(
-            "// Written by Adzim's studio tool for each render.\nimport {Composition} from 'remotion';\n"
-            f"import Overlay from './overlays/{cid}';\n"
-            f"export const Root = () => <Composition id=\"{cid}\" component={{Overlay}} durationInFrames={{{max(1, round(dur * fps))}}} "
-            f"fps={{{fps:g}}} width={{{w}}} height={{{h}}} />;\n")
-        OUT.mkdir(parents=True, exist_ok=True)
         n = 1
-        while (OUT / f"{cid}-v{n}.mov").exists(): n += 1
-        out = OUT / f"{cid}-v{n}.mov"
-        args = ["npx", "remotion", "render", "src/index.ts", cid, str(out), "--codec=prores", "--prores-profile=4444",
-                "--pixel-format=yuva444p10le", "--image-format=png", "--overwrite"]
-        if "@remotion/three" in code:   # 3D (three.js): WebGL through ANGLE on Metal, or the model renders black
-            args.append("--gl=angle")
-        p = subprocess.Popen(args, cwd=OVERLAY, env=node_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        while (out_dir / f"{cid}-v{n}.mov").exists(): n += 1
+        out = out_dir / f"{cid}-v{n}.mov"
+        scene = out.with_suffix(".js")   # the scene's source beside its render: it can be changed and rendered again anywhere
+        scene.write_text(code, encoding="utf-8")
+        args = ["node", str(THREE / "render.mjs"), "--scene", str(scene), "--out", str(out), "--width", str(w), "--height", str(h),
+                "--fps", f"{fps:g}", "--duration", f"{dur:g}", "--assets", str(assets)]
+        p = subprocess.Popen(args, cwd=THREE, env=node_env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace")
         tail = []
         for line in p.stdout:
             tail = (tail + [line.rstrip()])[-40:]
-            m = re.findall(r"(\d+)/(\d+)", line)
-            if m and "ender" in line:
-                d, t = map(int, m[-1])
-                if t: task("Making overlay", min(0.99, d / t), cid)
+            m = re.match(r"frame (\d+)/(\d+)", line)
+            if m and int(m[2]): task("Making motion graphic", min(0.99, int(m[1]) / int(m[2])), cid)
         if p.wait() or not out.exists():
-            return err("render failed:\n" + "\n".join(l for l in tail if l.strip())[-2500:])
+            out.unlink(missing_ok=True)
+            return err("render failed:\n" + "\n".join(l for l in tail if l.strip() and not l.startswith("frame "))[-2500:])
         previews = stills(out, dur, w, h)
-        return ok({"file": str(out), "durationSec": dur, "width": w, "height": h, "fps": fps, "alpha": True,
+        return ok({"file": str(out), "scene": str(scene), "durationSec": dur, "width": w, "height": h, "fps": fps, "alpha": True,
                    "previews": previews,
                    "next": "Look at the previews (Read). Then import the file and put it on a video track ABOVE the footage at its time."})
     finally:
@@ -151,7 +179,8 @@ def stills(mov, dur, w, h):
     """Three frames over grey (the transparent parts), small, for the brain to look at."""
     out = []
     for i, f in enumerate((0.2, 0.55, 0.9)):
-        png = mov.with_name(f"{mov.stem}-preview{i + 1}.png")
+        (WORK / "previews").mkdir(parents=True, exist_ok=True)   # not in the project's media folder
+        png = WORK / "previews" / f"{mov.stem}-preview{i + 1}.png"
         raw = png.with_suffix(".rgba.png")
         # two steps: the frame with its alpha, then over grey (one filter graph with a seek lost the overlay's frames)
         a = subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{dur * f:.3f}", "-i", str(mov), "-frames:v", "1", str(raw)],
@@ -231,7 +260,13 @@ def cloud_status(a):
     ready = []
     for p in vids:
         s1 = p.stat().st_size; time.sleep(1.0); s2 = p.stat().st_size   # still syncing while it grows
-        if s1 == s2 and s2 > 0: ready.append({"file": str(p), "sizeMB": round(s2 / 1e6, 1)})
+        if s1 == s2 and s2 > 0:
+            try:   # a copy in the project's media folder, so it moves with the project
+                keep = media_dir("Overlays") / p.name
+                if not keep.exists() or keep.stat().st_size != s2: shutil.copyfile(p, keep)
+                p = keep
+            except NoMediaFolder: pass
+            ready.append({"file": str(p), "sizeMB": round(s2 / 1e6, 1)})
     mins = round((time.time() - j[job]["sent"]) / 60, 1)
     return ok({"job": job, "minutesAgo": mins, "session": j[job].get("session"), "ready": ready,
                "state": "ready" if ready else ("syncing" if vids else "working"),
@@ -265,7 +300,8 @@ def download_media(a):
     url = str(a.get("url") or "")
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
         return err("`url` must be an http(s) link")
-    folder = target_folder(a.get("folder"))
+    try: folder = target_folder(a["folder"]) if a.get("folder") else media_dir("B-roll")
+    except NoMediaFolder as e: return err(str(e))
     name = safe_name(str(a.get("name") or ""))
     task("Downloading", 0.0, url[:80])
     try:
@@ -303,7 +339,8 @@ def keep_image(a):
     src = Path(os.path.expanduser(str(a.get("path") or ""))).resolve()
     if GENERATED.resolve() not in src.parents or not src.is_file():
         return err(f"`path` must be a picture ChatGPT generated, inside {GENERATED}")
-    folder = target_folder(a.get("folder") or (Path.home() / "Adzim/PremiereAI/Images"))
+    try: folder = target_folder(a["folder"]) if a.get("folder") else media_dir("Images")
+    except NoMediaFolder as e: return err(str(e))
     name = safe_name(str(a.get("name") or src.stem))
     out = folder / (name + src.suffix.lower())
     n = 2
@@ -320,7 +357,8 @@ def generate_image(a):
     if not prompt:
         return err("`prompt` is empty")
     shape = {"9:16": "portrait 9:16", "16:9": "landscape 16:9", "1:1": "square 1:1", "4:5": "portrait 4:5"}.get(str(a.get("aspect") or ""), "")
-    folder = target_folder(a.get("folder") or (Path.home() / "Adzim/PremiereAI/Images"))
+    try: folder = target_folder(a["folder"]) if a.get("folder") else media_dir("Images")
+    except NoMediaFolder as e: return err(str(e))
     t0 = time.time()
     task("Making a picture", None, prompt[:80])
     try:
@@ -341,7 +379,6 @@ def generate_image(a):
 
 # ---------------------------------------------------------------- BETA: cutout mattes (Apple Vision)
 
-MATTES = Path.home() / "Adzim/PremiereAI/Mattes"
 
 
 def vision_matte_tool():
@@ -364,9 +401,10 @@ def cutout_matte(a):
         return err("mode is person or subject")
     quality = a.get("quality") or "accurate"
     start, end = float(a.get("startSec") or 0), a.get("endSec")
-    MATTES.mkdir(parents=True, exist_ok=True)
+    try: mattes = media_dir("Mattes")
+    except NoMediaFolder as e: return err(str(e))
     tag = f"{int(start)}s" + (f"-{int(float(end))}s" if end is not None else "")
-    out = MATTES / f"{safe_name(src.stem)}-{mode}-{tag}-matte.mp4"
+    out = mattes / f"{safe_name(src.stem)}-{mode}-{tag}-matte.mp4"
     cmd = [vision_matte_tool(), str(src), str(out), "--mode", mode, "--quality", quality, "--start", str(start)]
     if end is not None: cmd += ["--end", str(float(end))]
     task("Cutout (beta)", 0, f"Apple Vision: {src.name}")
@@ -399,22 +437,29 @@ def err(m): return {"content": [{"type": "text", "text": str(m)}], "isError": Tr
 
 TOOLS = [
     {"name": "overlay_render",
-     "description": "Render a motion-graphics overlay (Remotion, React/TSX) on a TRANSPARENT frame as ProRes 4444 with "
-                    "alpha, for a video track above the footage. `code` is a full TSX module: `export default` a "
-                    "component; import helpers from '../lib' (useU, useT, useSpringIn, useOut, Words, Box, FONTS) and "
-                    "anything from 'remotion'; paper style: WISER, TornLabel, Cutout, PaperGrain, Halftone. Returns the .mov path and preview stills (transparent parts shown grey).",
+     "description": "Render a motion graphic with three.js (plain three.js, no React, no Remotion) on a TRANSPARENT "
+                    "frame as ProRes 4444 with alpha, for a video track above the footage. `code` is an ES module: "
+                    "`export default async function setup({THREE, scene, camera, renderer, width, height, fps, duration, "
+                    "load, text, ease, progress, clamp, random}) { ...; return (t, frame) => { ... } }` where t is seconds. "
+                    "Imports from 'three' and 'three/addons/...' work. Read STUDIO.md first. Saved in the project's media "
+                    "folder (Overlays/) with its .js source. Returns the .mov path and preview stills (transparent parts grey).",
      "inputSchema": {"type": "object", "required": ["name", "code", "durationSec"], "properties": {
          "name": {"type": "string", "description": "short name, e.g. hook-title"},
-         "code": {"type": "string", "description": "TSX module source"},
+         "code": {"type": "string", "description": "the scene module's source (JavaScript)"},
          "durationSec": {"type": "number"},
          "width": {"type": "integer", "description": "the sequence's frame width (default 1080)"},
          "height": {"type": "integer", "description": "the sequence's frame height (default 1920)"},
          "fps": {"type": "number", "description": "the sequence's frame rate (default 30)"},
          "assets": {"type": "array", "items": {"type": "string"},
-                    "description": "image files the code uses as they are: each is staticFile('<file name>') with <Img> from remotion"},
+                    "description": "files the scene uses (pictures, .glb/.gltf models, .svg): each is `await load('<file name>')`"},
          "cutouts": {"type": "array", "items": {"type": "string"},
                      "description": "pictures whose subject is cut out of its background first (macOS Vision, on this Mac): "
-                                    "each is staticFile('<name without extension>-cutout.png'), e.g. C2_wafer.png -> 'C2_wafer-cutout.png'"}}}},
+                                    "each is `await load('<name without extension>-cutout.png')`, e.g. C2_wafer.png -> 'C2_wafer-cutout.png'"}}}},
+    {"name": "set_media_folder",
+     "description": "Change the open project's media folder, where everything you make for it is saved (motion graphics in "
+                    "Overlays/, downloads in B-roll/, pictures in Images/, mattes in Mattes/). Only when the editor names a folder.",
+     "inputSchema": {"type": "object", "required": ["folder"], "properties": {
+         "folder": {"type": "string", "description": "absolute path of the folder"}}}},
     {"name": "cloud_brief",
      "description": "Send a motion-graphics brief to the Adzim-Ai-V1 cloud studio (Claude Code cloud, motion-director). "
                     "It renders a finished MP4 (no alpha) and delivers it to Google Drive; VideoKraf picks it up with "
@@ -429,21 +474,21 @@ TOOLS = [
      "description": "Whether a cloud brief's render has arrived in Google Drive on this Mac. Without `job`: the latest brief.",
      "inputSchema": {"type": "object", "properties": {"job": {"type": "string"}}}},
     {"name": "download_media",
-     "description": "Save a video, picture or sound from the web into a folder the editor named (inside their home "
-                    "folder), e.g. their project's BROLL folder. `url` is a direct file link (.mp4, .jpg ...) or a page "
+     "description": "Save a video, picture or sound from the web into the project's media folder (B-roll/), or a "
+                    "folder the editor named (inside their home folder). `url` is a direct file link (.mp4, .jpg ...) or a page "
                     "with a video (yt-dlp: YouTube, Shopee and many shops and sites). Find links with WebSearch/WebFetch "
                     "first. Returns the saved files' paths; import them afterwards if the editor wants them in the project.",
-     "inputSchema": {"type": "object", "required": ["url", "folder"], "properties": {
+     "inputSchema": {"type": "object", "required": ["url"], "properties": {
          "url": {"type": "string"},
-         "folder": {"type": "string", "description": "absolute path of the folder to save into"},
+         "folder": {"type": "string", "description": "absolute path of another folder, only when the editor names one"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
     {"name": "keep_image",
      "description": "Copy a picture YOU generated with image generation (ChatGPT; it lands in ~/.codex/generated_images) "
-                    "into a folder the editor can use: the folder they named, else ~/Adzim/PremiereAI/Images. Returns "
+                    "into a folder the editor can use: the project's media folder (Images/), or a folder they named. Returns "
                     "the new path, ready to import onto the timeline.",
      "inputSchema": {"type": "object", "required": ["path"], "properties": {
          "path": {"type": "string", "description": "the generated picture's path"},
-         "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
+         "folder": {"type": "string", "description": "absolute path of another folder, only when the editor names one (default: the project's media folder)"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
     {"name": "generate_image",
      "description": "Make a NEW picture with image generation (ChatGPT, on the editor's own sign-in): a background, a "
@@ -452,7 +497,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
          "prompt": {"type": "string", "description": "the picture, fully, in English: subject, style, light, framing"},
          "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "the sequence's shape"},
-         "folder": {"type": "string", "description": "absolute path of the folder to save into (optional)"},
+         "folder": {"type": "string", "description": "absolute path of another folder, only when the editor names one (default: the project's media folder)"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
     {"name": "cutout_matte",
      "description": "BETA. Cut out the PEOPLE (mode person) or the MAIN SUBJECT (mode subject) of a video clip with "
@@ -467,7 +512,7 @@ TOOLS = [
          "startSec": {"type": "number", "description": "source time where the clip's in point is (default 0)"},
          "endSec": {"type": "number", "description": "source time of the clip's out point (default: the end)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte}
+CALLS = {"overlay_render": overlay_render, "set_media_folder": set_media_folder, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte}
 # a client build has no Adzim-Ai-V1 cloud studio (it is the editor's own); Windows has no Apple Vision for the cutout
 HIDDEN = ({"cloud_brief", "cloud_status"} if os.environ.get("ADZIM_CLIENT") == "1" else set()) | ({"cutout_matte"} if os.name == "nt" else set())
 TOOLS = [t for t in TOOLS if t["name"] not in HIDDEN]

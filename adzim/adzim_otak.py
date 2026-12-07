@@ -131,7 +131,7 @@ def catalog():
         log(f"could not read the Codex model list: {e}")
     return cat
 
-def mcp_env(): return {"ADZIM_DIR": str(DIR)}
+def mcp_env(): return {"ADZIM_DIR": str(DIR), "ADZIM_MEDIA_DIR": MEDIA["dir"]}
 
 
 def videokraf_server():
@@ -277,7 +277,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
            # Adzim's studio (studio_mcp.py): overlays rendered here, and briefs to the Adzim-Ai-V1 cloud studio
            "-c", f'mcp_servers.studio.command={toml(sys.executable)}',
            "-c", f'mcp_servers.studio.args={toml(["-I", str(HERE / "studio_mcp.py")])}',
-           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_CLIENT = {toml(os.environ.get("ADZIM_CLIENT", ""))} }}',
+           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_MEDIA_DIR = {toml(MEDIA["dir"])}, ADZIM_CLIENT = {toml(os.environ.get("ADZIM_CLIENT", ""))} }}',
            "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
            "-c", 'approval_policy="never"',
@@ -625,6 +625,42 @@ def load_project(path):
     return read_json(d / "history.json", []), read_json(d / "sessions.json", {})
 
 
+# ---- each project's media folder: what Adzim makes for it (motion graphics, B-roll, pictures, mattes) goes there, so
+# the project and its media move to another computer together. The editor chooses it (Adzim menu > Media folder, or by
+# asking Adzim: the studio's set_media_folder drops media_pick.json here); else "<project name> Media" beside the project.
+MEDIA = {"dir": "", "for": None, "unsaved": ""}
+
+
+def media_folder(path):
+    if not path: return MEDIA["unsaved"]
+    f = read_json(project_store(path) / "media.json", {}).get("folder")
+    if f: return f
+    p = Path(path)
+    return str(p.parent / f"{p.stem} Media")
+
+
+def choose_media(path, folder):
+    """the editor chose `folder` for the open project (kept until the project is saved, if it isn't yet)"""
+    if path:
+        d = project_store(path); d.mkdir(parents=True, exist_ok=True)
+        write_json(d / "media.json", {"folder": folder})
+    else: MEDIA["unsaved"] = folder
+    log(f"media folder: {folder}")
+
+
+def media_tick(path, cur):
+    """keep MEDIA["dir"] on the open project's folder and the panel told; take a folder chosen in the menu or the chat"""
+    pick = cur.get("mediaPick") or read_json(DIR / "media_pick.json", {}).get("folder")
+    (DIR / "media_pick.json").unlink(missing_ok=True)
+    if pick: choose_media(path, pick); MEDIA["for"] = None
+    if path and MEDIA["unsaved"]:   # a folder chosen before the project was saved
+        choose_media(path, MEDIA["unsaved"]); MEDIA["unsaved"] = ""; MEDIA["for"] = None
+    if MEDIA["for"] != path:
+        MEDIA["for"], MEDIA["dir"] = path, media_folder(path)
+        try: call("adzim.settings", {"mediaFolder": MEDIA["dir"]})
+        except Exception: pass
+
+
 def save_project(path, history, sessions):
     if not path: return   # an unsaved project's chat lives until it is saved (then it moves with it) or the app quits
     d = project_store(path); d.mkdir(parents=True, exist_ok=True)
@@ -707,12 +743,9 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
-    shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (Adzim-Ai-V1)
-    shutil.copytree(HERE / "styles", WORK / "styles", dirs_exist_ok=True)   # the editor's styles (paper cutout, ...)
-    # Remotion's own best practices (vendored in the editor's Adzim-Ai-V1 repo), for the overlays' code
-    guide = Path(os.environ.get("ADZIM_STUDIO_REPO", Path.home() / "Developer/Adzim-Ai-V1")) / ".claude/skills/remotion-best-practices/remotion-markup"
-    if guide.is_dir():
-        shutil.copytree(guide, WORK / "remotion-guide", dirs_exist_ok=True, ignore=shutil.ignore_patterns("agents", "assets"))
+    shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (three.js)
+    for old in ("styles", "remotion-guide"):   # Remotion's guides, from before the studio moved to three.js
+        shutil.rmtree(WORK / old, ignore_errors=True)
     settings = read_json(DIR / "settings.json", {})
     sessions, history = {}, []          # the open project's, loaded once PremiereAI answers
     proj, proj_checked = None, 0.0
@@ -739,6 +772,7 @@ def main():
                 try: call("ui.panel.show", {"panel": "AdzimAi"})
                 except Exception: pass
                 connected, gone_since = True, None
+                MEDIA["for"] = None   # tell the panel the media folder again
                 log("connected to VideoKraf")
                 proj = project_path() or ""
                 history, sessions = load_project(proj); show_chat(history); proj_checked = time.time()
@@ -749,6 +783,7 @@ def main():
                 if claude_open() != unlocked:
                     unlocked = claude_open(); fresh_catalog(force=True); log(f"Claude {'unlocked' if unlocked else 'locked'}")
                 if not unlocked: brain = "chatgpt"   # Claude stays locked, whatever the panel says
+            media_tick(proj or "", cur)
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
             new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
             if any(settings.get(k) != v for k, v in new.items()):
@@ -776,8 +811,9 @@ def main():
         except (OSError, ConnectionError, ValueError, RuntimeError) as e:
             if connected: log(f"disconnected: {e}")
             connected = False
-            gone_since = gone_since or time.time()
-            if time.time() - gone_since > 60:
+            # the app answers but is still starting (a Recover or other dialog waiting for the editor): it is not gone
+            gone_since = None if "still starting" in str(e) else (gone_since or time.time())
+            if gone_since and time.time() - gone_since > 60:
                 save_project(proj, history, sessions)
                 log("VideoKraf closed: the project's chat is saved and adzim-otak ends"); return
             time.sleep(2); continue

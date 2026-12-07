@@ -576,3 +576,27 @@ fn edl_media_relinked_at(fps: i64, rate: FrameRate) {
     assert_eq!(frame_rgba(&mut s, 6, 1.0).2, frame_rgba(&mut next_to_media, 6, 1.0).2, "same picture at {fps} fps");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_project_copied_with_its_media_folder_reconnects_on_open() {
+    // <root>/Project/p.fcproj with <root>/Media beside it, copied to another place (another computer)
+    let root = tmp_dir("relink-beside");
+    let (path, _) = saved_project(&root);
+    let online = frame_rgba(&mut open(&path), 3, 1.0).2;
+    let other = tmp_dir("relink-beside-copy").join("Moved here");
+    for d in ["Project", "Media"] {
+        std::fs::create_dir_all(other.join(d)).unwrap();
+        for f in std::fs::read_dir(root.join(d)).unwrap() {
+            let f = f.unwrap().path();
+            std::fs::copy(&f, other.join(d).join(f.file_name().unwrap())).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);   // the old place is gone
+    let copy = other.join("Project").join("p.fcproj").to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let r = s.execute("file.open", json!({"path": copy})).unwrap();
+    assert_eq!(r["missingMedia"], json!(0), "{r}");
+    assert!(!s.offline.prompt, "no Link Media prompt");
+    assert_eq!(frame_rgba(&mut s, 3, 1.0).2, online, "reconnected media renders as before");
+    let _ = std::fs::remove_dir_all(other.parent().unwrap());
+}

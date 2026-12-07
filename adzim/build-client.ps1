@@ -120,14 +120,13 @@ foreach ($f in 'NOTICE', 'LICENSE-MIT', 'LICENSE-APACHE') { Copy-Item -LiteralPa
 foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'claude-unlock.sha256', 'ADZIM.md', 'STUDIO.md') {
   Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $Adz
 }
-Copy-Item -LiteralPath (Join-Path $Root 'adzim\styles') -Destination $Adz -Recurse
 # its own icon, with a red CLIENT ribbon: the window and taskbar (app-icon.png, read by the engine) and the Start menu
 # shortcut (app.ico)
 Copy-Item -LiteralPath (Join-Path $Root 'adzim\brand\premiereai-client-256.png') -Destination (Join-Path $Adz 'app-icon.png')
 Copy-Item -LiteralPath (Join-Path $Root 'adzim\brand\premiereai-client.ico') -Destination (Join-Path $Adz 'app.ico')
-$Ov = Join-Path $Adz 'overlay\src'; New-Item -ItemType Directory -Force -Path $Ov | Out-Null
-Copy-Item -LiteralPath (Join-Path $Root 'adzim\overlay\package.json') -Destination (Join-Path $Adz 'overlay')
-foreach ($f in 'index.ts', 'lib.tsx', 'Root.tsx') { Copy-Item -LiteralPath (Join-Path $Root "adzim\overlay\src\$f") -Destination $Ov }
+# the three.js studio (motion graphics); its node_modules are installed on first use in the data folder
+$Th = Join-Path $Adz 'three'; New-Item -ItemType Directory -Force -Path $Th | Out-Null
+foreach ($f in 'package.json', 'page.html', 'lib.js', 'render.mjs') { Copy-Item -LiteralPath (Join-Path $Root "adzim\three\$f") -Destination $Th }
 
 # What's new: the same notes as the Mac build (python through uv: nothing else installed)
 Push-Location $Root

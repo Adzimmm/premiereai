@@ -33,7 +33,6 @@ else
 fi
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
 cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,mcp_videokraf.py,claude-unlock.sha256,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
-cp -R adzim/styles $APP/Contents/Resources/adzim/
 # release notes: every PremiereAI commit since the fork began (newest first), one build version per day of
 # development (1.0 the first day), shown in the header's "What's new"
 FIRST=$(git log --format=%H --grep='^VideoKraf: rebrand the fork' | tail -1)
@@ -44,10 +43,9 @@ cp $WORK/release-notes.json $APP/Contents/Resources/adzim/
 cat > $APP/Contents/Resources/adzim/build.json <<JSON
 {"version": "$VERSION", "pai_version": "$PAI_VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$ROOT", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "client": $( (( CLIENT )) && echo true || echo false), "app_name": "$NAME", "update_url": "$( (( CLIENT )) && echo $UPDATE_URL)"}
 JSON
-# the overlay template (Remotion); its node_modules are installed on first use in VideoKraf's data folder
-mkdir -p $APP/Contents/Resources/adzim/overlay/src
-cp adzim/overlay/package.json $APP/Contents/Resources/adzim/overlay/
-cp adzim/overlay/src/{index.ts,lib.tsx,Root.tsx} $APP/Contents/Resources/adzim/overlay/src/
+# the three.js studio (motion graphics); its node_modules are installed on first use in the data folder
+mkdir -p $APP/Contents/Resources/adzim/three
+cp adzim/three/{package.json,page.html,lib.js,render.mjs} $APP/Contents/Resources/adzim/three/
 
 # FilmCraft's Info.plist, as VideoKraf. The project file type stays FilmCraft's, imported rather than exported, so
 # FilmCraft.app keeps owning it if it is installed too.

@@ -791,8 +791,56 @@ fn offline_all(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"offline": s.offline.missing.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
 
-/// After a project opens: find missing files and ask for them.
+/// Missing files found again beside the opened project: the project's folder and the folder it is in, tried with the
+/// missing path's last 4, 3, 2 and 1 components (a project copied to another computer together with its media folder,
+/// e.g. PremiereAI's "<project> Media"). Each find is checked like Link Media (same file by its fingerprint), and they
+/// are linked as one undo step. Returns how many were reconnected.
+fn reconnect_beside_project(s: &mut Session) -> usize {
+    let Some(dir) = s.path.as_deref().filter(|p| !p.is_empty()).and_then(|p| std::path::absolute(p).ok()).and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return 0;
+    };
+    let roots: Vec<PathBuf> = std::iter::once(dir.clone()).chain(dir.parent().map(Path::to_path_buf)).collect();
+    let o = MatchOptions::default();
+    let mut plans: Vec<Plan> = Vec::new();
+    for m in scan(&s.project, &s.media, &*s.services).into_iter().filter(|m| m.status == "missing") {
+        let parts: Vec<&str> = m.path.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+        'found: for root in &roots {
+            for k in (1..=parts.len().min(4)).rev() {
+                let cand = parts[parts.len() - k..].iter().fold(root.clone(), |p, c| p.join(c));
+                let cand = cand.to_string_lossy().into_owned();
+                if cand == m.path || s.services.file_size(&cand).is_err() {
+                    continue;
+                }
+                if let Ok(c) = check_candidate(s, ItemId(m.item), &cand, &o)
+                    && c.ok
+                {
+                    plans.push(Plan { item: ItemId(m.item), cand: c });
+                    break 'found;
+                }
+            }
+        }
+    }
+    let n = plans.len();
+    if n == 0 {
+        return 0;
+    }
+    match apply(s, plans, o.align_timecode, "Reconnect Media") {
+        Ok(_) => n,
+        Err(e) => {
+            log::warn!("reconnecting media beside the project: {e}");
+            0
+        }
+    }
+}
+
+/// After a project opens: reconnect the missing files found beside it, then ask for the rest.
 pub fn on_open(s: &mut Session) -> usize {
+    refresh(s);
+    let found = reconnect_beside_project(s);
+    if found > 0 {
+        s.toast(format!("Reconnected {found} media file(s) from the project's folder"));
+    }
     let list = refresh(s);
     let refused: Vec<String> =
         list.iter().filter(|m| m.status == "missing").filter_map(|m| s.media.follow(&m.path).err().map(|why| format!("{} ({why})", m.path))).collect();
