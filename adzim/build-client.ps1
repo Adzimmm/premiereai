@@ -172,18 +172,39 @@ SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayName=AiClient
+; Update now (in the apps): the installer runs /SILENT, closes the AiClient apps still open, and reopens the app that
+; started it (/RELAUNCH="<app name>")
+CloseApplications=force
+RestartApplications=no
 
 [Files]
 Source: "$Stage\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
 $icons
+
+[Run]
+Filename: "{app}\{param:relaunch}\{param:relaunch}.exe"; WorkingDir: "{app}\{param:relaunch}"; Flags: nowait; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch}') <> '';
+end;
 "@
 $IssFile = Join-Path $Out 'AiClient.iss'
 [IO.File]::WriteAllText($IssFile, $iss, [Text.UTF8Encoding]::new($true))
 $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) { Invoke-Native 'installer (Inno Setup)' { & $iscc /Q $IssFile } } else { Write-Warning 'Inno Setup 6 not found: only the zip was made (winget install JRSoftware.InnoSetup)' }
 
+# latest.json: the apps' update check. "installer" (the release asset gh release create v<version> uploads), its
+# SHA-256 and size are what Update now downloads and checks before it installs.
 $latest = [ordered]@{ version = $Version; url = $ReleasePage; notes = $Notes }
+$Setup = Join-Path $Out "AiClient-Setup-$Version.exe"
+if (Test-Path -LiteralPath $Setup) {
+  $latest.installer = "https://github.com/Adzimmm/aiclient-releases/releases/download/v$Version/AiClient-Setup-$Version.exe"
+  $latest.sha256 = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash
+  $latest.size = (Get-Item -LiteralPath $Setup).Length
+}
 [IO.File]::WriteAllText((Join-Path $Out 'latest.json'), ($latest | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
 Write-Output "Done: $Out ($($apps -join ', '))"

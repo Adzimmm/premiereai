@@ -80,11 +80,19 @@ How to work:
    - Check that the data is in `%APPDATA%\PremiereAI (Client)` and nowhere else.
    - Do the same for **VectorAI (Client)**, if it was packaged.
    - Logs, if something fails: `%APPDATA%\PremiereAI (Client)\adzim\otak.log` and `app.log`.
-5. **Update check.**
+5. **Update check and Update now.**
    - Make a public repo `Adzimmm/aiclient-releases` (ask me first).
-   - Put `latest.json` with version `1.1` in its main branch.
-   - Open the 1.0 app: a "PremiereAI (Client) 1.1 is available — Download" banner should show.
-   - Put back the real `latest.json` (1.0).
+   - Build a 1.1 too (`-Version 1.1`), and upload its installer as release `v1.1` when I say so. Put the 1.1
+     `latest.json` that build wrote (it has `installer`, `sha256` and `size`) in the repo's main branch.
+   - With 1.0 installed, open PremiereAI (Client): a "PremiereAI (Client) 1.1 is available" banner shows
+     **Update now**, Download and Later.
+   - Press **Update now**:
+     - the download shows a %;
+     - the app closes (asking to save first if work is open);
+     - the installer runs on its own, closes VectorAI (Client) if it is open, and opens PremiereAI (Client) again;
+     - the Adzim menu then says 1.1.
+   - Check the same from VectorAI (Client).
+   - Then put back the `latest.json` that matches what clients really have.
 6. **Release.**
    - Show me the files and sizes before uploading anything.
    - Then, when I say so: `gh release create v1.0 dist\aiclient\AiClient-Setup-1.0.exe --repo Adzimmm/aiclient-releases`,
