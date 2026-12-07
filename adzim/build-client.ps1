@@ -163,7 +163,13 @@ $apps = Get-ChildItem -LiteralPath $Stage -Directory | ForEach-Object { $_.Name 
 # each app's shortcut shows its own icon (adzim\app.ico, with the red CLIENT ribbon) when it has one
 $icons = ($apps | ForEach-Object {
   $ico = if (Test-Path -LiteralPath (Join-Path $Stage "$_\adzim\app.ico")) { "; IconFilename: ""{app}\$_\adzim\app.ico""" } else { '' }
-  "Name: ""{autoprograms}\AiClient\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico"
+  # straight in the Start menu (not in a folder, where clients didn't find them) and on the desktop
+  "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico"
+  "Name: ""{autodesktop}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico; Tasks: desktopicon"
+}) -join "`r`n"
+# the last page offers to open each app (always through its launcher, never the engine exe)
+$runs = ($apps | ForEach-Object {
+  "Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""; Description: ""Open $_""; Flags: nowait postinstall skipifsilent"
 }) -join "`r`n"
 $iss = @"
 [Setup]
@@ -189,11 +195,19 @@ RestartApplications=no
 [Files]
 Source: "$Stage\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
+[Tasks]
+Name: "desktopicon"; Description: "Desktop shortcuts"; GroupDescription: "Shortcuts:"
+
+[InstallDelete]
+; 1.0 put the shortcuts in a Start menu folder
+Type: filesandordirs; Name: "{autoprograms}\AiClient"
+
 [Icons]
 $icons
 
 [Run]
 Filename: "{app}\{param:relaunch}\{param:relaunch}.exe"; WorkingDir: "{app}\{param:relaunch}"; Flags: nowait; Check: Relaunch
+$runs
 
 [Code]
 function Relaunch: Boolean;
