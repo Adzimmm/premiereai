@@ -18,19 +18,36 @@ HERE = Path(__file__).resolve().parent
 WORK = DIR / "work"
 TPS = 254016000000                      # VideoKraf ticks per second
 LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
-# AiClient (the build given to clients, ADZIM_CLIENT=1 from its launcher): ChatGPT only, no Claude
+# AiClient (the build given to clients, ADZIM_CLIENT=1 from its launcher): ChatGPT only, unless Claude was unlocked
+# on this computer with the code the owner shares (the panel writes the code's hash to claude.unlock)
 CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
-BRAINS = ("chatgpt",) if CLIENT else ("claude", "chatgpt")
-DEFAULT_BRAIN = BRAINS[0]
 WIN = os.name == "nt"
+
+
+def claude_open():
+    """Claude is offered: always in the owner's own apps; in a client build only once unlocked here"""
+    if not CLIENT: return True
+    try:
+        want = (HERE / "claude-unlock.sha256").read_text().strip()
+        return (DIR / "claude.unlock").read_text().strip() == want
+    except OSError:
+        return False
+
+
+def brains(): return ("claude", "chatgpt") if claude_open() else ("chatgpt",)
+
+
+DEFAULT_BRAIN = "chatgpt" if CLIENT else "claude"
 
 
 NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: no console flashing up
 
 
 def exe(name):
-    """a tool's full path (the app's own tools\\ folder is first on PATH in a client build; codex.cmd from npm on Windows)"""
-    return shutil.which(name) or name
+    """a tool's full path (the app's own tools\\ folder is first on PATH in a client build; codex.cmd from npm on Windows;
+    Claude Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
+    local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
+    return shutil.which(name) or (str(local) if local.exists() else name)
 TIMEOUT = 15 * 60                       # one message at most this long
 CONTEXT_LINES = 10                      # chat lines handed to a brain the editor just switched to
 
@@ -103,7 +120,7 @@ CLAUDE_MODELS = [("fable", "Fable 5.2"), ("opus", "Opus 5.5"), ("sonnet", "Sonne
 def catalog():
     """the models and effort levels each brain offers, for the panel's pickers: Claude Code's from its aliases,
     Codex's from `codex debug models` (what this login can use now; "ultra" left out: it hands work to helpers)"""
-    cat = {"chatgpt": []} if CLIENT else {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
+    cat = {"chatgpt": []} if not claude_open() else {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
     try:
         r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, text=True, timeout=30, **NO_WINDOW)
         for m in json.loads(r.stdout or "{}").get("models", []):
@@ -546,7 +563,7 @@ def compact(brain, sessions, model="", effort=""):
            "needed to keep working on it: the project and its sequence, what the editor wants, what is done and where on "
            "the timeline, files and folders used, open tasks, and the editor's preferences. Only the summary."
            + (f"\n\nAn earlier compacted summary to fold in:\n{sessions['summary']}" if sessions.get("summary") else ""))
-    use = brain if CLIENT or sessions.get(brain) else ("chatgpt" if brain == "claude" else "claude")
+    use = brain if not claude_open() or sessions.get(brain) else ("chatgpt" if brain == "claude" else "claude")
     run = run_codex if use == "chatgpt" else run_claude
     text, _, _ = run(ask, sessions.get(use), (), model if use == brain else "", effort if use == brain else "")
     sessions.clear(); sessions["summary"] = text.strip()
@@ -686,7 +703,7 @@ def login_flags():
 
 def main():
     for tool in ("codex",) if CLIENT else ("claude", "codex"):
-        if not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
+        if exe(tool) == tool and not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
         shutil.copyfile(HERE / "ADZIM.md", WORK / name)
@@ -700,6 +717,7 @@ def main():
     sessions, history = {}, []          # the open project's, loaded once PremiereAI answers
     proj, proj_checked = None, 0.0
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
+    unlocked = claude_open()
     def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them
         save_project(proj, history, sessions)
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
@@ -712,9 +730,9 @@ def main():
         try:
             if not connected:
                 fresh_catalog(force=True)
-                for b in BRAINS:   # each brain's model and effort saved last time
+                for b in brains():   # each brain's model and effort saved last time
                     call("adzim.settings", {"brain": b, "model": settings.get("model", {}).get(b, ""), "effort": settings.get("effort", {}).get(b, "")})
-                call("adzim.settings", {"brain": DEFAULT_BRAIN if CLIENT else settings.get("brain", DEFAULT_BRAIN)})   # the brain picked last time
+                call("adzim.settings", {"brain": settings.get("brain", DEFAULT_BRAIN) if claude_open() else "chatgpt"})   # the brain picked last time
                 for b, u in read_json(DIR / "usage.json", {}).items():   # the usage known from last time
                     try: call("adzim.usage", {"brain": b, **u})
                     except Exception: pass
@@ -727,7 +745,10 @@ def main():
                 log(f"project: {proj or '(not saved yet)'}, {len(history)} messages")
             cur = call("adzim.settings") or {}
             brain, model, effort = cur.get("brain", DEFAULT_BRAIN), cur.get("model", ""), cur.get("effort", "")
-            if CLIENT: brain = "chatgpt"   # a client build has no Claude, whatever the panel says
+            if CLIENT:   # Claude unlocked or locked from the panel: the model list follows
+                if claude_open() != unlocked:
+                    unlocked = claude_open(); fresh_catalog(force=True); log(f"Claude {'unlocked' if unlocked else 'locked'}")
+                if not unlocked: brain = "chatgpt"   # Claude stays locked, whatever the panel says
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
             new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
             if any(settings.get(k) != v for k, v in new.items()):

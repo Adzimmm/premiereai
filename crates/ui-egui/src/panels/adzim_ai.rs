@@ -121,6 +121,12 @@ pub struct Chat {
     last_contact: f64,
     /// The brain the editor picked: "claude" (Claude Code) or "chatgpt" (Codex). Empty = claude.
     pub brain: String,
+    /// AiClient: Claude unlocked on this computer with the owner's code (`<data>/adzim/claude.unlock`); read once.
+    unlocked: Option<bool>,
+    /// The "Unlock Claude" box: open, what is typed, a wrong code.
+    unlock_open: bool,
+    unlock_text: String,
+    unlock_error: bool,
     /// Where the panel was last drawn and in which frame (a drop over it attaches instead of importing).
     rect: Option<Rect>,
     shown_frame: u64,
@@ -362,9 +368,21 @@ fn effort_label(e: &str) -> &str {
 /// The brains the panel offers: (id, label).
 pub const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
 
-/// The brains this build offers: a client build has ChatGPT only.
-fn brains() -> &'static [(&'static str, &'static str)] {
-    if is_client() { &BRAINS[1..] } else { &BRAINS }
+/// AiClient's Claude unlock: the SHA-256 of the owner's code, which they share only with people they trust (a
+/// client build offers ChatGPT to everyone, and Claude only where the code was typed). Changing the code: put the new
+/// hash in `adzim/claude-unlock.sha256` (it is built in here).
+const CLAUDE_UNLOCK: &str = include_str!("../../../../adzim/claude-unlock.sha256");
+
+fn unlock_file() -> Option<std::path::PathBuf> {
+    adzim_dir().map(|d| d.join("claude.unlock"))
+}
+
+/// The code is right: its SHA-256 is the built-in one.
+fn unlock_matches(code: &str) -> bool {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(code.trim().as_bytes());
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    hex == CLAUDE_UNLOCK.trim()
 }
 
 fn now() -> f64 {
@@ -446,8 +464,60 @@ impl Chat {
         id
     }
 
+    /// Claude is offered: always in the editor's own app; in a client build once it was unlocked here.
+    fn claude_open(&self) -> bool {
+        !is_client() || self.unlocked == Some(true)
+    }
+
+    /// The brains this build offers now: (id, label).
+    fn brains(&self) -> &'static [(&'static str, &'static str)] {
+        if self.claude_open() { &BRAINS } else { &BRAINS[1..] }
+    }
+
+    /// Reads whether Claude was unlocked on this computer (once).
+    fn load_unlock(&mut self) {
+        if self.unlocked.is_none() {
+            let ok = unlock_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|h| h.trim() == CLAUDE_UNLOCK.trim());
+            self.unlocked = Some(ok);
+        }
+    }
+
+    /// Unlock with the code: a file the brain sees too (it then offers Claude).
+    fn unlock(&mut self) {
+        if !unlock_matches(&self.unlock_text) {
+            self.unlock_error = true;
+            return;
+        }
+        if let Some(f) = unlock_file() {
+            let _ = std::fs::write(f, CLAUDE_UNLOCK.trim());
+        }
+        self.unlocked = Some(true);
+        self.unlock_open = false;
+        self.unlock_text.clear();
+        self.unlock_error = false;
+        self.log("Claude unlocked on this computer".into(), "step");
+    }
+
+    /// Lock Claude again and sign out of it on this computer (someone else's laptop: nothing of the owner's stays).
+    fn lock_claude(&mut self) {
+        if let Some(f) = unlock_file() {
+            let _ = std::fs::remove_file(f);
+        }
+        let mut c = std::process::Command::new(find_claude());
+        c.args(["auth", "logout"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000);
+        }
+        let _ = c.spawn();
+        self.unlocked = Some(false);
+        self.brain = "chatgpt".into();
+        self.log("Claude locked and signed out on this computer".into(), "step");
+    }
+
     pub fn brain_id(&self) -> &str {
-        if is_client() {
+        if !self.claude_open() || (is_client() && self.brain.is_empty()) {
             "chatgpt"
         } else if self.brain.is_empty() {
             "claude"
@@ -1301,11 +1371,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let chat = &mut app.adzim;
     chat.rect = Some(rect);
     chat.shown_frame = frame_nr;
+    chat.load_unlock();
 
     // ---- header: the mark, the name, the status, the brain switch
     let width = ui.available_width();
     let seg: Vec<(&str, &str, std::sync::Arc<egui::Galley>)> =
-        brains().iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
+        chat.brains().iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
     let seg_w: f32 = seg.iter().map(|(_, _, g)| g.size().x + 20.0).sum();
     // responsive: when the name, the status and the switch don't fit on one row, the switch goes under them
     let stacked = width < seg_w + 190.0;
@@ -1656,6 +1727,30 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             chat.menu_open = false;
                         }
                     }
+                    // ---- AiClient: Claude, for the owner and the people they gave the unlock code to
+                    if is_client() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let full_w = ui.available_width();
+                        let wide = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(full_w, 26.0));
+                        if chat.unlocked == Some(true) {
+                            if chat.brain_id() == "claude"
+                                && ui.add(wide("Log in to Claude")).on_hover_text("Opens a terminal: installs Claude Code if needed, then signs in to your own Claude account").clicked()
+                            {
+                                open_login("claude");
+                                chat.menu_open = false;
+                            }
+                            if ui.add(wide("Lock Claude & sign out")).on_hover_text("Signs out of Claude on this computer and hides Claude again").clicked() {
+                                chat.lock_claude();
+                                chat.menu_open = false;
+                            }
+                        } else if ui.add(wide("Unlock Claude…")).on_hover_text("With the unlock code").clicked() {
+                            chat.unlock_open = true;
+                            chat.unlock_error = false;
+                            chat.menu_open = false;
+                        }
+                    }
                     // ---- this build
                     ui.add_space(8.0);
                     ui.separator();
@@ -1738,6 +1833,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     });
     ui.add_space(4.0);
     history_window(chat, ui.ctx(), &t);
+    unlock_window(chat, ui.ctx(), &t);
     if let Some(r) = update_banner(chat, ui, &t) {
         app.auto.add_response("adzim.update", &r, "Update PremiereAI");
     }
@@ -2106,9 +2202,22 @@ fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// Opens a command window with the brain's login command (Windows: the app's own tools come first on PATH).
+/// Claude Code's program: on the PATH, or where its own installer puts it (`~/.local/bin`).
+fn find_claude() -> std::path::PathBuf {
+    let exe = if cfg!(windows) { "claude.exe" } else { "claude" };
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
+    let local = home.map(|h| h.join(".local/bin").join(exe)).filter(|p| p.is_file());
+    local.unwrap_or_else(|| std::path::PathBuf::from(exe))
+}
+
 #[cfg(windows)]
 fn open_login(brain: &str) {
-    let cmd = if brain == "chatgpt" { "codex login" } else { "claude auth login" };
+    // Claude: Claude Code is installed first if this computer has none (Anthropic's own installer), then its login
+    let cmd = if brain == "chatgpt" {
+        "codex login".to_string()
+    } else {
+        "set \"PATH=%USERPROFILE%\\.local\\bin;%PATH%\" & (where claude >nul 2>nul || (echo Installing Claude Code... & powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://claude.ai/install.ps1 | iex\")) & claude auth login".to_string()
+    };
     use std::os::windows::process::CommandExt;
     // a console window of its own (CREATE_NEW_CONSOLE); the line goes to cmd as it is (raw), so `&` chains the two
     let line = format!("/k echo {}: log in, then go back and send your message again. & {cmd}", app_name());
@@ -2134,6 +2243,35 @@ fn open_login(brain: &str) {
 fn clock(t: f64, with_day: bool) -> String {
     let Some(d) = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
     if with_day { d.format("%-d %b %Y").to_string() } else { d.format("%H:%M:%S").to_string() }
+}
+
+/// AiClient's "Unlock Claude": the code box.
+fn unlock_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
+    if !chat.unlock_open {
+        return;
+    }
+    let mut open = true;
+    let mut go = false;
+    egui::Window::new("Unlock Claude").id(egui::Id::unique("adzim-unlock-window")).open(&mut open).collapsible(false).resizable(false).default_width(320.0).show(ctx, |ui| {
+        ui.label(RichText::new("Type the unlock code. Claude then shows beside ChatGPT, and you sign in to your own Claude account.").font(Tokens::ui(12.0)).color(t.text_dim));
+        ui.add_space(6.0);
+        let r = ui.add(egui::TextEdit::singleline(&mut chat.unlock_text).password(true).hint_text("Unlock code").desired_width(f32::INFINITY));
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            go = true;
+        }
+        if chat.unlock_error {
+            ui.label(RichText::new("That code is not right.").font(Tokens::ui(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+        }
+        ui.add_space(6.0);
+        go |= ui.add(egui::Button::new(RichText::new("Unlock").font(Tokens::semibold(12.0))).fill(t.accent).corner_radius(8.0)).clicked();
+    });
+    if go {
+        chat.unlock();
+    }
+    if !open {
+        chat.unlock_open = false;
+        chat.unlock_text.clear();
+    }
 }
 
 fn history_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {

@@ -117,7 +117,7 @@ Copy-Item -LiteralPath (Join-Path $Bin 'filmcraft.exe') -Destination $App
 Copy-Item -LiteralPath (Join-Path $Bin 'filmcraft-cli.exe') -Destination $Adz
 Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $App 'tools')
 foreach ($f in 'NOTICE', 'LICENSE-MIT', 'LICENSE-APACHE') { Copy-Item -LiteralPath (Join-Path $Root $f) -Destination $App }
-foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'ADZIM.md', 'STUDIO.md') {
+foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'claude-unlock.sha256', 'ADZIM.md', 'STUDIO.md') {
   Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $Adz
 }
 Copy-Item -LiteralPath (Join-Path $Root 'adzim\styles') -Destination $Adz -Recurse
