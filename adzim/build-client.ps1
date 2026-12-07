@@ -51,8 +51,14 @@ if (-not $SkipBuild) {
   Push-Location $Root
   try {
     Invoke-Native 'rustup target' { rustup target add $Target }
-    Invoke-Native 'cargo build (PremiereAI)' { cargo build --release --locked -p filmcraft -p filmcraft-cli --target $Target }
-    Invoke-Native 'cargo build (launcher)' { cargo build --release --manifest-path adzim\launcher\Cargo.toml --target $Target }
+    # Static CRT: clients need no VC++ redistributable (as packaging\windows\package.ps1 does), for this target only
+    $flagVar = 'CARGO_TARGET_' + ($Target.ToUpper() -replace '-', '_') + '_RUSTFLAGS'
+    $oldFlags = [Environment]::GetEnvironmentVariable($flagVar)
+    [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
+    try {
+      Invoke-Native 'cargo build (PremiereAI)' { cargo build --release --locked -p filmcraft -p filmcraft-cli --target $Target }
+      Invoke-Native 'cargo build (launcher)' { cargo build --release --manifest-path adzim\launcher\Cargo.toml --target $Target }
+    } finally { [Environment]::SetEnvironmentVariable($flagVar, $oldFlags) }
   } finally { Pop-Location }
 }
 $Bin = Join-Path $Root "target\$Target\release"
@@ -63,7 +69,10 @@ foreach ($f in @((Join-Path $Bin 'filmcraft.exe'), (Join-Path $Bin 'filmcraft-cl
 
 # ---- the tools every app carries (downloaded once into the cache)
 function Get-ReleaseAsset([string] $Repo, [string] $Pattern, [string] $Into) {
-  $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'aiclient-build' }
+  # GitHub's API allows few anonymous calls from shared runners: use the token when there is one (GitHub Actions)
+  $headers = @{ 'User-Agent' = 'aiclient-build' }
+  if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+  $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
   $asset = $rel.assets | Where-Object { $_.name -match $Pattern } | Select-Object -First 1
   if (-not $asset) { throw "no asset matching '$Pattern' in $Repo $($rel.tag_name)" }
   $file = Join-Path $Into $asset.name
