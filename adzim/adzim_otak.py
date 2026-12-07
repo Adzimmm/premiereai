@@ -362,7 +362,8 @@ def import_zip(src):
         parts = [Path(m.filename.replace("\\", "/")).parts for m in members]
         # one folder holding everything (a zipped folder): its contents are the zip's
         strip = 1 if parts and all(len(x) > 1 for x in parts) and len({x[0] for x in parts}) == 1 else 0
-        dest = unique_dir(Path(MEDIA["dir"]) / "Imports" / safe_name(src.stem)); root = dest.resolve()
+        stem = Path(src.stem).stem if kind_of(src.stem) else src.stem   # "logo.png.zip" -> "logo"
+        dest = unique_dir(Path(MEDIA["dir"]) / "Imports" / safe_name(stem)); root = dest.resolve()
         status(f"Unpacking {src.name}")
         files = []
         for m, x in zip(members, parts):
