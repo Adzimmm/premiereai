@@ -77,7 +77,7 @@ function Get-ReleaseAsset([string] $Repo, [string] $Pattern, [string] $Into) {
   if (-not $asset) { throw "no asset matching '$Pattern' in $Repo $($rel.tag_name)" }
   $file = Join-Path $Into $asset.name
   if (-not (Test-Path -LiteralPath $file)) {
-    Write-Output "==> download $($asset.name) ($Repo $($rel.tag_name))"
+    Write-Host "==> download $($asset.name) ($Repo $($rel.tag_name))"   # not Write-Output: that would join the return value
     Invoke-WebRequest $asset.browser_download_url -OutFile $file
   }
   return $file
