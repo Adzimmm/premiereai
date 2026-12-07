@@ -6,6 +6,15 @@ CONTENTS=${0:A:h:h}
 RES="$CONTENTS/Resources/adzim"
 DIR="${ADZIM_DIR:-$HOME/Library/Application Support/VideoKraf/adzim}"
 PORT=${VIDEOKRAF_PORT:-9877}
+NAME="PremiereAI"
+# AiClient (make_app.sh --client fills CLIENT_NAME in): its own data folder and port, ChatGPT only
+CLIENT_NAME=""
+if [[ -n $CLIENT_NAME ]]; then
+  NAME=$CLIENT_NAME
+  export ADZIM_CLIENT=1 FILMCRAFT_DATA_DIR="$HOME/Library/Application Support/$CLIENT_NAME"
+  DIR="$FILMCRAFT_DATA_DIR/adzim"; PORT=${VIDEOKRAF_PORT:-9879}
+fi
+export ADZIM_DIR="$DIR"
 
 # Apps opened from Finder or Spotlight get a bare PATH: add the places claude, codex, uv and python3 live
 path=($HOME/.local/bin /opt/homebrew/bin /usr/local/bin $HOME/.npm-global/bin $HOME/.bun/bin $path)
@@ -21,7 +30,7 @@ fi
 
 mkdir -p "$DIR"; chmod 700 "$DIR"
 if nc -z 127.0.0.1 $PORT 2>/dev/null; then
-  osascript -e "display alert \"PremiereAI is already open\" message \"Port $PORT is in use. Close the other PremiereAI first.\"" >/dev/null 2>&1
+  osascript -e "display alert \"$NAME is already open\" message \"Port $PORT is in use. Close the other $NAME first.\"" >/dev/null 2>&1
   exit 1
 fi
 # Adzim's chat is kept per project (DIR/projects): the brain loads the open project's when it starts
@@ -29,9 +38,11 @@ print -r -- $PORT > "$DIR/port"
 TOK=$(openssl rand -hex 32)
 ( umask 077; print -r -- $TOK > "$DIR/token" )
 
-pkill -f "adzim/adzim_otak.py" 2>/dev/null
+# this app's own brain left from before (its pid file: another PremiereAI's brain is not touched)
+[[ -s "$DIR/brain.pid" ]] && kill $(<"$DIR/brain.pid") 2>/dev/null
 [ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
 ( sleep 3; exec python3 -I "$RES/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
+print -r -- $! > "$DIR/brain.pid"
 
 export FILMCRAFT_CONTROL_TOKEN=$TOK
 unset TOK

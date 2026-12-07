@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
 craft-ui = { workspace = true }
 craft-behavior = { workspace = true }
 craft-host = { workspace = true }

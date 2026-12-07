@@ -193,6 +193,15 @@ pub struct Build {
     /// PremiereAI's own version ("1.7": one step per day of development), from make_app.sh.
     #[serde(default)]
     pub pai_version: String,
+    /// AiClient: the build given to clients (ChatGPT only; new versions come from `update_url`, not from a fork).
+    #[serde(default)]
+    pub client: bool,
+    /// The app's name as the editor sees it ("PremiereAI (Client)"); empty = PremiereAI.
+    #[serde(default)]
+    pub app_name: String,
+    /// The client build's `latest.json` ({"version", "url", "notes"}).
+    #[serde(default)]
+    pub update_url: String,
 }
 
 /// Auto-update: every 10 minutes the fork (`repo`, `branch`) is asked for commits newer than this build; Update builds
@@ -220,6 +229,8 @@ pub struct Newer {
     pub head: String,
     pub count: usize,
     pub subject: String,
+    /// A client build: where the new version is downloaded (the update is a download, not a build).
+    pub url: String,
 }
 
 /// A background task of the brain program (a transcript), as it reports it with `adzim.task`.
@@ -336,6 +347,11 @@ fn effort_label(e: &str) -> &str {
 /// The brains the panel offers: (id, label).
 pub const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
 
+/// The brains this build offers: a client build has ChatGPT only.
+fn brains() -> &'static [(&'static str, &'static str)] {
+    if is_client() { &BRAINS[1..] } else { &BRAINS }
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
@@ -376,7 +392,13 @@ impl Chat {
     }
 
     pub fn brain_id(&self) -> &str {
-        if self.brain.is_empty() { "claude" } else { &self.brain }
+        if is_client() {
+            "chatgpt"
+        } else if self.brain.is_empty() {
+            "claude"
+        } else {
+            &self.brain
+        }
     }
 
     fn brain_label(&self) -> &'static str {
@@ -827,10 +849,76 @@ pub fn set_lite(app: &mut FilmcraftApp, on: bool) {
 
 // ---- Version and auto-update (from the fork on this Mac)
 
+/// This build's build.json: beside the exe in `adzim\` (Windows: `<app>\adzim\build.json`), or in the Mac bundle's
+/// `Contents/Resources/adzim`. Read once.
 fn read_build() -> Option<Build> {
+    static B: std::sync::OnceLock<Option<Build>> = std::sync::OnceLock::new();
+    B.get_or_init(|| serde_json::from_str(&std::fs::read_to_string(resource("build.json")?).ok()?).ok()).clone()
+}
+
+/// A file of this build's Adzim folder: `<app>\adzim\<name>` beside the exe (Windows), or the Mac bundle's
+/// `Contents/Resources/adzim/<name>`.
+fn resource(name: &str) -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let f = exe.parent()?.parent()?.join("Resources/adzim/build.json");
-    serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()
+    let dir = exe.parent()?;
+    let mac = dir.parent().map(|c| c.join("Resources/adzim").join(name));
+    std::iter::once(dir.join("adzim").join(name)).chain(mac).find(|f| f.is_file())
+}
+
+/// An AiClient build (for clients: ChatGPT only, updates are downloads).
+pub fn is_client() -> bool {
+    read_build().is_some_and(|b| b.client)
+}
+
+/// The app's name: "PremiereAI", or the client build's own ("PremiereAI (Client)").
+pub fn app_name() -> String {
+    read_build().map(|b| b.app_name).filter(|n| !n.is_empty()).unwrap_or_else(|| "PremiereAI".to_string())
+}
+
+/// Opens a web page in the default browser.
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let mut c = {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(url);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("/usr/bin/open");
+        c.arg(url);
+        c
+    };
+    let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+/// "1.10" > "1.9": dotted numbers compared part by part.
+fn newer_version(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a) > parts(b)
+}
+
+/// A client build: the release repo's latest.json (through curl, which Windows 10+ and macOS both have), newer than
+/// this build?
+fn check_release(b: Build) -> Option<Newer> {
+    if b.update_url.is_empty() {
+        return None;
+    }
+    let mut c = std::process::Command::new("curl");
+    c.args(["-fsSL", "--max-time", "15", &b.update_url]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
+    }
+    let out = c.output().ok().filter(|o| o.status.success())?;
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let version = v["version"].as_str()?.to_string();
+    let mine = if b.pai_version.is_empty() { &b.version } else { &b.pai_version };
+    if !newer_version(&version, mine) {
+        return None;
+    }
+    Some(Newer { head: version, count: 1, subject: v["notes"].as_str().unwrap_or_default().to_string(), url: v["url"].as_str().unwrap_or_default().to_string() })
 }
 
 /// The app bundle this runs from (`…/VideoKraf.app`).
@@ -867,7 +955,7 @@ fn check_newer(b: Build) -> Option<Newer> {
     }
     let count = git(&["rev-list", "--count", &format!("{}..{head}", b.commit)])?.parse().ok()?;
     let subject = git(&["log", "-1", "--format=%s", &head]).unwrap_or_default();
-    Some(Newer { head, count, subject })
+    Some(Newer { head, count, subject, url: String::new() })
 }
 
 const UPDATE_EVERY: f64 = 600.0;
@@ -896,7 +984,7 @@ pub fn update_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if u.rx.is_none() && u.running.is_none() && !u.done && t - u.checked >= UPDATE_EVERY {
         u.checked = t;
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new().name("videokraf-update-check".into()).spawn(move || drop(tx.send(check_newer(b)))).is_ok() {
+        if std::thread::Builder::new().name("videokraf-update-check".into()).spawn(move || drop(tx.send(if b.client { check_release(b) } else { check_newer(b) }))).is_ok() {
             u.rx = Some(rx);
         }
     }
@@ -1005,6 +1093,20 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
                 again = ui.add(egui::Button::new(RichText::new("Try again").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
                 later = ui.add(egui::Button::new(RichText::new("Close").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
             });
+        } else if let Some(n) = newer.filter(|n| !n.url.is_empty()) {
+            ui.label(RichText::new(format!("{} {} is available", app_name(), n.head)).font(Tokens::semibold(12.5)).color(t.text));
+            if !n.subject.is_empty() {
+                ui.label(RichText::new(short(&n.subject, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::Button::new(RichText::new("Download").font(Tokens::semibold(12.0))).fill(t.accent).corner_radius(8.0));
+                if r.clicked() {
+                    open_url(&n.url);
+                }
+                resp = Some(r);
+                later = ui.add(egui::Button::new(RichText::new("Later").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
+            });
         } else if let Some(n) = newer {
             ui.label(RichText::new("A new PremiereAI is ready to install").font(Tokens::semibold(12.5)).color(t.text));
             let what = if n.count == 1 { "1 change".to_string() } else { format!("{} changes", n.count) };
@@ -1103,7 +1205,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- header: the mark, the name, the status, the brain switch
     let width = ui.available_width();
     let seg: Vec<(&str, &str, std::sync::Arc<egui::Galley>)> =
-        BRAINS.iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
+        brains().iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
     let seg_w: f32 = seg.iter().map(|(_, _, g)| g.size().x + 20.0).sum();
     // responsive: when the name, the status and the switch don't fit on one row, the switch goes under them
     let stacked = width < seg_w + 190.0;
@@ -1437,11 +1539,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.separator();
                     ui.add_space(4.0);
                     let u = &chat.update;
-                    let ver = u.build.as_ref().map_or_else(|| "PremiereAI (dev build)".to_string(), |b| format!("PremiereAI {}", b.label()));
+                    let ver = u.build.as_ref().map_or_else(|| "PremiereAI (dev build)".to_string(), |b| format!("{} {}", app_name(), b.label()));
                     let state = if u.done {
                         "updated, restart".to_string()
                     } else if u.running.is_some() {
                         "updating…".to_string()
+                    } else if let Some(n) = u.newer.as_ref().filter(|n| !n.url.is_empty()) {
+                        format!("{} available", n.head)
                     } else if let Some(n) = &u.newer {
                         format!("{} new", n.count)
                     } else if u.build.is_some() {
@@ -1800,7 +1904,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 // ---- PremiereAI: login, History and Release notes
 
+/// Opens a command window with the brain's login command (Windows: the app's own tools come first on PATH).
+#[cfg(windows)]
+fn open_login(brain: &str) {
+    let cmd = if brain == "chatgpt" { "codex login" } else { "claude auth login" };
+    use std::os::windows::process::CommandExt;
+    // a console window of its own (CREATE_NEW_CONSOLE); the line goes to cmd as it is (raw), so `&` chains the two
+    let line = format!("/k echo {}: log in, then go back and send your message again. & {cmd}", app_name());
+    let _ = std::process::Command::new("cmd.exe").raw_arg(line).creation_flags(0x0000_0010).spawn();
+}
+
 /// Opens Terminal with the brain's login command (`claude auth login` or `codex login`).
+#[cfg(not(windows))]
 fn open_login(brain: &str) {
     let cmd = if brain == "chatgpt" { "codex login" } else { "claude auth login" };
     let script = format!(
@@ -1814,21 +1929,9 @@ fn open_login(brain: &str) {
         .spawn();
 }
 
-/// This Mac's offset from UTC (seconds), read once from `date +%z` (Malaysia: +0800).
-fn utc_offset() -> i32 {
-    static OFF: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| {
-        let z = std::process::Command::new("/bin/date").arg("+%z").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let (sign, d) = if let Some(r) = z.strip_prefix('-') { (-1, r) } else { (1, z.trim_start_matches('+')) };
-        let n: i32 = d.parse().unwrap_or(0);
-        sign * ((n / 100) * 3600 + (n % 100) * 60)
-    })
-}
-
-/// "14:05:09", or "4 Dec 2026" with `with_day`, in this Mac's time zone.
+/// "14:05:09", or "4 Dec 2026" with `with_day`, in this computer's time zone.
 fn clock(t: f64, with_day: bool) -> String {
-    let off = chrono::FixedOffset::east_opt(utc_offset()).unwrap_or(chrono::FixedOffset::east_opt(0).expect("zero offset"));
-    let Some(d) = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&off)) else { return String::new() };
+    let Some(d) = chrono::DateTime::from_timestamp(t as i64, 0).map(|d| d.with_timezone(&chrono::Local)) else { return String::new() };
     if with_day { d.format("%-d %b %Y").to_string() } else { d.format("%H:%M:%S").to_string() }
 }
 
@@ -1885,9 +1988,7 @@ fn load_notes(chat: &mut Chat) {
     if chat.notes.is_some() {
         return;
     }
-    let notes: Vec<Release> = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent()?.parent().map(|c| c.join("Resources/adzim/release-notes.json")))
+    let notes: Vec<Release> = resource("release-notes.json")
         .and_then(|f| std::fs::read_to_string(f).ok())
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();

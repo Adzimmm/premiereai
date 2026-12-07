@@ -1,0 +1,101 @@
+# Prompt: build AiClient on Windows (PremiereAI (Client) + VectorAI (Client), ChatGPT only)
+
+Paste everything below the line into Codex or Claude Code on the Windows PC. Open it in a folder such as
+`%USERPROFILE%\Developer`.
+
+---
+
+You are building **AiClient** on this Windows PC: my installer for clients, holding two apps.
+- **PremiereAI (Client)** is a video editor, from my fork `filmcraft-adzim`.
+- **VectorAI (Client)** is a vector editor, from my fork `vektorkraf-adzim`.
+
+Both have an AI chat panel ("Adzim") driven by **ChatGPT only**, through the Codex CLI. Each client signs in to
+**their own** ChatGPT account with the app's "Log in" button. There are no API keys, and no Claude.
+
+How to work:
+- Go step by step, and check that each step really works before moving on.
+- Never say "done" without having checked.
+- Explain to me in Malay what you did and what is left.
+- Everything inside the apps stays in English.
+- Ask me only when you are truly blocked. Logins (GitHub, ChatGPT) are mine: ask me to do them.
+- Never push to `upstream` (storytold).
+- Commit only on branch `adzim`. Push to `origin` only when I say so.
+- Never use the ArtCraft name or logos. Keep LICENSE and NOTICE files in every app.
+
+## What is already in the code (made on my Mac)
+- **Client flag in `adzim\build.json`.** With `"client": true`:
+  - the panel shows ChatGPT only;
+  - the local-repo self-update is replaced by a check of `latest.json` in the public repo
+    `Adzimmm/aiclient-releases`, and a newer version shows a "Download" button.
+- **Windows launcher, `adzim\launcher`** (Rust, std only). It becomes `PremiereAI (Client).exe`. When started it:
+  1. keeps the app's data in `%APPDATA%\PremiereAI (Client)`, and writes the control port (9879) and a fresh token
+     to that folder's `adzim\`;
+  2. puts `tools\` first on PATH;
+  3. starts the brain with `tools\uv.exe run --python 3.12 adzim\adzim_otak.py` (no console window);
+  4. starts `filmcraft.exe --control 9879`;
+  5. ends the brain when the app quits.
+- **The brain (`adzim\adzim_otak.py`) on Windows:**
+  - `ADZIM_CLIENT=1` means ChatGPT only;
+  - the MCP bridge is `mcp_videokraf.py` (the Mac uses a bash script);
+  - Whisper is faster-whisper on the CPU;
+  - the Apple-only cutout tool and my own cloud-studio tools are hidden.
+- **`adzim\build-client.ps1`** builds everything into `dist\aiclient\`:
+  - the `AiClient\` folder;
+  - `AiClient-<ver>.zip`;
+  - `AiClient-Setup-<ver>.exe`, a per-user Inno Setup installer that needs no admin;
+  - `latest.json`.
+  It downloads `uv.exe`, `codex.exe` and `ffmpeg.exe` (the LGPL build) into each app's `tools\`. It calls
+  `vektorkraf-adzim\adzim\build-client-part.ps1` to stage VectorAI (Client), and skips it with a warning if that file
+  isn't there yet.
+
+## Steps
+1. **Tools.** Install what is missing, then check each with `--version`:
+   - Git, GitHub CLI and PowerShell 7: `winget install Git.Git GitHub.cli Microsoft.PowerShell`.
+   - Rust: `winget install Rustlang.Rustup`, then `rustup default stable-msvc`.
+   - The Visual Studio 2022 Build Tools with "Desktop development with C++":
+     `winget install Microsoft.VisualStudio.2022.BuildTools`, and add that workload in the Visual Studio Installer.
+   - Inno Setup 6: `winget install JRSoftware.InnoSetup`.
+2. **Code.**
+   - Ask me to run `gh auth login`.
+   - Clone both forks side by side and check out branch `adzim` in each:
+     `gh repo clone Adzimmm/premiereai filmcraft-adzim -- -b adzim` and the VectorAI fork (ask me its repo name).
+   - FilmCraft's build may need `craft-fonts` and `craft-i18n` checked out inside the repo (see
+     `.github/workflows/nightly-build.yml`). If the build asks for them, clone them the same way the workflow does.
+3. **Build.** In `filmcraft-adzim`, run `pwsh adzim\build-client.ps1 -Version 1.0 -Notes "First release"`.
+   - The first build is long (30–60 min).
+   - Fix real build errors in the code. Keep each fix small and explain it to me.
+   - If a GitHub asset name changed (codex, uv, ffmpeg), update the pattern in build-client.ps1.
+4. **Test as a client.** Do this on a Windows user that has no developer tools if possible. Otherwise do it here,
+   but don't rely on anything outside the app's `tools\`.
+   - Run `AiClient-Setup-1.0.exe`. SmartScreen will warn, because the installer is unsigned: More info → Run anyway.
+   - Open **PremiereAI (Client)** from the Start menu:
+     - the window opens;
+     - the Adzim panel shows "ChatGPT · Ready" within about a minute (the first start downloads Python);
+     - there is no Claude anywhere.
+   - Press **Log in to ChatGPT** and ask me to sign in to ChatGPT. Then send "tambah satu sequence baru" and check
+     that a sequence appears.
+   - Import a short video, place it on the timeline, and ask Adzim to cut it in half.
+   - Adzim menu → Transcribe: a short clip gets captions (the first time downloads the model).
+   - Close the app and check that no `python`, `uv` or `codex` process is left (Task Manager).
+   - Check that the data is in `%APPDATA%\PremiereAI (Client)` and nowhere else.
+   - Do the same for **VectorAI (Client)**, if it was packaged.
+   - Logs, if something fails: `%APPDATA%\PremiereAI (Client)\adzim\otak.log` and `app.log`.
+5. **Update check.**
+   - Make a public repo `Adzimmm/aiclient-releases` (ask me first).
+   - Put `latest.json` with version `1.1` in its main branch.
+   - Open the 1.0 app: a "PremiereAI (Client) 1.1 is available — Download" banner should show.
+   - Put back the real `latest.json` (1.0).
+6. **Release.**
+   - Show me the files and sizes before uploading anything.
+   - Then, when I say so: `gh release create v1.0 dist\aiclient\AiClient-Setup-1.0.exe --repo Adzimmm/aiclient-releases`,
+     and commit `latest.json` to that repo.
+7. **Report back:**
+   - what works;
+   - what you changed (commit it on `adzim` with a clear message);
+   - what doesn't work yet on Windows.
+
+## Known limits (tell clients)
+- The installer is unsigned: SmartScreen warns once. A code-signing certificate removes that later.
+- Overlays (Remotion motion graphics) need Node.js LTS installed. Without it, Adzim says so and the rest works.
+- The subject cutout (Apple Vision) is Mac-only and is not in the Windows build.
+- Each client needs their own ChatGPT plan; usage counts against their account.

@@ -1435,7 +1435,7 @@ pub(crate) fn run(app: &mut FilmcraftApp, ctx: &egui::Context, actions: Vec<(Str
     let mut wrote = false;
     let fanned = actions.len() > primary && !down;
     let mut error = None;
-    let mut each = |s: &mut filmcraft_engine::Session| {
+    let each = |s: &mut filmcraft_engine::Session| {
         for (k, (cmd, mut p)) in actions.into_iter().enumerate() {
             if cmd == "effects.setParam" && down {
                 if p.get("merge").is_none() {

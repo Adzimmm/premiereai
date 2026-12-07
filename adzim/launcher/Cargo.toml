@@ -1,0 +1,18 @@
+# AiClient's Windows launcher (PremiereAI (Client).exe): app-launcher.zsh's job on Windows. Std only, its own workspace.
+#   cargo build --release --manifest-path adzim/launcher/Cargo.toml
+[package]
+name = "aiclient-launcher"
+version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "aiclient-launcher"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+strip = true
+
+[workspace]

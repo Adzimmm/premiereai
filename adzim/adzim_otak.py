@@ -18,6 +18,16 @@ HERE = Path(__file__).resolve().parent
 WORK = DIR / "work"
 TPS = 254016000000                      # VideoKraf ticks per second
 LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
+# AiClient (the build given to clients, ADZIM_CLIENT=1 from its launcher): ChatGPT only, no Claude
+CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
+BRAINS = ("chatgpt",) if CLIENT else ("claude", "chatgpt")
+DEFAULT_BRAIN = BRAINS[0]
+WIN = os.name == "nt"
+
+
+def exe(name):
+    """a tool's full path (the app's own tools\\ folder is first on PATH in a client build; codex.cmd from npm on Windows)"""
+    return shutil.which(name) or name
 TIMEOUT = 15 * 60                       # one message at most this long
 CONTEXT_LINES = 10                      # chat lines handed to a brain the editor just switched to
 
@@ -90,9 +100,9 @@ CLAUDE_MODELS = [("fable", "Fable 5.2"), ("opus", "Opus 5.5"), ("sonnet", "Sonne
 def catalog():
     """the models and effort levels each brain offers, for the panel's pickers: Claude Code's from its aliases,
     Codex's from `codex debug models` (what this login can use now; "ultra" left out: it hands work to helpers)"""
-    cat = {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
+    cat = {"chatgpt": []} if CLIENT else {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
     try:
-        r = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, text=True, timeout=30)
         for m in json.loads(r.stdout or "{}").get("models", []):
             if m.get("visibility") != "list": continue
             eff = [x["effort"] for x in m.get("supported_reasoning_levels", []) if x.get("effort") != "ultra"]
@@ -102,6 +112,17 @@ def catalog():
     return cat
 
 def mcp_env(): return {"ADZIM_DIR": str(DIR)}
+
+
+def videokraf_server():
+    """the command (and args) of VideoKraf's MCP server: mcp-videokraf.sh on the Mac, its Python twin on Windows"""
+    if WIN: return sys.executable, ["-I", str(HERE / "mcp_videokraf.py")]
+    return str(HERE / "mcp-videokraf.sh"), []
+
+
+def toml(v):
+    """a TOML value for `codex -c` (JSON strings and lists are valid TOML, so Windows paths' backslashes survive)"""
+    return json.dumps(v)
 
 
 STEP = {   # engine command prefix -> what the editor reads while Adzim works (English)
@@ -163,9 +184,10 @@ def needs_login(err):
 
 
 def run_claude(prompt, session, images=(), model="", effort=""):
-    mcp = {"mcpServers": {"videokraf": {"command": str(HERE / "mcp-videokraf.sh"), "args": [], "env": mcp_env()},
+    vk_cmd, vk_args = videokraf_server()
+    mcp = {"mcpServers": {"videokraf": {"command": vk_cmd, "args": vk_args, "env": mcp_env()},
                           "studio": {"command": sys.executable, "args": ["-I", str(HERE / "studio_mcp.py")], "env": mcp_env()}}}
-    args = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose",
+    args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             "--model", model or os.environ.get("ADZIM_CLAUDE_MODEL", "opus"), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
             "--allowedTools", "mcp__videokraf,mcp__studio,Read,WebSearch,WebFetch", "--disallowedTools", "mcp__videokraf__ui_screenshot",
@@ -225,15 +247,17 @@ def codex_usage(thread):
 
 def run_codex(prompt, thread, images=(), model="", effort=""):
     out = tempfile.NamedTemporaryFile(prefix="adzim-", suffix=".txt", delete=False).name
-    cfg = ["-c", f'mcp_servers.videokraf.command="{HERE / "mcp-videokraf.sh"}"',
-           "-c", f'mcp_servers.videokraf.env={{ ADZIM_DIR = "{DIR}" }}',
+    vk_cmd, vk_args = videokraf_server()
+    cfg = ["-c", f'mcp_servers.videokraf.command={toml(vk_cmd)}',
+           "-c", f'mcp_servers.videokraf.args={toml(vk_args)}',
+           "-c", f'mcp_servers.videokraf.env={{ ADZIM_DIR = {toml(str(DIR))} }}',
            # VideoKraf's own tools run without asking (the editor asked in the panel); everything else stays
            # refused: no approvals, and a read-only sandbox for any shell command
            "-c", 'mcp_servers.videokraf.default_tools_approval_mode="approve"',
            # Adzim's studio (studio_mcp.py): overlays rendered here, and briefs to the Adzim-Ai-V1 cloud studio
-           "-c", f'mcp_servers.studio.command="{sys.executable}"',
-           "-c", f'mcp_servers.studio.args=["-I", "{HERE / "studio_mcp.py"}"]',
-           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = "{DIR}" }}',
+           "-c", f'mcp_servers.studio.command={toml(sys.executable)}',
+           "-c", f'mcp_servers.studio.args={toml(["-I", str(HERE / "studio_mcp.py")])}',
+           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_CLIENT = {toml(os.environ.get("ADZIM_CLIENT", ""))} }}',
            "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
            "-c", 'approval_policy="never"',
@@ -243,7 +267,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config
     pics = [a for i in images for a in ("-i", str(i))]
-    base = ["codex", "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
+    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     new_thread, t0, err = thread, time.time(), ""
@@ -399,7 +423,7 @@ def transcribe_all(language="auto"):
             base = k / len(clips)
             detail = f"{name} ({k + 1} of {len(clips)})"
             task(label="Transcribing", pct=base, detail=detail)
-            w = subprocess.Popen(["uv", "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, language or "auto"],
+            w = subprocess.Popen([exe("uv"), "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, language or "auto"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             result, last = None, 0.0
             for line in w.stdout:
@@ -519,7 +543,7 @@ def compact(brain, sessions, model="", effort=""):
            "needed to keep working on it: the project and its sequence, what the editor wants, what is done and where on "
            "the timeline, files and folders used, open tasks, and the editor's preferences. Only the summary."
            + (f"\n\nAn earlier compacted summary to fold in:\n{sessions['summary']}" if sessions.get("summary") else ""))
-    use = brain if sessions.get(brain) else ("chatgpt" if brain == "claude" else "claude")
+    use = brain if CLIENT or sessions.get(brain) else ("chatgpt" if brain == "claude" else "claude")
     run = run_codex if use == "chatgpt" else run_claude
     text, _, _ = run(ask, sessions.get(use), (), model if use == brain else "", effort if use == brain else "")
     sessions.clear(); sessions["summary"] = text.strip()
@@ -595,7 +619,7 @@ def show_chat(history):
 
 
 def main():
-    for tool in ("claude", "codex"):
+    for tool in ("codex",) if CLIENT else ("claude", "codex"):
         if not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
@@ -619,9 +643,9 @@ def main():
         try:
             if not connected:
                 fresh_catalog(force=True)
-                for b in ("claude", "chatgpt"):   # each brain's model and effort saved last time
+                for b in BRAINS:   # each brain's model and effort saved last time
                     call("adzim.settings", {"brain": b, "model": settings.get("model", {}).get(b, ""), "effort": settings.get("effort", {}).get(b, "")})
-                call("adzim.settings", {"brain": settings.get("brain", "claude")})   # the brain picked last time
+                call("adzim.settings", {"brain": DEFAULT_BRAIN if CLIENT else settings.get("brain", DEFAULT_BRAIN)})   # the brain picked last time
                 for b, u in read_json(DIR / "usage.json", {}).items():   # the usage known from last time
                     try: call("adzim.usage", {"brain": b, **u})
                     except Exception: pass
@@ -633,7 +657,8 @@ def main():
                 history, sessions = load_project(proj); show_chat(history); proj_checked = time.time()
                 log(f"project: {proj or '(not saved yet)'}, {len(history)} messages")
             cur = call("adzim.settings") or {}
-            brain, model, effort = cur.get("brain", "claude"), cur.get("model", ""), cur.get("effort", "")
+            brain, model, effort = cur.get("brain", DEFAULT_BRAIN), cur.get("model", ""), cur.get("effort", "")
+            if CLIENT: brain = "chatgpt"   # a client build has no Claude, whatever the panel says
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
             new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
             if any(settings.get(k) != v for k, v in new.items()):
@@ -681,7 +706,7 @@ def main():
             if needs_login(e):
                 login = brain
                 reply = (f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
-                         f"a Terminal opens, finish the login there, then send your message again.")
+                         f"a {'command window' if WIN else 'Terminal'} opens, finish the login there, then send your message again.")
             else:
                 reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
             log(f"error: {e}")
