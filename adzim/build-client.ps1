@@ -56,14 +56,14 @@ if (-not $SkipBuild) {
     $oldFlags = [Environment]::GetEnvironmentVariable($flagVar)
     [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
     try {
-      Invoke-Native 'cargo build (PremiereAI)' { cargo build --release --locked -p filmcraft -p filmcraft-cli --target $Target }
+      Invoke-Native 'cargo build (PremiereAI)' { cargo build --release --locked -p filmcraft -p filmcraft-cli -p aiclient-hub --target $Target }
       Invoke-Native 'cargo build (launcher)' { cargo build --release --manifest-path adzim\launcher\Cargo.toml --target $Target }
     } finally { [Environment]::SetEnvironmentVariable($flagVar, $oldFlags) }
   } finally { Pop-Location }
 }
 $Bin = Join-Path $Root "target\$Target\release"
 $Launcher = Join-Path $Root "adzim\launcher\target\$Target\release\aiclient-launcher.exe"
-foreach ($f in @((Join-Path $Bin 'filmcraft.exe'), (Join-Path $Bin 'filmcraft-cli.exe'), $Launcher)) {
+foreach ($f in @((Join-Path $Bin 'filmcraft.exe'), (Join-Path $Bin 'filmcraft-cli.exe'), (Join-Path $Bin 'aiclient-hub.exe'), $Launcher)) {
   if (-not (Test-Path -LiteralPath $f)) { throw "missing $f (build first, without -SkipBuild)" }
 }
 
@@ -111,6 +111,8 @@ if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -F
 $Adz = Join-Path $App 'adzim'
 New-Item -ItemType Directory -Force -Path $Adz, (Join-Path $App 'tools') | Out-Null
 Copy-Item -LiteralPath $Launcher -Destination (Join-Path $App "$Name.exe")
+# AiClient.exe at the top: the window clients open first (both apps, Open, and the update check)
+Copy-Item -LiteralPath (Join-Path $Bin 'aiclient-hub.exe') -Destination (Join-Path $Stage 'AiClient.exe')
 Copy-Item -LiteralPath (Join-Path $Bin 'filmcraft.exe') -Destination $App
 Copy-Item -LiteralPath (Join-Path $Bin 'filmcraft-cli.exe') -Destination $Adz
 Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $App 'tools')
@@ -165,12 +167,14 @@ $icons = ($apps | ForEach-Object {
   $ico = if (Test-Path -LiteralPath (Join-Path $Stage "$_\adzim\app.ico")) { "; IconFilename: ""{app}\$_\adzim\app.ico""" } else { '' }
   # straight in the Start menu (not in a folder, where clients didn't find them) and on the desktop
   "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico"
-  "Name: ""{autodesktop}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$ico; Tasks: desktopicon"
 }) -join "`r`n"
-# the last page offers to open each app (always through its launcher, never the engine exe)
-$runs = ($apps | ForEach-Object {
-  "Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""; Description: ""Open $_""; Flags: nowait postinstall skipifsilent"
-}) -join "`r`n"
+# AiClient itself (both apps and the update check): Start menu and desktop
+$hubIco = if (Test-Path -LiteralPath (Join-Path $Stage "$Name\adzim\app.ico")) { "; IconFilename: ""{app}\$Name\adzim\app.ico""" } else { '' }
+$icons = "Name: ""{autoprograms}\AiClient""; Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""$hubIco`r`n" +
+  "Name: ""{autodesktop}\AiClient""; Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""$hubIco; Tasks: desktopicon`r`n" + $icons
+# the last page opens AiClient (ticked); an update from AiClient's own window opens it again (/HUB=1)
+$runs = "Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""; Description: ""Open AiClient""; Flags: nowait postinstall skipifsilent`r`n" +
+  "Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""; Flags: nowait; Check: Hub"
 $iss = @"
 [Setup]
 AppId={{6E3B1C7A-5A41-4E0B-9C1E-AD21A1C1E0A1}
@@ -196,11 +200,12 @@ RestartApplications=no
 Source: "$Stage\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
 [Tasks]
-Name: "desktopicon"; Description: "Desktop shortcuts"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "AiClient on the desktop"; GroupDescription: "Shortcuts:"
 
 [InstallDelete]
-; 1.0 put the shortcuts in a Start menu folder
-Type: filesandordirs; Name: "{autoprograms}\AiClient"
+; 1.0 put the shortcuts in a Start menu folder (now the AiClient shortcut itself has that name)
+Type: filesandordirs; Name: "{autoprograms}\AiClient\*"
+Type: dirifempty; Name: "{autoprograms}\AiClient"
 
 [Icons]
 $icons
@@ -213,6 +218,11 @@ $runs
 function Relaunch: Boolean;
 begin
   Result := ExpandConstant('{param:relaunch}') <> '';
+end;
+
+function Hub: Boolean;
+begin
+  Result := ExpandConstant('{param:hub}') <> '';
 end;
 "@
 $IssFile = Join-Path $Out 'AiClient.iss'

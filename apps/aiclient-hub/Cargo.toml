@@ -1,0 +1,19 @@
+[package]
+name = "aiclient-hub"
+description = "AiClient: opens PremiereAI (Client) and VectorAI (Client) and keeps them up to date (Windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "aiclient-hub"
+path = "src/main.rs"
+
+[dependencies]
+egui = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+serde_json = { workspace = true }
