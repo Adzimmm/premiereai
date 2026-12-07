@@ -53,6 +53,8 @@ const INPUT_MAX_LINES: usize = 6;
 const REF_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg", "psd", "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
     "mts", "mp3", "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff", "pdf", "txt", "md", "srt", "vtt", "docx", "pptx", "key", "pages", "fcproj",
+    // a zip: Adzim unpacks it into the project's media folder and sorts its media into bins
+    "zip",
 ];
 /// Starting points shown in an empty chat (a click puts it in the input).
 const SUGGESTIONS: &[&str] = &["Remove silent pauses", "Add a title at the start", "Cut the first 5 seconds", "Make subtitles"];
@@ -2079,7 +2081,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.add_space(4.0);
         // the toolbar: "+", the model, the effort, and send at the right; the pickers share what room there is
         ui.horizontal(|ui| {
-            let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Add references: pictures, video, audio or documents (or drop files here)");
+            let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Add references: pictures, video, audio, documents, or a zip to unpack into the project (or drop files here)");
             if add.clicked() {
                 want_pick = true;
             }

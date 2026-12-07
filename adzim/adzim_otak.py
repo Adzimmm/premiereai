@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -331,6 +331,83 @@ def probe(path):
         return 0.0, "", None
 
 
+ZIP_MAX_BYTES = 20 * 1024 ** 3          # a zip unpacks to at most this much
+ZIP_MAX_FILES = 5000
+BIN_OF = {"video": "Video", "audio": "Audio", "image": "Images"}
+
+
+def kind_of(name):
+    ext = Path(name).suffix.lower().lstrip(".")
+    return "video" if ext in VIDEO else "audio" if ext in AUDIO else "image" if ext in IMAGE or ext == "svg" else ""
+
+
+def unique_dir(d):
+    n, out = 2, d
+    while out.exists(): out = d.with_name(f"{d.name} {n}"); n += 1
+    return out
+
+
+def import_zip(src):
+    """A zip the editor uploaded: unpacked into the project's media folder (Imports/<zip name>/) and its media imported
+    into the project, sorted into bins: a bin named after the zip, with its folders as bins inside (files outside any
+    folder go into Video, Audio and Images bins). Lines for the prompt."""
+    if not MEDIA["dir"]:
+        return [f"- Zip {src.name}: NOT unpacked, because this project has no media folder yet. Ask the editor to save the "
+                "project (or choose a media folder in Adzim's menu) and attach the zip again."]
+    with zipfile.ZipFile(src) as z:
+        members = [m for m in z.infolist() if not m.is_dir()
+                   and not any(x in ("__MACOSX", ".DS_Store") or x.startswith("._") for x in Path(m.filename).parts)]
+        if len(members) > ZIP_MAX_FILES: return [f"- Zip {src.name}: too many files ({len(members)}, at most {ZIP_MAX_FILES})"]
+        if sum(m.file_size for m in members) > ZIP_MAX_BYTES: return [f"- Zip {src.name}: too big to unpack (over 20 GB)"]
+        parts = [Path(m.filename.replace("\\", "/")).parts for m in members]
+        # one folder holding everything (a zipped folder): its contents are the zip's
+        strip = 1 if parts and all(len(x) > 1 for x in parts) and len({x[0] for x in parts}) == 1 else 0
+        dest = unique_dir(Path(MEDIA["dir"]) / "Imports" / safe_name(src.stem)); root = dest.resolve()
+        status(f"Unpacking {src.name}")
+        files = []
+        for m, x in zip(members, parts):
+            rel = [safe_name(c) for c in x[strip:] if c not in ("", ".", "..")]
+            if not rel: continue
+            out = dest.joinpath(*rel)
+            if root not in out.resolve().parents: continue   # never outside the folder
+            out.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(m) as a, open(out, "wb") as b: shutil.copyfileobj(a, b, 1 << 20)
+            files.append(out)
+    # into the project: bins as the folders, or by kind at the top
+    status(f"Adding {src.name} to the project")
+    groups = {}
+    for f in files:
+        k = kind_of(f.name)
+        if not k: continue
+        sub = f.relative_to(dest).parts[:-1]
+        groups.setdefault(sub if sub else (BIN_OF[k],), []).append(str(f))
+    top = (ex("file.newBin", {"name": dest.name}) or {}).get("bin")
+    bins, made, failed = {(): top}, 0, []
+    def bin_for(path):
+        if path not in bins:
+            bins[path] = (ex("file.newBin", {"name": path[-1], "parent": bin_for(path[:-1])}) or {}).get("bin")
+        return bins[path]
+    for path, paths in sorted(groups.items()):
+        try:
+            r = ex("file.import", {"paths": sorted(paths), "bin": bin_for(path)}) or {}
+            made += len(r.get("items") or []); failed += r.get("errors") or []
+        except Exception as e: failed.append(f"{'/'.join(path)}: {e}")
+    others = [f for f in files if not kind_of(f.name)]
+    lines = [f"- Zip {src.name}: unpacked {len(files)} files into {dest} (the project's media folder) and imported "
+             f"{made} media files into the project, in the bin '{dest.name}'" + (f" with the bins {', '.join('/'.join(b) for b in sorted(groups))}" if groups else "") + ". "
+             "Tell the editor briefly what is where. Use these clips when they ask; don't put them on the timeline unless asked."]
+    if failed: lines.append(f"  Not imported: {'; '.join(map(str, failed))[:600]}")
+    if others:
+        lines.append("  Other files in it (not media; read them when useful, e.g. a script, a brief, a logo, fonts): "
+                     + ", ".join(str(f) for f in others[:60]) + (f" and {len(others) - 60} more" if len(others) > 60 else ""))
+    log(f"zip {src.name}: {len(files)} files, {made} imported into '{dest.name}'")
+    return lines
+
+
+def safe_name(name):
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")[:120] or "file"
+
+
 def references(files, mid):
     """lines describing each reference for the prompt, and the pictures a brain can look at. Everything a brain
     reads is copied (or drawn) into work/references/<message>/, inside its own folder: the originals are never touched."""
@@ -341,7 +418,11 @@ def references(files, mid):
         if not src.is_file():
             lines.append(f"- {src.name}: the file is gone ({f})"); continue
         big = src.stat().st_size > COPY_MAX
-        if ext in IMAGE:
+        if ext == "zip":
+            try: lines += import_zip(src)
+            except zipfile.BadZipFile: lines.append(f"- Zip {src.name}: not a zip file it can open")
+            except Exception as e: lines.append(f"- Zip {src.name}: could not be unpacked or imported: {e}")
+        elif ext in IMAGE:
             dst = out / (src.stem + ".png" if ext in ("heic", "heif", "psd", "tif", "tiff") else src.name)
             if dst.suffix == ".png" and ext != "png":
                 subprocess.run(["sips", "-s", "format", "png", "-Z", "2000", str(src), "--out", str(dst)], capture_output=True)

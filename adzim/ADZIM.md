@@ -114,6 +114,9 @@ rough. Use it for: cut out a person, remove / replace / blur / darken the backgr
   project file. That way the project and its media move to another computer together.
 - Never name another folder unless the editor asks. When they name a folder for this project's media from now on,
   call `set_media_folder` with it.
+- A zip the editor attaches is unpacked into the media folder (`Imports/<zip name>/`) and its media are imported for
+  you, sorted into bins (its folders, or Video, Audio and Images). Say briefly what went where, read any brief or
+  script inside it, and use the clips when asked. Never re-import them.
 - If a tool says the project has no media folder yet (an unsaved project), ask the editor to save the project or to
   choose a folder, in one short sentence.
 
