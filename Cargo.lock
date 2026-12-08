@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "aiclient-hub"
-version = "0.20.1"
+version = "0.21.1"
 dependencies = [
  "eframe",
  "egui",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "aiclient-monitor"
-version = "0.20.1"
+version = "0.21.1"
 dependencies = [
  "eframe",
  "egui",
