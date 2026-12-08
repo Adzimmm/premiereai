@@ -37,6 +37,7 @@ pub enum PanelKind {
     TextToSpeech,
     Properties,
     Text,
+    Script,
     Events,
     Progress,
     ReferenceMonitor,
@@ -47,7 +48,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 29] = [
+    pub const ALL: [PanelKind; 30] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -71,6 +72,7 @@ impl PanelKind {
         PanelKind::TextToSpeech,
         PanelKind::Properties,
         PanelKind::Text,
+        PanelKind::Script,
         PanelKind::Events,
         PanelKind::Progress,
         PanelKind::ReferenceMonitor,
@@ -103,6 +105,7 @@ impl PanelKind {
             PanelKind::TextToSpeech => "Text to Speech",
             PanelKind::Properties => "Properties",
             PanelKind::Text => "Text",
+            PanelKind::Script => "Script",
             PanelKind::Events => "Events",
             PanelKind::Progress => "Progress",
             PanelKind::ReferenceMonitor => "Reference Monitor",
@@ -166,8 +169,8 @@ fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<Panel
     Node::split(Axis::Y, size, a, b)
 }
 
-pub const WORKSPACES: [&str; 10] =
-    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Learning", "Review", "All Panels"];
+pub const WORKSPACES: [&str; 11] =
+    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Script", "Learning", "Review", "All Panels"];
 
 /// The user's workspaces file, beside `preferences.json` in the data directory.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
@@ -658,6 +661,11 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 hsplit(Ratio(0.3), tabs(&[Project, MediaBrowser, Libraries], 0), bottom_editing()),
             ),
             tabs(&[EssentialGraphics, Properties], 0),
+        ),
+        "Script" => vsplit(
+            Ratio(0.76),
+            hsplit(Ratio(0.67), tabs(&[Script], 0), vsplit(Ratio(0.58), tabs(&[Source, Program, Text], 0), tabs(&[Project, MediaBrowser], 0))),
+            bottom_editing(),
         ),
         // Vertical (9:16 editing, #1822): the Program monitor runs the full height on the right, beside
         // the source and project panels and the timeline
