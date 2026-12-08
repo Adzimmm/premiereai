@@ -183,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiclient-monitor"
+version = "0.20.1"
+dependencies = [
+ "eframe",
+ "egui",
+ "serde_json",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

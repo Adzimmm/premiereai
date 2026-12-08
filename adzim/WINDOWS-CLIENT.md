@@ -108,6 +108,20 @@ How to work:
    - what you changed (commit it on `adzim` with a clear message);
    - what doesn't work yet on Windows.
 
+## AiClient Monitor (on my Mac)
+- Every client app checks in with my monitor backend (Supabase project `aiclient-monitor`):
+  - on start, every 5 minutes, and before each message;
+  - it sends one usage row per message (which brain, how long; never the text).
+- This PC's id and secret are in `%APPDATA%\AiClient\device.json`, shared by both apps.
+- From the **AiClient Monitor** app on my Mac I can:
+  - see each PC's use;
+  - set a daily message limit and a daily motion-graphics (Claude) limit;
+  - pause access.
+- A paused PC stays paused while it is offline (it keeps the last answer in `adzim\monitor.json`).
+- To check after installing:
+  - this PC shows up in AiClient Monitor within a minute of opening PremiereAI (Client);
+  - pausing it there makes Adzim answer "Adzim is paused on this computer."
+
 ## Known limits (tell clients)
 - The installer is unsigned: SmartScreen warns once. A code-signing certificate removes that later.
 - Motion graphics (three.js, rendered in headless Chrome) need Node.js LTS installed. Without it, Adzim says so and the rest works.

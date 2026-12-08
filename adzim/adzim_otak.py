@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
+import hashlib, json, os, platform, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
 
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
@@ -571,6 +571,86 @@ def transcribe_all(language="auto"):
         transcribing.clear()
 
 
+# ---------------------------------------------------------------- AiClient Monitor (the editor's own Mac app)
+# A client build checks in with the editor's monitor backend (Supabase, its project aiclient-monitor): on start, every
+# few minutes, and before each message. It reports one row per message (which brain, how long; never the text). The
+# editor can pause a computer or set a daily limit from the AiClient Monitor app; the last answer is kept here, so a
+# paused computer stays paused while offline. When the backend can't be reached and nothing says paused, Adzim works.
+MONITOR_URL = "https://htxcdfsyxzmcextxtjgv.supabase.co/rest/v1/rpc/"
+MONITOR_KEY = "sb_publishable_7i02X_a9BsrLzCGXoHu95w_K85eKb9K"   # publishable: it only reaches the client_* functions
+MONITOR_EVERY = 5 * 60
+MON = {"at": 0.0, "lock": threading.Lock()}
+
+
+def device():
+    """this computer's id and secret, shared by every AiClient app on it (made once)"""
+    base = (Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") if WIN
+            else Path.home() / "Library/Application Support") / "AiClient"
+    f = base / "device.json"
+    d = read_json(f, {})
+    if not d.get("id") or len(d.get("secret") or "") < 24:
+        import secrets, uuid
+        d = {"id": str(uuid.uuid4()), "secret": secrets.token_urlsafe(32)}
+        base.mkdir(parents=True, exist_ok=True); write_json(f, d)
+        if not WIN: os.chmod(f, 0o600)
+    return d
+
+
+def build_info():
+    b = read_json(HERE / "build.json", {})
+    return b.get("app_name") or "PremiereAI (Client)", b.get("pai_version") or b.get("version") or ""
+
+
+def monitor(fn, **params):
+    """call one client_* function; keeps the status it answers in monitor.json"""
+    import urllib.request
+    d = device()
+    body = json.dumps({"p_device": d["id"], "p_secret": d["secret"], **{"p_" + k: v for k, v in params.items()}}).encode()
+    req = urllib.request.Request(MONITOR_URL + fn, body, {"apikey": MONITOR_KEY, "Content-Type": "application/json"})
+    with MON["lock"]:
+        with urllib.request.urlopen(req, timeout=8) as r: st = json.loads(r.read())
+        if isinstance(st, dict): write_json(DIR / "monitor.json", {**st, "at": time.time()})
+        MON["at"] = time.time()
+    return st
+
+
+def monitor_checkin():
+    app, version = build_info()
+    try: return monitor("client_checkin", app=app, name=platform.node()[:80], version=version,
+                        os=f"{platform.system()} {platform.release()}"[:80])
+    except Exception as e:
+        log(f"monitor: no check-in ({str(e)[:120]})")
+
+
+def monitor_report(brain, kind, seconds):
+    app, _ = build_info()
+    try: monitor("client_usage", app=app, brain=brain, kind=kind, seconds=int(seconds))
+    except Exception as e: log(f"monitor: usage not sent ({str(e)[:120]})")
+
+
+def monitor_gate(brain):
+    """why Adzim may not answer this message, or None"""
+    st = monitor_checkin() or read_json(DIR / "monitor.json", {})   # offline: the last answer known
+    if not st: return None
+    note = (st.get("note") or "").strip()
+    if st.get("enabled") is False:
+        return "Adzim is paused on this computer." + (f" {note}" if note else "")
+    lim, used = st.get("dailyLimit"), st.get("used") or 0
+    if lim is not None and used >= lim:
+        return f"Today's limit for Adzim is reached ({used} of {lim} messages). It starts again tomorrow." + (f" {note}" if note else "")
+    lim, used = st.get("claudeLimit"), st.get("claudeUsed") or 0
+    if brain == "claude" and lim is not None and used >= lim:
+        return (f"Today's limit for motion graphics is reached ({used} of {lim}). Other edits still work; motion graphics "
+                "start again tomorrow." + (f" {note}" if note else ""))
+    return None
+
+
+def monitor_loop():
+    while True:
+        if time.time() - MON["at"] > MONITOR_EVERY: monitor_checkin()
+        time.sleep(30)
+
+
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
 CATALOG = {"t": 0.0, "cat": {}}
 
@@ -858,6 +938,7 @@ def main():
     log("adzim-otak started")
     for f in ("login_cancel", "logout"): (DIR / f).unlink(missing_ok=True)   # "login" may be the panel's, just pressed
     threading.Thread(target=check_login, daemon=True).start()
+    if CLIENT: threading.Thread(target=monitor_loop, daemon=True).start()
     while True:
         login_flags()
         try:
@@ -918,7 +999,7 @@ def main():
         texts = [m["text"] + (f" (attached: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
         log(f"message ({brain}): {texts[-1][:120]!r}")
-        t0, login = time.time(), None
+        t0, login, gated = time.time(), None, None
         try:
             if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
                 reply = compact(brain, sessions, model, effort)
@@ -926,7 +1007,9 @@ def main():
                 if CLIENT:
                     brain, model, effort = route(texts); log(f"route: {brain} {model or '(default model)'} {effort or '(default effort)'}")
                     history[-1]["brain"] = brain
-                reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
+                    gated = monitor_gate(brain)
+                    if gated: log(f"monitor: not answered ({gated})")
+                reply = gated or answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
             if needs_login(e):
                 login = brain
@@ -945,6 +1028,8 @@ def main():
         try: call("adzim.reply", {"text": reply, **({"login": login} if login else {})})
         except Exception as e: log(f"the answer did not reach VideoKraf: {e}")
         log(f"answered in {time.time() - t0:.0f} s")
+        if CLIENT:
+            threading.Thread(target=monitor_report, args=(brain, "blocked" if gated else "message", time.time() - t0), daemon=True).start()
 
 
 if __name__ == "__main__":
