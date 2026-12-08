@@ -632,7 +632,7 @@ impl Chat {
                     if login.is_some() {
                         self.log(format!("{} needs a new login", if login.as_deref() == Some("chatgpt") { "ChatGPT" } else { "Claude" }), "error");
                     } else if p.get("done").and_then(Value::as_bool).unwrap_or(true) {
-                        self.log(format!("Adzim: {}", short(&text, 120)), "reply");
+                        self.log(format!("{}: {}", bot_name(), short(&text, 120)), "reply");
                     }
                     let id = self.push(false, text, Vec::new());
                     if let Some(l) = self.lines.iter_mut().find(|l| l.id == id) {
@@ -977,6 +977,11 @@ fn resource(name: &str) -> Option<std::path::PathBuf> {
 /// An AiClient build (for clients: ChatGPT only, updates are downloads).
 pub fn is_client() -> bool {
     read_build().is_some_and(|b| b.client)
+}
+
+/// The assistant's name on screen: "Bots" in a client build, "Adzim" in the owner's own app.
+pub fn bot_name() -> &'static str {
+    if is_client() { "Bots" } else { "Adzim" }
 }
 
 /// The app's name: "PremiereAI", or the client build's own ("PremiereAI (Client)").
@@ -1398,7 +1403,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.accent_hover)));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
-    let mark_resp = ui.interact(Rect::from_center_size(mark_c, vec2(40.0, 40.0)), ui.scope_id().with("adzim-menu"), Sense::click()).on_hover_text("Adzim menu");
+    let mark_resp = ui.interact(Rect::from_center_size(mark_c, vec2(40.0, 40.0)), ui.scope_id().with("adzim-menu"), Sense::click()).on_hover_text(format!("{} menu", bot_name()));
     if mark_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1407,7 +1412,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         chat.menu_open = !chat.menu_open;
         chat.usage_open = false;
     }
-    app.auto.add_response("adzim.menu", &mark_resp, "Adzim menu");
+    app.auto.add_response("adzim.menu", &mark_resp, &format!("{} menu", bot_name()));
     chat.login_tick();
     if is_client() {
         if menu_opened_now {
@@ -1442,7 +1447,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let current = chat.brain_id().to_string();
     for (id, label, g) in seg {
         let r = Rect::from_min_size(pos2(x, pill.min.y + 2.0), vec2(g.size().x + 20.0, 22.0));
-        let resp = ui.interact(r, ui.scope_id().with(("adzim-brain", id)), Sense::click()).on_hover_text(format!("Adzim's brain: {label}"));
+        let resp = ui.interact(r, ui.scope_id().with(("adzim-brain", id)), Sense::click()).on_hover_text(format!("{}'s brain: {label}", bot_name()));
         let on = current == id;
         if on {
             ui.painter().rect_filled(r, 11.0, t.accent);
@@ -1596,7 +1601,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).corner_radius(12.0).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.set_width(250.0);
-                    ui.label(RichText::new("Adzim").font(Tokens::semibold(13.0)).color(t.text));
+                    ui.label(RichText::new(bot_name()).font(Tokens::semibold(13.0)).color(t.text));
                     ui.add_space(8.0);
                     // ---- Standard | Lite
                     ui.label(RichText::new("Performance").font(Tokens::ui(12.5)).color(t.text));
@@ -1696,7 +1701,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         ui.horizontal(|ui| {
                             b = Some(
                                 ui.add_enabled(ready && !chat.transcribe, egui::Button::new(RichText::new(if chat.transcribe { "Starting…" } else { "Transcribe" }).font(Tokens::ui(12.0))).corner_radius(8.0))
-                                    .on_hover_text(if ready { "Transcribe the clips that have no transcript yet" } else { "Needs Adzim's brain to be connected" }),
+                                    .on_hover_text(if ready { "Transcribe the clips that have no transcript yet".to_string() } else { format!("Needs {}'s brain to be connected", bot_name()) }),
                             );
                             // the language of the speech: auto-detect can mistake Malay for English
                             let langs = [("auto", "Auto-detect"), ("ms", "Malay"), ("en", "English")];
@@ -1735,7 +1740,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let c = ui.add_enabled(chat.brain_connected(), egui::Button::new(RichText::new("Choose…").font(Tokens::ui(12.0))).corner_radius(8.0))
-                            .on_hover_text("Where Adzim saves motion graphics, B-roll and pictures for this project");
+                            .on_hover_text(format!("Where {} saves motion graphics, B-roll and pictures for this project", bot_name()));
                         media_browse = c.clicked();
                         app_auto_media = Some(c);
                         if !chat.media_folder.is_empty()
@@ -1754,7 +1759,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             ui.label(RichText::new("AI brains").font(Tokens::ui(12.5)).color(t.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new("Automatic").font(Tokens::ui(11.0)).color(t.text_dim))
-                                    .on_hover_text("Adzim picks the brain for each message");
+                                    .on_hover_text(format!("{} picks the brain for each message", bot_name()));
                             });
                         });
                         ui.add_space(6.0);
@@ -1915,7 +1920,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let text_x = head.min.x + 42.0;
     let clip_r = Rect::from_min_max(pos2(text_x, head.min.y), pos2(ring_r.min.x - 8.0, head.max.y));
     let pc = ui.painter().with_clip_rect(clip_r);
-    pc.text(pos2(text_x, head.center().y - 8.0), Align2::LEFT_CENTER, "Adzim", Tokens::semibold(14.5), t.text);
+    pc.text(pos2(text_x, head.center().y - 8.0), Align2::LEFT_CENTER, bot_name(), Tokens::semibold(14.5), t.text);
     pc.circle_filled(pos2(text_x + 4.0, head.center().y + 9.0), 3.5, dot);
     pc.text(pos2(text_x + 13.0, head.center().y + 9.0), Align2::LEFT_CENTER, words, Tokens::ui(11.5), t.text_dim);
     ui.add_space(6.0);
@@ -1964,7 +1969,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         avatar(ui.painter(), r.center(), 28.0, &t);
                         ui.add_space(10.0);
                     }
-                    ui.label(RichText::new("Hi, I'm Adzim").font(Tokens::semibold(16.0)).color(t.text));
+                    ui.label(RichText::new(format!("Hi, I'm {}", bot_name())).font(Tokens::semibold(16.0)).color(t.text));
                     ui.add_space(2.0);
                     ui.label(RichText::new("Tell me what to do with this video,\nor attach pictures, video or audio as references.").font(Tokens::ui(12.0)).color(t.text_dim));
                     ui.add_space(14.0);
@@ -2104,7 +2109,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 .text_color(t.text)
                                 .desired_rows(lines)
                                 .desired_width(edit_w)
-                                .hint_text("Message Adzim…  (Shift+Enter for a new line)"),
+                                .hint_text(format!("Message {}…  (Shift+Enter for a new line)", bot_name())),
                         )
                     })
                     .inner
@@ -2153,7 +2158,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         }
                     })
                     .response
-                    .on_hover_text(format!("{} model for Adzim", chat.brain_label()));
+                    .on_hover_text(format!("{} model for {}", chat.brain_label(), bot_name()));
                 if let Some(m) = pick_model {
                     chat.set_model(m);
                 }
@@ -2176,7 +2181,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         }
                     })
                     .response
-                    .on_hover_text("Effort: how deeply Adzim thinks (higher = more careful, slower)");
+                    .on_hover_text(format!("Effort: how deeply {} thinks (higher = more careful, slower)", bot_name()));
                 if let Some(e) = pick_effort {
                     let b = chat.brain_id().to_string();
                     chat.effort.insert(b, e);
@@ -2247,7 +2252,7 @@ fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         ui.label(RichText::new("Sign in to ChatGPT").font(Tokens::semibold(16.0)).color(t.text));
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Adzim works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.")
+            RichText::new(format!("{} works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.", bot_name()))
                 .font(Tokens::ui(12.0))
                 .color(t.text_dim),
         );
@@ -2287,7 +2292,7 @@ fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.add_space(18.0);
         ui.label(
-            RichText::new("Your password goes only to OpenAI's own page.\nAdzim's work counts toward your ChatGPT plan.")
+            RichText::new(format!("Your password goes only to OpenAI's own page.\n{}'s work counts toward your ChatGPT plan.", bot_name()))
                 .font(Tokens::ui(10.5))
                 .color(t.text_faint),
         );

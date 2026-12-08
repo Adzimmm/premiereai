@@ -111,7 +111,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
-            PanelKind::AdzimAi => "Adzim",
+            PanelKind::AdzimAi => crate::panels::adzim_ai::bot_name(),
         }
     }
     pub fn id(self) -> String {

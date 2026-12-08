@@ -21,6 +21,8 @@ LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
 # AiClient (the editor's own build for Windows, ADZIM_CLIENT=1 from its launcher): the brain is picked by the work,
 # not in the panel (see route): motion graphics go to Claude Opus, everything else to ChatGPT Sol
 CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
+# the assistant's name on screen and in its guide: "Bots" in a client build (AiClient), "Adzim" in the owner's own app
+NAME = "Bots" if CLIENT else "Adzim"
 WIN = os.name == "nt"
 
 
@@ -346,7 +348,7 @@ def import_zip(src):
     folder go into Video, Audio and Images bins). Lines for the prompt."""
     if not MEDIA["dir"]:
         return [f"- Zip {src.name}: NOT unpacked, because this project has no media folder yet. Ask the editor to save the "
-                "project (or choose a media folder in Adzim's menu) and attach the zip again."]
+                f"project (or choose a media folder in {NAME}'s menu) and attach the zip again."]
     with zipfile.ZipFile(src) as z:
         members = [m for m in z.infolist() if not m.is_dir()
                    and not any(x in ("__MACOSX", ".DS_Store") or x.startswith("._") for x in Path(m.filename).parts)]
@@ -634,10 +636,10 @@ def monitor_gate(brain):
     if not st: return None
     note = (st.get("note") or "").strip()
     if st.get("enabled") is False:
-        return "Adzim is paused on this computer." + (f" {note}" if note else "")
+        return f"{NAME} is paused on this computer." + (f" {note}" if note else "")
     lim, used = st.get("dailyLimit"), st.get("used") or 0
     if lim is not None and used >= lim:
-        return f"Today's limit for Adzim is reached ({used} of {lim} messages). It starts again tomorrow." + (f" {note}" if note else "")
+        return f"Today's limit for {NAME} is reached ({used} of {lim} messages). It starts again tomorrow." + (f" {note}" if note else "")
     lim, used = st.get("claudeLimit"), st.get("claudeUsed") or 0
     if brain == "claude" and lim is not None and used >= lim:
         return (f"Today's limit for motion graphics is reached ({used} of {lim}). Other edits still work; motion graphics "
@@ -681,7 +683,7 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
     if sessions.get("summary") and not sessions.get(brain):   # a fresh session after /compact: the project's memory
         parts.append(f"(Your memory of this project, compacted at the editor's request:\n{sessions['summary']})")
     if last_brain and last_brain != brain and history:
-        recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else 'Adzim'}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
+        recent = "\n".join(f"{'Editor' if h['who'] == 'editor' else NAME}: {h['text'][:400]}" for h in history[-CONTEXT_LINES:])
         parts.append(f"(The conversation so far, with the {LABEL.get(last_brain, last_brain)} brain:\n{recent})")
     parts.append("Editor's message: " + "\n".join(m["text"] for m in msgs))
     refs, images = [], []
@@ -692,7 +694,7 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
         parts.append("References the editor attached (for the style and content they want; do not copy them outright unless asked; "
                      "an 'original' path can be imported into the project when needed):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
-    status(f"Adzim is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
+    status(f"{NAME} is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
     if brain == "chatgpt":
         try:
             text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
@@ -719,7 +721,7 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
         n, line, error = bad
         if attempt == 2:
             return f"Tak jadi kat langkah {n}: {error[:120]}"
-        status("Adzim is fixing a step")
+        status(f"{NAME} is fixing a step")
         fix = (f"Current state:\n{state()}\n\nPremiereAI refused step {n} (`{line}`): {error}\n"
                f"The steps before it are done. Answer again with only the remaining fc: lines, fixed, or one short "
                f"sentence in the editor's language saying why it cannot be done.")
@@ -739,7 +741,7 @@ def compact(brain, sessions, model="", effort=""):
     sid = sessions.get(brain) or sessions.get("chatgpt" if brain == "claude" else "claude")
     if not sid and not sessions.get("summary"):
         return "Belum ada apa-apa nak dipadatkan."
-    status("Adzim is compacting its memory")
+    status(f"{NAME} is compacting its memory")
     ask = ("Compact your memory of this project. Write a summary, in English, at most about 400 words, of everything "
            "needed to keep working on it: the project and its sequence, what the editor wants, what is done and where on "
            "the timeline, files and folders used, open tasks, and the editor's preferences. Only the summary."
@@ -922,8 +924,10 @@ def main():
     for tool in ("claude", "codex"):
         if exe(tool) == tool and not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
-    for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
-        shutil.copyfile(HERE / "ADZIM.md", WORK / name)
+    # the same instructions for both brains; a client build's assistant is "Bots" (AdzimKraf and Adzim-Ai-V1 stay)
+    guide = re.sub(r"\bAdzim\b(?!-Ai)", NAME, (HERE / "ADZIM.md").read_text(encoding="utf-8"))
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        (WORK / name).write_text(guide, encoding="utf-8")
     shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (three.js)
     for old in ("styles", "remotion-guide"):   # Remotion's guides, from before the studio moved to three.js
         shutil.rmtree(WORK / old, ignore_errors=True)
