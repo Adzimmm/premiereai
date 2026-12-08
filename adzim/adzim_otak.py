@@ -155,7 +155,7 @@ STEP = {   # engine command prefix -> what the editor reads while Adzim works (E
 }
 TOOL = {"overlay_render": "Rendering an overlay", "cloud_brief": "Sending a brief to the cloud studio", "cloud_status": "Checking the cloud studio",
         "download_media": "Downloading media", "keep_image": "Saving an image", "generate_image": "Generating an image",
-        "cutout_matte": "Cutting out the subject (beta)", "command_list": "Finding commands", "describe_command": "Reading a command's options",
+        "cutout_matte": "Cutting out the subject (beta)", "transcribe": "Listening to the clip (Whisper)", "command_list": "Finding commands", "describe_command": "Reading a command's options",
         "doc_inspect": "Checking the timeline", "project_inspect": "Checking the project", "render_preview": "Looking at the result",
         "render_frame": "Looking at a frame", "Read": "Reading a file", "WebFetch": "Reading a web page"}
 

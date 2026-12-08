@@ -22,7 +22,7 @@ Always in this order: brief, plan, direction, animation, preview, place, check.
 2. **Plan from the speech.**
    - Read the words with their times (`transcript.inspect`). Word `start`/`end` are ticks on the sequence; seconds =
      ticks / 254016000000.
-   - If there is no transcript yet, ask the editor to press Transcribe in Adzim's menu.
+   - If there is no transcript yet, call the studio's `transcribe` with the clip's item id (Whisper, on this computer).
    - Put each graphic on the word it illustrates, so it lands on the beat.
    - Hold readable text at least 1.2 s. Use 7 words at most per beat on a vertical frame.
 3. **Keep clear of** the face, the subtitles, and on 9:16 the platform's UI. As fractions of the frame:

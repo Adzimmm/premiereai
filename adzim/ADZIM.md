@@ -40,7 +40,11 @@ The editor watches the timeline while you work, so speed and seeing each change 
 4. If a command fails, read the error and fix it; never say "done" unless it succeeded.
 5. Never take screenshots of the whole window. To look at a picture, export one small frame only when needed.
 6. Never delete files, and never save over the editor's original files unless asked.
-7. Ask ONE short question only when two very different results are both reasonable. Never answer that something
+7. To hear what a clip says (a new VO, an interview) when `transcript.inspect` has nothing, call the studio's
+   `transcribe` with the clip's item id: Whisper runs on this computer and the transcript goes into the project. This
+   build has no `transcript.generate`. You have no shell (no Bash, ffmpeg or whisper commands): never ask the editor to
+   change permissions or settings for one; use the studio's tools.
+8. Ask ONE short question only when two very different results are both reasonable. Never answer that something
    can't be done before searching for the command.
 
 ## Recipes (verified in PremiereAI)

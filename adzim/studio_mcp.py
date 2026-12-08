@@ -431,6 +431,69 @@ def cutout_matte(a):
 
 # ---------------------------------------------------------------- MCP plumbing
 
+# ---------------------------------------------------------------- speech to text (Whisper, on this computer)
+TPS = 254016000000                          # PremiereAI ticks per second
+
+
+def ex(command, params=None):
+    return vk("engine.execute", {"command": command, "params": params or {}})
+
+
+def transcribe(a):
+    """one clip's words with Whisper (whisper_worker.py: mlx-whisper on a Mac, faster-whisper on Windows), put in the
+    project as the clip's transcript (transcript.set) when it is a project item, and handed back as timed lines"""
+    item, path, lang = a.get("item"), str(a.get("path") or "").strip(), str(a.get("language") or "auto")
+    if item and not path:
+        st = ex("media.status", {"item": item})
+        path = ((st or [{}])[0] or {}).get("path") or ""
+    if not path or not os.path.isfile(path):
+        return err("give the clip's project `item` id (from project.inspect) or its media file `path`; the file must be on this computer")
+    name = Path(path).name
+    task("Transcribing", None, name)
+    try:
+        w = subprocess.Popen([shutil.which("uv") or "uv", "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, lang],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                             **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+    except FileNotFoundError:
+        task(); return err("uv (which runs Whisper) is missing on this computer")
+    result, last = None, 0.0
+    for line in w.stdout:
+        line = line.strip()
+        if line == "STAGE download": task("Downloading the Whisper model", None, "Once, about 1.6 GB")
+        elif line.startswith("PCT ") and time.time() - last > 0.5:
+            last = time.time(); task("Transcribing", float(line[4:]), name)
+        elif line.startswith("RESULT "): result = json.loads(line[7:])
+    w.wait()
+    if not result:
+        task(done=f"Transcribe failed: {name}")
+        return err(f"Whisper failed on {name}: {(w.stderr.read() or '').strip()[-400:]}")
+    words = result.get("words") or []
+    set_ok = False
+    if item and words:
+        tr = {"language": result.get("language") or "auto", "speakers": [{"name": "Speaker 1"}],
+              "words": [{"text": x["w"], "start": round(x["s"] * TPS), "end": round(max(x["e"], x["s"] + 0.01) * TPS), "speaker": 0} for x in words]}
+        set_ok = vk("engine.execute", {"command": "transcript.set", "params": {"item": item, "transcript": tr}}) is not None
+        if set_ok:   # the menu's Transcribe skips it next time
+            f = DIR / "transcribed.json"
+            try: done = json.loads(f.read_text())
+            except Exception: done = {}
+            done[path] = os.path.getmtime(path); f.write_text(json.dumps(done))
+    # timed lines: a new line at a pause of 0.6 s or more, or every ~14 words
+    lines, cur, start = [], [], 0.0
+    for i, x in enumerate(words):
+        if not cur: start = x["s"]
+        cur.append(x["w"].strip())
+        gap = words[i + 1]["s"] - x["e"] if i + 1 < len(words) else 9
+        if gap >= 0.6 or len(cur) >= 14:
+            lines.append(f"[{start:.1f}-{x['e']:.1f}s] {' '.join(cur)}"); cur = []
+    text = "\n".join(lines)
+    task(done=f"Transcribed {name}")
+    return ok({"file": path, "language": result.get("language"), "words": len(words),
+               "inProject": set_ok, "lines": text[:30000] + ("\n…(cut)" if len(text) > 30000 else ""),
+               "note": "times are seconds into the source file" + ("; the clip's transcript is in the project now "
+                       "(transcript.inspect, captions)" if set_ok else "")})
+
+
 def ok(v): return {"content": [{"type": "text", "text": json.dumps(v, ensure_ascii=False)}]}
 def err(m): return {"content": [{"type": "text", "text": str(m)}], "isError": True}
 
@@ -499,6 +562,15 @@ TOOLS = [
          "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"], "description": "the sequence's shape"},
          "folder": {"type": "string", "description": "absolute path of another folder, only when the editor names one (default: the project's media folder)"},
          "name": {"type": "string", "description": "file name without extension (optional)"}}}},
+    {"name": "transcribe",
+     "description": "Listen to a clip: speech to text with Whisper on this computer (any language; Malay is \"ms\"). "
+                    "Use it whenever you need to know what is said in a video or audio clip (a new VO, an interview) and "
+                    "transcript.inspect has nothing. Give the project item id: the transcript is then stored in the "
+                    "project too (for transcript.* and captions). Returns timed lines. The first use downloads the model.",
+     "inputSchema": {"type": "object", "properties": {
+         "item": {"type": "string", "description": "the clip's project item id (from project.inspect / timeline)"},
+         "path": {"type": "string", "description": "or a media file's absolute path (not stored in the project)"},
+         "language": {"type": "string", "description": "\"ms\", \"en\", ... default auto"}}}},
     {"name": "cutout_matte",
      "description": "BETA. Cut out the PEOPLE (mode person) or the MAIN SUBJECT (mode subject) of a video clip with "
                     "Apple Vision, on this Mac: makes a black-and-white matte video (white = keep) the same size and "
@@ -512,7 +584,7 @@ TOOLS = [
          "startSec": {"type": "number", "description": "source time where the clip's in point is (default 0)"},
          "endSec": {"type": "number", "description": "source time of the clip's out point (default: the end)"}}}},
 ]
-CALLS = {"overlay_render": overlay_render, "set_media_folder": set_media_folder, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte}
+CALLS = {"overlay_render": overlay_render, "set_media_folder": set_media_folder, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte, "transcribe": transcribe}
 # a client build has no Adzim-Ai-V1 cloud studio (it is the editor's own); Windows has no Apple Vision for the cutout
 HIDDEN = {"cutout_matte"} if os.name == "nt" else set()
 TOOLS = [t for t in TOOLS if t["name"] not in HIDDEN]
