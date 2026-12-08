@@ -123,12 +123,6 @@ pub struct Chat {
     last_contact: f64,
     /// The brain the editor picked: "claude" (Claude Code) or "chatgpt" (Codex). Empty = claude.
     pub brain: String,
-    /// AiClient: Claude unlocked on this computer with the owner's code (`<data>/adzim/claude.unlock`); read once.
-    unlocked: Option<bool>,
-    /// The "Unlock Claude" box: open, what is typed, a wrong code.
-    unlock_open: bool,
-    unlock_text: String,
-    unlock_error: bool,
     /// Where the panel was last drawn and in which frame (a drop over it attaches instead of importing).
     rect: Option<Rect>,
     shown_frame: u64,
@@ -373,22 +367,6 @@ fn effort_label(e: &str) -> &str {
 /// The brains the panel offers: (id, label).
 pub const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
 
-/// AiClient's Claude unlock: the SHA-256 of the owner's code, which they share only with people they trust (a
-/// client build offers ChatGPT to everyone, and Claude only where the code was typed). Changing the code: put the new
-/// hash in `adzim/claude-unlock.sha256` (it is built in here).
-const CLAUDE_UNLOCK: &str = include_str!("../../../../adzim/claude-unlock.sha256");
-
-fn unlock_file() -> Option<std::path::PathBuf> {
-    adzim_dir().map(|d| d.join("claude.unlock"))
-}
-
-/// The code is right: its SHA-256 is the built-in one.
-fn unlock_matches(code: &str) -> bool {
-    use sha2::Digest;
-    let h = sha2::Sha256::digest(code.trim().as_bytes());
-    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
-    hex == CLAUDE_UNLOCK.trim()
-}
 
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -469,45 +447,13 @@ impl Chat {
         id
     }
 
-    /// Claude is offered: always in the editor's own app; in a client build once it was unlocked here.
-    fn claude_open(&self) -> bool {
-        !is_client() || self.unlocked == Some(true)
-    }
-
-    /// The brains this build offers now: (id, label).
+    /// The brains this build offers: (id, label).
     fn brains(&self) -> &'static [(&'static str, &'static str)] {
-        if self.claude_open() { &BRAINS } else { &BRAINS[1..] }
+        &BRAINS
     }
 
-    /// Reads whether Claude was unlocked on this computer (once).
-    fn load_unlock(&mut self) {
-        if self.unlocked.is_none() {
-            let ok = unlock_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|h| h.trim() == CLAUDE_UNLOCK.trim());
-            self.unlocked = Some(ok);
-        }
-    }
-
-    /// Unlock with the code: a file the brain sees too (it then offers Claude).
-    fn unlock(&mut self) {
-        if !unlock_matches(&self.unlock_text) {
-            self.unlock_error = true;
-            return;
-        }
-        if let Some(f) = unlock_file() {
-            let _ = std::fs::write(f, CLAUDE_UNLOCK.trim());
-        }
-        self.unlocked = Some(true);
-        self.unlock_open = false;
-        self.unlock_text.clear();
-        self.unlock_error = false;
-        self.log("Claude unlocked on this computer".into(), "step");
-    }
-
-    /// Lock Claude again and sign out of it on this computer (someone else's laptop: nothing of the owner's stays).
-    fn lock_claude(&mut self) {
-        if let Some(f) = unlock_file() {
-            let _ = std::fs::remove_file(f);
-        }
+    /// Sign out of Claude on this computer (an AiClient on a PC that is not always the owner's).
+    fn sign_out_claude(&mut self) {
         let mut c = std::process::Command::new(find_claude());
         c.args(["auth", "logout"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(windows)]
@@ -516,15 +462,11 @@ impl Chat {
             c.creation_flags(0x0800_0000);
         }
         let _ = c.spawn();
-        self.unlocked = Some(false);
-        self.brain = "chatgpt".into();
-        self.log("Claude locked and signed out on this computer".into(), "step");
+        self.log("Signed out of Claude on this computer".into(), "step");
     }
 
     pub fn brain_id(&self) -> &str {
-        if !self.claude_open() || (is_client() && self.brain.is_empty()) {
-            "chatgpt"
-        } else if self.brain.is_empty() {
+        if self.brain.is_empty() {
             "claude"
         } else {
             &self.brain
@@ -532,6 +474,9 @@ impl Chat {
     }
 
     fn brain_label(&self) -> &'static str {
+        if is_client() {
+            return "Auto";
+        }
         BRAINS.iter().find(|(id, _)| *id == self.brain_id()).map_or("Claude", |(_, l)| *l)
     }
 
@@ -1045,7 +990,10 @@ fn check_release(b: Build) -> Option<Newer> {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
     }
-    let out = c.output().ok().filter(|o| o.status.success())?;
+    let out = c.output().ok().filter(|o| o.status.success()).or_else(|| {
+        let mut g = gh_command(&b.update_url, None)?;
+        install_no_window(&mut g).output().ok().filter(|o| o.status.success())
+    })?;
     let v: Value = serde_json::from_slice(&out.stdout).ok()?;
     let version = v["version"].as_str()?.to_string();
     let mine = if b.pai_version.is_empty() { &b.version } else { &b.pai_version };
@@ -1399,12 +1347,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let chat = &mut app.adzim;
     chat.rect = Some(rect);
     chat.shown_frame = frame_nr;
-    chat.load_unlock();
 
     // ---- header: the mark, the name, the status, the brain switch
     let width = ui.available_width();
+    // AiClient: no switch in the header (the brain is picked in Adzim's menu)
     let seg: Vec<(&str, &str, std::sync::Arc<egui::Galley>)> =
-        chat.brains().iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
+        chat.brains().iter().filter(|_| !is_client()).map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
     let seg_w: f32 = seg.iter().map(|(_, _, g)| g.size().x + 20.0).sum();
     // responsive: when the name, the status and the switch don't fit on one row, the switch goes under them
     let stacked = width < seg_w + 190.0;
@@ -1450,8 +1398,10 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     } else {
         Rect::from_min_size(pos2(head.max.x - seg_w - 4.0, head.center().y - 13.0), vec2(seg_w + 4.0, 26.0))
     };
-    ui.painter().rect_filled(pill, 13.0, t.control_well);
-    ui.painter().rect_stroke(pill, 13.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    if !seg.is_empty() {
+        ui.painter().rect_filled(pill, 13.0, t.control_well);
+        ui.painter().rect_stroke(pill, 13.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
+    }
     let mut x = pill.min.x + 2.0;
     let current = chat.brain_id().to_string();
     for (id, label, g) in seg {
@@ -1778,28 +1728,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             chat.menu_open = false;
                         }
                     }
-                    // ---- AiClient: Claude, for the owner and the people they gave the unlock code to
+                    // ---- AiClient: the brain is picked here (the header has no switch), and Claude's sign-in
                     if is_client() {
                         ui.add_space(8.0);
                         ui.separator();
-                        ui.add_space(4.0);
-                        let full_w = ui.available_width();
-                        let wide = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(full_w, 26.0));
-                        if chat.unlocked == Some(true) {
-                            if chat.brain_id() == "claude"
-                                && ui.add(wide("Log in to Claude")).on_hover_text("Opens a terminal: installs Claude Code if needed, then signs in to your own Claude account").clicked()
-                            {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("AI brain: automatic").font(Tokens::ui(12.5)).color(t.text));
+                        ui.label(RichText::new("Motion graphics: Claude Opus 5.5 (medium effort). Everything else: ChatGPT Sol.").font(Tokens::ui(11.0)).color(t.text_dim));
+                        {
+                            ui.add_space(6.0);
+                            let full_w = ui.available_width();
+                            let wide = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(full_w, 26.0));
+                            if ui.add(wide("Log in to Claude")).on_hover_text("Opens a terminal: installs Claude Code if needed, then signs in to your Claude account").clicked() {
                                 open_login("claude");
                                 chat.menu_open = false;
                             }
-                            if ui.add(wide("Lock Claude & sign out")).on_hover_text("Signs out of Claude on this computer and hides Claude again").clicked() {
-                                chat.lock_claude();
+                            if ui.add(wide("Sign out of Claude")).on_hover_text("Signs out of Claude on this computer").clicked() {
+                                chat.sign_out_claude();
                                 chat.menu_open = false;
                             }
-                        } else if ui.add(wide("Unlock Claude…")).on_hover_text("With the unlock code").clicked() {
-                            chat.unlock_open = true;
-                            chat.unlock_error = false;
-                            chat.menu_open = false;
                         }
                     }
                     // ---- this build
@@ -1883,7 +1830,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let sep_y = ui.cursor().min.y;
     ui.painter().hline(block.min.x..=block.max.x, sep_y, Stroke::new(1.0, t.separator));
     ui.add_space(4.0);
-    unlock_window(chat, ui.ctx(), &t);
     if let Some(r) = update_banner(chat, ui, &t) {
         app.auto.add_response("adzim.update", &r, "Update PremiereAI");
     }
@@ -2092,52 +2038,57 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let model_w = (room * 0.56).min(170.0);
             let effort_w = (room - model_w - gap).min(130.0).max(40.0);
             let small = |s: &str| RichText::new(s).font(Tokens::ui(11.5)).color(t.text_dim);
-            // model
-            let models = chat.models().to_vec();
-            let cur = chat.model_id();
-            let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Default model".to_string(), |m| m.label.clone());
-            let mut pick_model = None;
-            egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
-                .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
-                .width(model_w)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur.is_empty(), "Default model").clicked() {
-                        pick_model = Some(String::new());
-                    }
-                    for m in &models {
-                        if ui.selectable_label(cur == m.id, &m.label).clicked() {
-                            pick_model = Some(m.id.clone());
+            // AiClient: the brain, model and effort are picked by the work (see Adzim's menu), so no pickers
+            if is_client() {
+                ui.label(small("Auto")).on_hover_text("Motion graphics: Claude Opus 5.5, medium effort. Everything else: ChatGPT Sol.");
+            } else {
+                // model
+                let models = chat.models().to_vec();
+                let cur = chat.model_id();
+                let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Default model".to_string(), |m| m.label.clone());
+                let mut pick_model = None;
+                egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
+                    .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
+                    .width(model_w)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(cur.is_empty(), "Default model").clicked() {
+                            pick_model = Some(String::new());
                         }
-                    }
-                })
-                .response
-                .on_hover_text(format!("{} model for Adzim", chat.brain_label()));
-            if let Some(m) = pick_model {
-                chat.set_model(m);
-            }
-            // effort
-            let efforts = chat.efforts();
-            let cur_e = chat.effort_id();
-            let shown = if cur_e.is_empty() { "default".to_string() } else { effort_label(&cur_e).to_string() };
-            let mut pick_effort = None;
-            egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
-                .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
-                .width(effort_w)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(cur_e.is_empty(), "Default").clicked() {
-                        pick_effort = Some(String::new());
-                    }
-                    for e in &efforts {
-                        if ui.selectable_label(cur_e == *e, effort_label(e)).clicked() {
-                            pick_effort = Some(e.clone());
+                        for m in &models {
+                            if ui.selectable_label(cur == m.id, &m.label).clicked() {
+                                pick_model = Some(m.id.clone());
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("Effort: how deeply Adzim thinks (higher = more careful, slower)");
-            if let Some(e) = pick_effort {
-                let b = chat.brain_id().to_string();
-                chat.effort.insert(b, e);
+                    })
+                    .response
+                    .on_hover_text(format!("{} model for Adzim", chat.brain_label()));
+                if let Some(m) = pick_model {
+                    chat.set_model(m);
+                }
+                // effort
+                let efforts = chat.efforts();
+                let cur_e = chat.effort_id();
+                let shown = if cur_e.is_empty() { "default".to_string() } else { effort_label(&cur_e).to_string() };
+                let mut pick_effort = None;
+                egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
+                    .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
+                    .width(effort_w)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(cur_e.is_empty(), "Default").clicked() {
+                            pick_effort = Some(String::new());
+                        }
+                        for e in &efforts {
+                            if ui.selectable_label(cur_e == *e, effort_label(e)).clicked() {
+                                pick_effort = Some(e.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Effort: how deeply Adzim thinks (higher = more careful, slower)");
+                if let Some(e) = pick_effort {
+                    let b = chat.brain_id().to_string();
+                    chat.effort.insert(b, e);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
@@ -2289,35 +2240,6 @@ fn open_login(brain: &str) {
         .spawn();
 }
 
-/// AiClient's "Unlock Claude": the code box.
-fn unlock_window(chat: &mut Chat, ctx: &egui::Context, t: &Tokens) {
-    if !chat.unlock_open {
-        return;
-    }
-    let mut open = true;
-    let mut go = false;
-    egui::Window::new("Unlock Claude").id(egui::Id::unique("adzim-unlock-window")).open(&mut open).collapsible(false).resizable(false).default_width(320.0).show(ctx, |ui| {
-        ui.label(RichText::new("Type the unlock code. Claude then shows beside ChatGPT, and you sign in to your own Claude account.").font(Tokens::ui(12.0)).color(t.text_dim));
-        ui.add_space(6.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut chat.unlock_text).password(true).hint_text("Unlock code").desired_width(f32::INFINITY));
-        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            go = true;
-        }
-        if chat.unlock_error {
-            ui.label(RichText::new("That code is not right.").font(Tokens::ui(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
-        }
-        ui.add_space(6.0);
-        go |= ui.add(egui::Button::new(RichText::new("Unlock").font(Tokens::semibold(12.0))).fill(t.accent).corner_radius(8.0)).clicked();
-    });
-    if go {
-        chat.unlock();
-    }
-    if !open {
-        chat.unlock_open = false;
-        chat.unlock_text.clear();
-    }
-}
-
 /// Reads this build's release notes and records this build in `versions.json` (once).
 fn load_notes(chat: &mut Chat) {
     if chat.notes.is_some() {
@@ -2458,21 +2380,25 @@ pub fn start_install(installer: String, sha256: String, size: u64, version: Stri
         let _ = std::fs::remove_file(&dest);
         let mut c = std::process::Command::new("curl");
         c.args(["-fsSL", "--max-time", "1800", "-o"]).arg(&dest).arg(&installer).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let Ok(mut child) = install_no_window(&mut c).spawn() else { return fail(&st, "Could not start the download (curl).".into()) };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) => {
-                    let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                    if let Ok(mut s) = st.lock() {
-                        s.pct = (size > 0).then(|| (got as f32 / size as f32).min(1.0));
+        // curl, then the GitHub CLI (a private release repo); the % from the file's size as it grows
+        let run = |c: &mut std::process::Command| -> bool {
+            let Ok(mut child) = install_no_window(c).stdout(std::process::Stdio::null()).spawn() else { return false };
+            loop {
+                match child.try_wait() {
+                    Ok(Some(s)) => return s.success(),
+                    Ok(None) => {
+                        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                        if let Ok(mut s) = st.lock() {
+                            s.pct = (size > 0).then(|| (got as f32 / size as f32).min(1.0));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    Err(_) => return false,
                 }
-                Err(e) => return fail(&st, format!("The download stopped: {e}")),
             }
         };
-        if !status.success() {
+        let ok = run(&mut c) || gh_command(&installer, Some(&dest)).is_some_and(|mut g| run(&mut g));
+        if !ok {
             return fail(&st, "The download did not finish. Check the internet connection and try again.".into());
         }
         // the file is the one latest.json names (its SHA-256), not a broken or swapped download
@@ -2509,6 +2435,27 @@ pub fn start_install(installer: String, sha256: String, size: u64, version: Stri
 }
 
 /// Hides the console window of a program started for the update (Windows).
+/// The same file through the GitHub CLI (its own sign-in) when plain curl can't reach it: the release repo is private.
+/// `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>` is read with `gh api` (to stdout);
+/// `github.com/<owner>/<repo>/releases/download/<tag>/<name>` is saved to `dest` with `gh release download`.
+fn gh_command(url: &str, dest: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let gh = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\GitHub CLI\gh.exe").exists() { r"C:\Program Files\GitHub CLI\gh.exe" } else { "gh" };
+    let mut c = std::process::Command::new(gh);
+    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+        let p: Vec<&str> = rest.splitn(4, '/').collect();
+        let [owner, repo, branch, path] = p[..] else { return None };
+        c.args(["api", &format!("repos/{owner}/{repo}/contents/{path}?ref={branch}"), "-H", "Accept: application/vnd.github.raw"]);
+    } else if let Some(rest) = url.strip_prefix("https://github.com/") {
+        let p: Vec<&str> = rest.split('/').collect();
+        let [owner, repo, "releases", "download", tag, name] = p[..] else { return None };
+        c.args(["release", "download", tag, "-R", &format!("{owner}/{repo}"), "-p", name, "--clobber", "-O"]).arg(dest?);
+    } else {
+        return None;
+    }
+    c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    Some(c)
+}
+
 fn install_no_window(c: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {

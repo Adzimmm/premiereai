@@ -514,7 +514,7 @@ TOOLS = [
 ]
 CALLS = {"overlay_render": overlay_render, "set_media_folder": set_media_folder, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte}
 # a client build has no Adzim-Ai-V1 cloud studio (it is the editor's own); Windows has no Apple Vision for the cutout
-HIDDEN = ({"cloud_brief", "cloud_status"} if os.environ.get("ADZIM_CLIENT") == "1" else set()) | ({"cutout_matte"} if os.name == "nt" else set())
+HIDDEN = {"cutout_matte"} if os.name == "nt" else set()
 TOOLS = [t for t in TOOLS if t["name"] not in HIDDEN]
 CALLS = {k: v for k, v in CALLS.items() if k not in HIDDEN}
 

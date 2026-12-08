@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 # AiClient's Claude unlock code (its SHA-256)
-sha2 = "0.10.9"
 craft-ui = { workspace = true }
 craft-behavior = { workspace = true }
 craft-host = { workspace = true }

@@ -1,16 +1,19 @@
-# Prompt: build AiClient on Windows (PremiereAI (Client) + VectorAI (Client), ChatGPT only)
+# Prompt: build AiClient on Windows (PremiereAI (Client) + VectorAI (Client), my own Windows build)
 
 Paste everything below the line into Codex or Claude Code on the Windows PC. Open it in a folder such as
 `%USERPROFILE%\Developer`.
 
 ---
 
-You are building **AiClient** on this Windows PC: my installer for clients, holding two apps.
+You are building **AiClient** on this Windows PC: my own installer for my Windows PC (not for sale), holding two apps.
 - **PremiereAI (Client)** is a video editor, from my fork `filmcraft-adzim`.
 - **VectorAI (Client)** is a vector editor, from my fork `vektorkraf-adzim`.
 
-Both have an AI chat panel ("Adzim") driven by **ChatGPT only**, through the Codex CLI. Each client signs in to
-**their own** ChatGPT account with the app's "Log in" button. There are no API keys, and no Claude.
+Both have an AI chat panel ("Adzim") with two brains, picked automatically per message:
+- motion graphics go to **Claude Opus 5.5** (medium effort), through Claude Code;
+- everything else goes to **ChatGPT Sol** (default effort), through the Codex CLI.
+
+I sign in to my own accounts with the app's buttons. There are no API keys.
 
 How to work:
 - Go step by step, and check that each step really works before moving on.
@@ -24,9 +27,12 @@ How to work:
 
 ## What is already in the code (made on my Mac)
 - **Client flag in `adzim\build.json`.** With `"client": true`:
-  - the panel shows ChatGPT only;
-  - the local-repo self-update is replaced by a check of `latest.json` in the public repo
+  - the panel shows "Auto" instead of a brain switch and model pickers. The Adzim menu has "Log in to Claude" and
+    "Sign out of Claude";
+  - the local-repo self-update is replaced by a check of `latest.json` in the PRIVATE repo
     `Adzimmm/aiclient-releases`, and a newer version shows a "Download" button.
+  - Because the repo is private, the check and the download fall back to the GitHub CLI (`gh api`,
+    `gh release download`) when plain curl gets a 404. So `gh auth login` must be done once on this PC.
 - **Windows launcher, `adzim\launcher`** (Rust, std only). It becomes `PremiereAI (Client).exe`. When started it:
   1. keeps the app's data in `%APPDATA%\PremiereAI (Client)`, and writes the control port (9879) and a fresh token
      to that folder's `adzim\`;
@@ -35,10 +41,10 @@ How to work:
   4. starts `filmcraft.exe --control 9879`;
   5. ends the brain when the app quits.
 - **The brain (`adzim\adzim_otak.py`) on Windows:**
-  - `ADZIM_CLIENT=1` means ChatGPT only;
+  - `ADZIM_CLIENT=1` means automatic routing: motion graphics go to Claude, everything else to ChatGPT;
   - the MCP bridge is `mcp_videokraf.py` (the Mac uses a bash script);
   - Whisper is faster-whisper on the CPU;
-  - the Apple-only cutout tool and my own cloud-studio tools are hidden.
+  - the Apple-only cutout tool is hidden.
 - **`adzim\build-client.ps1`** builds everything into `dist\aiclient\`:
   - the `AiClient\` folder;
   - `AiClient-<ver>.zip`;
@@ -71,7 +77,7 @@ How to work:
    - Open **PremiereAI (Client)** from the Start menu:
      - the window opens;
      - the Adzim panel shows "ChatGPT · Ready" within about a minute (the first start downloads Python);
-     - there is no Claude anywhere.
+     - there is no Claude/ChatGPT switch, only "Auto".
    - The panel shows a "Sign in to ChatGPT" screen. Press **Log in with ChatGPT**: the sign-in page opens in the browser, with no command window. Ask me to sign in there; the panel then switches to the chat by itself. Then send "tambah satu sequence baru" and check
      that a sequence appears.
    - Import a short video, place it on the timeline, and ask Adzim to cut it in half.
@@ -81,7 +87,7 @@ How to work:
    - Do the same for **VectorAI (Client)**, if it was packaged.
    - Logs, if something fails: `%APPDATA%\PremiereAI (Client)\adzim\otak.log` and `app.log`.
 5. **Update check and Update now.**
-   - Make a public repo `Adzimmm/aiclient-releases` (ask me first).
+   - The repo `Adzimmm/aiclient-releases` exists and is private.
    - Build a 1.1 too (`-Version 1.1`), and upload its installer as release `v1.1` when I say so. Put the 1.1
      `latest.json` that build wrote (it has `installer`, `sha256` and `size`) in the repo's main branch.
    - With 1.0 installed, open PremiereAI (Client): a "PremiereAI (Client) 1.1 is available" banner shows
@@ -104,6 +110,6 @@ How to work:
 
 ## Known limits (tell clients)
 - The installer is unsigned: SmartScreen warns once. A code-signing certificate removes that later.
-- Overlays (Remotion motion graphics) need Node.js LTS installed. Without it, Adzim says so and the rest works.
+- Motion graphics (three.js, rendered in headless Chrome) need Node.js LTS installed. Without it, Adzim says so and the rest works.
 - The subject cutout (Apple Vision) is Mac-only and is not in the Windows build.
-- Each client needs their own ChatGPT plan; usage counts against their account.
+- Motion graphics need Claude signed in (Adzim menu → Log in to Claude); everything else needs ChatGPT signed in.

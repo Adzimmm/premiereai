@@ -116,10 +116,12 @@ fn fetch(url: &str) -> Result<Latest, String> {
     let out = quiet(std::process::Command::new("curl").args(["-fsSL", "--max-time", "20", url]))
         .stderr(std::process::Stdio::null())
         .output()
-        .map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err("Can't reach GitHub. Check the internet connection.".into());
-    }
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| quiet(&mut gh_command(url, None)?).output().ok().filter(|o| o.status.success()));
+    let Some(out) = out else {
+        return Err("Can't reach the release repo. Check the internet connection, and that GitHub CLI is signed in (gh auth login).".into());
+    };
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "The release info is unreadable".to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     Ok(Latest { version: s("version"), notes: s("notes"), installer: s("installer"), sha256: s("sha256"), size: v["size"].as_u64().unwrap_or(0), page: s("url") })
@@ -141,21 +143,24 @@ fn start_install(l: Latest) -> Arc<Mutex<Install>> {
         let _ = std::fs::remove_file(&dest);
         let mut c = std::process::Command::new("curl");
         c.args(["-fsSL", "--max-time", "1800", "-o"]).arg(&dest).arg(&l.installer).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let Ok(mut child) = quiet(&mut c).spawn() else { return fail(&st, "Could not start the download (curl).".into()) };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(s)) => break s,
-                Ok(None) => {
-                    let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                    if let Ok(mut s) = st.lock() {
-                        s.pct = (l.size > 0).then(|| (got as f32 / l.size as f32).min(1.0));
+        // curl, then the GitHub CLI (a private release repo); the % from the file's size as it grows
+        let run = |c: &mut std::process::Command| -> bool {
+            let Ok(mut child) = quiet(c).stdout(std::process::Stdio::null()).spawn() else { return false };
+            loop {
+                match child.try_wait() {
+                    Ok(Some(s)) => return s.success(),
+                    Ok(None) => {
+                        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                        if let Ok(mut s) = st.lock() {
+                            s.pct = (l.size > 0).then(|| (got as f32 / l.size as f32).min(1.0));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(300));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    Err(_) => return false,
                 }
-                Err(e) => return fail(&st, format!("The download stopped: {e}")),
             }
         };
-        if !status.success() {
+        if !(run(&mut c) || gh_command(&l.installer, Some(&dest)).is_some_and(|mut g| run(&mut g))) {
             return fail(&st, "The download did not finish. Check the internet connection and try again.".into());
         }
         let q = |s: &str| s.replace('\'', "''");
@@ -187,6 +192,27 @@ fn start_install(l: Latest) -> Arc<Mutex<Install>> {
         }
     });
     state
+}
+
+/// The same file through the GitHub CLI (its own sign-in) when plain curl can't reach it: the release repo is private.
+/// `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>` is read with `gh api` (to stdout);
+/// `github.com/<owner>/<repo>/releases/download/<tag>/<name>` is saved to `dest` with `gh release download`.
+fn gh_command(url: &str, dest: Option<&std::path::Path>) -> Option<std::process::Command> {
+    let gh = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\GitHub CLI\gh.exe").exists() { r"C:\Program Files\GitHub CLI\gh.exe" } else { "gh" };
+    let mut c = std::process::Command::new(gh);
+    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+        let p: Vec<&str> = rest.splitn(4, '/').collect();
+        let [owner, repo, branch, path] = p[..] else { return None };
+        c.args(["api", &format!("repos/{owner}/{repo}/contents/{path}?ref={branch}"), "-H", "Accept: application/vnd.github.raw"]);
+    } else if let Some(rest) = url.strip_prefix("https://github.com/") {
+        let p: Vec<&str> = rest.split('/').collect();
+        let [owner, repo, "releases", "download", tag, name] = p[..] else { return None };
+        c.args(["release", "download", tag, "-R", &format!("{owner}/{repo}"), "-p", name, "--clobber", "-O"]).arg(dest?);
+    } else {
+        return None;
+    }
+    c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    Some(c)
 }
 
 fn open_url(url: &str) {

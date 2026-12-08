@@ -18,26 +18,19 @@ HERE = Path(__file__).resolve().parent
 WORK = DIR / "work"
 TPS = 254016000000                      # VideoKraf ticks per second
 LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
-# AiClient (the build given to clients, ADZIM_CLIENT=1 from its launcher): ChatGPT only, unless Claude was unlocked
-# on this computer with the code the owner shares (the panel writes the code's hash to claude.unlock)
+# AiClient (the editor's own build for Windows, ADZIM_CLIENT=1 from its launcher): the brain is picked by the work,
+# not in the panel (see route): motion graphics go to Claude Opus, everything else to ChatGPT Sol
 CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
 WIN = os.name == "nt"
 
 
-def claude_open():
-    """Claude is offered: always in the owner's own apps; in a client build only once unlocked here"""
-    if not CLIENT: return True
-    try:
-        want = (HERE / "claude-unlock.sha256").read_text().strip()
-        return (DIR / "claude.unlock").read_text().strip() == want
-    except OSError:
-        return False
+def claude_open(): return True
 
 
-def brains(): return ("claude", "chatgpt") if claude_open() else ("chatgpt",)
+def brains(): return ("claude", "chatgpt")
 
 
-DEFAULT_BRAIN = "chatgpt" if CLIENT else "claude"
+DEFAULT_BRAIN = "claude"
 
 
 NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: no console flashing up
@@ -403,6 +396,32 @@ def import_zip(src):
                      + ", ".join(str(f) for f in others[:60]) + (f" and {len(others) - 60} more" if len(others) > 60 else ""))
     log(f"zip {src.name}: {len(files)} files, {made} imported into '{dest.name}'")
     return lines
+
+
+# ---- AiClient: the brain for each message, by the work
+MOTION_WORDS = ("motion graphic", "motion-graphic", "motiongraphic", " mg ", "animasi", "animation", "animate", "anim ",
+                "three.js", "threejs", "3d", "lower third", "lower-third", "title card", "tajuk", "intro", "outro",
+                "overlay", "kinetic", "callout", "infografik", "infographic", "logo reveal", "tulisan bergerak",
+                "teks bergerak", "text animation", "transition", "efek", "effect", "grafik", "graphic")
+
+
+def wants_motion(text):
+    t = f" {text.lower()} "
+    return any(w in t for w in MOTION_WORDS)
+
+
+def newest_sol():
+    """ChatGPT's newest "Sol" model this login offers (gpt-6.2-sol ...), "" for Codex's default"""
+    sols = [m["id"] for m in fresh_catalog().get("chatgpt", []) if m["id"].endswith("-sol")]
+    num = lambda i: [int(x) for x in re.findall(r"\d+", i)]
+    return max(sols, key=num) if sols else ""
+
+
+def route(texts):
+    """(brain, model, effort) for a message in the client build: motion graphics to Claude Opus 5.5 at medium effort,
+    everything else to ChatGPT Sol at its default effort"""
+    if wants_motion(" ".join(texts)): return "claude", "opus", "medium"
+    return "chatgpt", newest_sol(), ""
 
 
 def safe_name(name):
@@ -820,7 +839,7 @@ def login_flags():
 
 
 def main():
-    for tool in ("codex",) if CLIENT else ("claude", "codex"):
+    for tool in ("claude", "codex"):
         if exe(tool) == tool and not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
     for name in ("CLAUDE.md", "AGENTS.md"):   # the same instructions for both brains
@@ -832,7 +851,6 @@ def main():
     sessions, history = {}, []          # the open project's, loaded once PremiereAI answers
     proj, proj_checked = None, 0.0
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
-    unlocked = claude_open()
     def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them
         save_project(proj, history, sessions)
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
@@ -861,10 +879,6 @@ def main():
                 log(f"project: {proj or '(not saved yet)'}, {len(history)} messages")
             cur = call("adzim.settings") or {}
             brain, model, effort = cur.get("brain", DEFAULT_BRAIN), cur.get("model", ""), cur.get("effort", "")
-            if CLIENT:   # Claude unlocked or locked from the panel: the model list follows
-                if claude_open() != unlocked:
-                    unlocked = claude_open(); fresh_catalog(force=True); log(f"Claude {'unlocked' if unlocked else 'locked'}")
-                if not unlocked: brain = "chatgpt"   # Claude stays locked, whatever the panel says
             media_tick(proj or "", cur)
             picks = cur.get("picks") or {brain: {"model": model, "effort": effort}}   # every brain's (an older panel: the current one)
             new = {"brain": brain, "model": {b: v.get("model", "") for b, v in picks.items()}, "effort": {b: v.get("effort", "") for b, v in picks.items()}}
@@ -909,6 +923,9 @@ def main():
             if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
                 reply = compact(brain, sessions, model, effort)
             else:
+                if CLIENT:
+                    brain, model, effort = route(texts); log(f"route: {brain} {model or '(default model)'} {effort or '(default effort)'}")
+                    history[-1]["brain"] = brain
                 reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
             if needs_login(e):

@@ -32,7 +32,7 @@ else
   cp adzim/brand/PremiereAI.icns "$APP/Contents/Resources/$NAME.icns"
 fi
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
-cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,mcp_videokraf.py,claude-unlock.sha256,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,mcp_videokraf.py,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
 # release notes: every PremiereAI commit since the fork began (newest first), one build version per day of
 # development (1.0 the first day), shown in the header's "What's new"
 FIRST=$(git log --format=%H --grep='^VideoKraf: rebrand the fork' | tail -1)
