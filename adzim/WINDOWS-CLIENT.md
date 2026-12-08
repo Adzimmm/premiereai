@@ -10,7 +10,7 @@ You are building **AiClient** on this Windows PC: my own installer for my Window
 - **VectorAI (Client)** is a vector editor, from my fork `vektorkraf-adzim`.
 
 Both have an AI chat panel ("Adzim") with two brains, picked automatically per message:
-- motion graphics go to **Claude Opus 5.5** (medium effort), through Claude Code;
+- motion graphics (PremiereAI) and design work such as logos and illustrations (VectorAI) go to **Claude Opus 5.5** (medium effort), through Claude Code;
 - everything else goes to **ChatGPT Sol** (default effort), through the Codex CLI.
 
 I sign in to my own accounts with the app's buttons. There are no API keys.
@@ -127,3 +127,22 @@ How to work:
 - Motion graphics (three.js, rendered in headless Chrome) need Node.js LTS installed. Without it, Adzim says so and the rest works.
 - The subject cutout (Apple Vision) is Mac-only and is not in the Windows build.
 - Motion graphics need Claude signed in (Adzim menu → Log in to Claude); everything else needs ChatGPT signed in.
+
+## Build 1.1 (an update on a PC that built 1.0)
+Paste this part alone into Codex or Claude Code on the Windows PC:
+
+> Update AiClient to **1.1** on this PC. 1.0 was built here before from `filmcraft-adzim` and `vektorkraf-adzim`.
+> 1. In both folders: `git checkout adzim`, then `git pull origin adzim`. If either has local changes, show them to me first.
+> 2. VectorAI is now merged with the newest VectorCraft, so its build is long again. PremiereAI is FilmCraft v0.21.1.
+> 3. In `filmcraft-adzim`: `pwsh adzim\build-client.ps1 -Version 1.1 -Notes "Both AI brains in VectorAI, AiClient Monitor, Bots"`.
+>    Fix only real build errors, in small commits on `adzim`, and tell me each one in Malay.
+> 4. Install `dist\aiclient\AiClient-Setup-1.1.exe` over 1.0, then check in both apps:
+>    - the panel is called **Bots** and shows "Auto", with no brain switch and no model pickers;
+>    - the Bots menu shows two rows, **Claude** and **ChatGPT**, each signed in, or with a Log in button that opens the browser;
+>    - PremiereAI (Client): "tambah satu sequence baru" works (ChatGPT); a motion graphic goes to Claude;
+>    - VectorAI (Client): "tukar warna objek ni jadi biru" works (ChatGPT); "buat logo ringkas" goes to Claude;
+>    - this PC shows up in AiClient Monitor on my Mac (I will check), with app and version 1.1.
+> 5. Show me the installer's name and size. When I say so:
+>    `gh release create v1.1 dist\aiclient\AiClient-Setup-1.1.exe --repo Adzimmm/aiclient-releases --title "AiClient 1.1" --notes "..."`,
+>    and commit the `latest.json` this build wrote to that repo's main branch.
+> 6. Report in Malay: what works, what you changed, what doesn't work yet.
