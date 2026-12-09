@@ -1414,12 +1414,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add_response("adzim.menu", &mark_resp, &format!("{} menu", bot_name()));
     chat.login_tick();
-    if is_client() {
-        if menu_opened_now {
-            chat.check_claude();
-        }
-        chat.claude_tick();
+    // Claude Code's sign-in, asked each time the menu opens (its row there has Log in or Sign out, in every build)
+    if menu_opened_now {
+        chat.check_claude();
     }
+    chat.claude_tick();
     let (dot, words) = if chat.needs_login() {
         (Color32::from_rgb(0xff, 0xb0, 0x20), if chat.login_state == "waiting" { "ChatGPT · signing in…".to_string() } else { "ChatGPT · not signed in".to_string() })
     } else if chat.busy {
@@ -1750,16 +1749,19 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             open_url(&chat.media_folder);
                         }
                     });
-                    // ---- AiClient: the two brains, picked by the work (the header has no switch), each with its sign-in
-                    if is_client() {
+                    // ---- the two brains, each with its sign-in on this computer (Log in or Sign out), in every build; an
+                    // AiClient picks one by the work (its header has no switch)
+                    {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("AI brains").font(Tokens::ui(12.5)).color(t.text));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("Automatic").font(Tokens::ui(11.0)).color(t.text_dim))
-                                    .on_hover_text(format!("{} picks the brain for each message", bot_name()));
+                                if is_client() {
+                                    ui.label(RichText::new("Automatic").font(Tokens::ui(11.0)).color(t.text_dim))
+                                        .on_hover_text(format!("{} picks the brain for each message", bot_name()));
+                                }
                             });
                         });
                         ui.add_space(6.0);
@@ -1768,9 +1770,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             "out" | "error" => Some(false),
                             _ => None,
                         };
+                        let (names, roles) = if is_client() {
+                            (["Claude Opus 5.5", "ChatGPT Sol"], ["Motion graphics", "Everything else"])
+                        } else {
+                            (["Claude", "ChatGPT"], ["Claude Code", "Codex"])
+                        };
                         let rows = [
-                            ("Claude Opus 5.5", "Motion graphics", chat.claude_in, chat.claude_rx.is_some()),
-                            ("ChatGPT Sol", "Everything else", chatgpt_in, chat.login_state == "waiting"),
+                            (names[0], roles[0], chat.claude_in, chat.claude_rx.is_some()),
+                            (names[1], roles[1], chatgpt_in, chat.login_state == "waiting"),
                         ];
                         let mut act: Option<(usize, bool)> = None; // (row, signed in now)
                         for (i, (name, role, signed, busy)) in rows.into_iter().enumerate() {
@@ -1826,24 +1833,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 chat.menu_open = false;
                             }
                             None => {}
-                        }
-                    } else if chat.brain_id() == "chatgpt" {
-                        // ---- ChatGPT's sign-in, through the browser (no terminal)
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        let full_w = ui.available_width();
-                        let wide = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(full_w, 26.0));
-                        if chat.login_state == "in" {
-                            ui.label(RichText::new("Signed in to ChatGPT").font(Tokens::ui(11.0)).color(t.text_dim));
-                            ui.add_space(2.0);
-                            if ui.add(wide("Log out of ChatGPT")).on_hover_text("Sign out of ChatGPT on this computer").clicked() {
-                                chat.login_flag("logout");
-                                chat.menu_open = false;
-                            }
-                        } else if ui.add(wide("Log in with ChatGPT")).on_hover_text("Opens ChatGPT's sign-in page in your browser").clicked() {
-                            chat.start_login();
-                            chat.menu_open = false;
                         }
                     }
                     // ---- this build
