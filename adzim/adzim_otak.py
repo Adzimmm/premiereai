@@ -21,8 +21,8 @@ LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
 # AiClient (the editor's own build for Windows, ADZIM_CLIENT=1 from its launcher): the brain is picked by the work,
 # not in the panel (see route): motion graphics go to Claude Opus, everything else to ChatGPT Sol
 CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
-# the assistant's name on screen and in its guide: "Bots" in a client build (AiClient), "Adzim" in the owner's own app
-NAME = "Bots" if CLIENT else "Adzim"
+# the assistant's name on screen and in its guide: "Bots" in a client build (AiClient), "Agent" in the general app
+NAME = "Bots" if CLIENT else "Agent"
 WIN = os.name == "nt"
 
 

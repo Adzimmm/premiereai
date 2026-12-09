@@ -35,7 +35,7 @@ def media_dir(sub):
     """<the project's media folder>/<sub>, made if missing"""
     if not MEDIA_DIR["dir"]:
         raise NoMediaFolder("the project has no media folder yet: ask the editor to save the project (File > Save) or to "
-                            "choose one (Adzim menu > Media folder), or call set_media_folder with the folder they name")
+                            "choose one (Agent menu > Media folder), or call set_media_folder with the folder they name")
     d = Path(MEDIA_DIR["dir"]) / sub
     d.mkdir(parents=True, exist_ok=True)
     return d

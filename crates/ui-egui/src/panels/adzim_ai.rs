@@ -1008,9 +1008,9 @@ pub fn is_client() -> bool {
     read_build().is_some_and(|b| b.client)
 }
 
-/// The assistant's name on screen: "Bots" in a client build, "Adzim" in the owner's own app.
+/// The assistant's name on screen: "Bots" in a client build, "Agent" in the general app.
 pub fn bot_name() -> &'static str {
-    if is_client() { "Bots" } else { "Adzim" }
+    if is_client() { "Bots" } else { "Agent" }
 }
 
 /// The app's name: "PremiereAI", or the client build's own ("PremiereAI (Client)").
