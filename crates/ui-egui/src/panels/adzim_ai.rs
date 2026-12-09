@@ -1494,18 +1494,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         x = r.max.x;
     }
     // the plan's usage: a small ring and its %, left of the switch (at the right of the name row when stacked)
-    let usage = chat.usage.get(chat.brain_id()).cloned();
+    // only while the brain is signed in on this computer: signed out, the last account's usage is not shown
+    let signed = if chat.brain_id() == "claude" { chat.claude_in == Some(true) } else { chat.login_state == "in" };
+    if !signed {
+        chat.usage_open = false;
+    }
+    let usage = if signed { chat.usage.get(chat.brain_id()).cloned() } else { None };
     let frac = usage.as_ref().and_then(Usage::fraction);
     let pct = frac.map_or("–".to_string(), |f| format!("{:.0}%", f * 100.0));
     let pg = ui.painter().layout_no_wrap(pct, Tokens::semibold(11.0), frac.map_or(t.text_faint, usage_colour));
-    let ring_w = 16.0 + 4.0 + pg.size().x;
+    let ring_w = if signed { 16.0 + 4.0 + pg.size().x } else { 0.0 };
     let ring_right = if stacked { head.max.x } else { pill.min.x - 10.0 };
     let ring_r = Rect::from_min_size(pos2(ring_right - ring_w, head.center().y - 9.0), vec2(ring_w, 18.0));
-    ring(ui.painter(), pos2(ring_r.min.x + 8.0, ring_r.center().y), 7.0, frac, &t);
-    ui.painter().galley(pos2(ring_r.min.x + 20.0, ring_r.center().y - pg.size().y / 2.0), pg, t.text);
+    if signed {
+        ring(ui.painter(), pos2(ring_r.min.x + 8.0, ring_r.center().y), 7.0, frac, &t);
+        ui.painter().galley(pos2(ring_r.min.x + 20.0, ring_r.center().y - pg.size().y / 2.0), pg, t.text);
+    }
     let brain_name = chat.brain_label();
-    let ring_resp = ui.interact(ring_r.expand(3.0), ui.scope_id().with("adzim-usage"), Sense::click());
-    if ring_resp.hovered() {
+    let ring_resp = ui.interact(ring_r.expand(3.0), ui.scope_id().with("adzim-usage"), if signed { Sense::click() } else { Sense::hover() });
+    if signed && ring_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let opened_now = ring_resp.clicked() && !chat.usage_open;
@@ -1514,7 +1521,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add_response("adzim.usage", &ring_resp, "Usage");
     // the hover details, while the card is closed
-    if !chat.usage_open { ring_resp.on_hover_ui(|ui| {
+    if !chat.usage_open && signed { ring_resp.on_hover_ui(|ui| {
         ui.label(RichText::new(format!("{brain_name} usage")).font(Tokens::semibold(12.5)));
         match &usage {
             None => {
