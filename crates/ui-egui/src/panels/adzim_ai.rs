@@ -2284,7 +2284,7 @@ fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         ui.label(RichText::new("Sign in to ChatGPT").font(Tokens::semibold(16.0)).color(t.text));
         ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("{} works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.", bot_name()))
+            RichText::new("Works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.")
                 .font(Tokens::ui(12.0))
                 .color(t.text_dim),
         );
@@ -2324,7 +2324,7 @@ fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.add_space(18.0);
         ui.label(
-            RichText::new(format!("Your password goes only to OpenAI's own page.\n{}'s work counts toward your ChatGPT plan.", bot_name()))
+            RichText::new("Your password goes only to OpenAI's own page.\nThe work done here counts toward your ChatGPT plan.")
                 .font(Tokens::ui(10.5))
                 .color(t.text_faint),
         );
@@ -2342,7 +2342,7 @@ fn claude_login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         ui.label(RichText::new("Sign in to Claude").font(Tokens::semibold(16.0)).color(t.text));
         ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("{} works with your own Claude account (Claude Code).\nSign in once on this computer.", bot_name()))
+            RichText::new("Works with your own Claude account (Claude Code).\nSign in once on this computer.")
                 .font(Tokens::ui(12.0))
                 .color(t.text_dim),
         );
@@ -2380,7 +2380,7 @@ fn claude_login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.add_space(18.0);
         ui.label(
-            RichText::new(format!("Your password goes only to Anthropic's own page.\n{}'s work counts toward your Claude plan.", bot_name()))
+            RichText::new("Your password goes only to Anthropic's own page.\nThe work done here counts toward your Claude plan.")
                 .font(Tokens::ui(10.5))
                 .color(t.text_faint),
         );
