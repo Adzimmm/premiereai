@@ -68,6 +68,8 @@ fn main() {
     let app = field(&build, "app_name").filter(|s| !s.is_empty()).unwrap_or_else(|| "PremiereAI (Client)".into());
     let port: u16 = field(&build, "port").and_then(|p| p.parse().ok()).unwrap_or(9879);
     let engine = here.join(field(&build, "engine").filter(|s| !s.is_empty()).unwrap_or_else(|| "filmcraft.exe".into()));
+    // a client build (AiClient) or the editor's own app on Windows (adzim/build-windows.ps1: "client": false)
+    let client = field(&build, "client").as_deref() != Some("false");
 
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| here.clone());
     let data = base.join(&app);
@@ -90,9 +92,11 @@ fn main() {
         c.env("PATH", &path)
             .env("ADZIM_DIR", &dir)
             .env("ADZIM_TOOLS", &tools)
-            .env("ADZIM_CLIENT", "1")
             .env("FILMCRAFT_DATA_DIR", &data)
             .env("VIDEOKRAF_CLI", here.join("adzim/filmcraft-cli.exe"));
+        if client {
+            c.env("ADZIM_CLIENT", "1");
+        }
     };
 
     // a brain left from a crash: end it (its pid is kept beside the token)
