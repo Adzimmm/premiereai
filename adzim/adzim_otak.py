@@ -965,12 +965,22 @@ def login_flags():
         check_login()
 
 
+def files_note():
+    """the guide's part on files: the editor gave both brains full access to this computer"""
+    drives = [f"{d}:" for d in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if WIN and os.path.isdir(f"{d}:\\")] or ["/"]
+    return ("\n\n## Files on this computer\n"
+            f"You have full access to every file on this computer ({', '.join(drives)}): when the editor asks, find, read, "
+            "copy, move or write any file or folder there with your own tools (reading files, the shell). If PremiereAI "
+            "refuses a path, copy the file into the project's media folder first and use that copy. Ask before deleting "
+            "or overwriting anything the editor did not name.\n")
+
+
 def main():
     for tool in ("claude", "codex"):
         if exe(tool) == tool and not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
     # the same instructions for both brains; a client build's assistant is "Bots" (AdzimKraf and Adzim-Ai-V1 stay)
-    guide = re.sub(r"\bAdzim\b(?!-Ai)", NAME, (HERE / "ADZIM.md").read_text(encoding="utf-8"))
+    guide = re.sub(r"\bAdzim\b(?!-Ai)", NAME, (HERE / "ADZIM.md").read_text(encoding="utf-8")) + files_note()
     for name in ("CLAUDE.md", "AGENTS.md"):
         (WORK / name).write_text(guide, encoding="utf-8")
     shutil.copyfile(HERE / "STUDIO.md", WORK / "STUDIO.md")   # the motion-graphics guide (three.js)

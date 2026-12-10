@@ -7,7 +7,7 @@
 //! at another folder (to try it on a Mac).
 //!
 //! The editor's own apps use it too, as `AILauncher.exe` (adzim/build-windows.ps1): with no client app beside it, it lists
-//! the apps whose `build.json` says `"client": false` (PremiereAI, VectorAI, WordAI) and has no update check.
+//! the apps whose `build.json` says `"client": false` (PremiereAI, VectorAI, WordAI, EffectAI) and has no update check.
 //!
 //! Every app on a computer shares that computer's Claude Code and ChatGPT (Codex) sign-ins, in the user's profile: the
 //! hub shows both, signs in to either (`claude auth login`, `codex login`, run here with no window: the tool opens its
@@ -164,8 +164,10 @@ const LOGIN_MAX: f64 = 10.0 * 60.0;
 struct Accounts {
     claude: SignIn,
     chatgpt: SignIn,
+    /// Who is signed in, for each brain: the account's email and plan ("" when nobody, or it can't be read).
+    who: [String; 2],
     /// A check or a sign-out under way: its answer (Claude, ChatGPT).
-    rx: Option<Receiver<(SignIn, SignIn)>>,
+    rx: Option<Receiver<[(SignIn, String); 2]>>,
     signing_out: bool,
     confirm: bool,
     checked_at: f64,
@@ -250,6 +252,8 @@ fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
             Color32::from_rgb(0x3b, 0x82, 0xf6)
         } else if name.starts_with("Word") {
             Color32::from_rgb(0x8b, 0x5c, 0xf6)
+        } else if name.starts_with("Effect") {
+            Color32::from_rgb(0xa8, 0x55, 0xf7)
         } else {
             ACCENT
         };
@@ -287,8 +291,74 @@ fn sign_in(exe: &Path, args: &[&str]) -> SignIn {
     }
 }
 
-/// Signs out of both when `sign_out`, then reads both sign-ins, in a thread: the answer is (Claude, ChatGPT).
-fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<(SignIn, SignIn)>> {
+/// "email · Pro plan", or what of it is known.
+fn account_line(email: &str, plan: &str) -> String {
+    let mut plan = plan.trim().to_string();
+    if let Some(c) = plan.get(..1) {
+        plan = format!("{}{} plan", c.to_uppercase(), &plan[1..]);
+    }
+    [email.trim().to_string(), plan].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// Claude's sign-in and its account (`claude auth status --json`: loggedIn, email, subscriptionType).
+fn claude_account(exe: &Path) -> (SignIn, String) {
+    let mut c = std::process::Command::new(exe);
+    c.args(["auth", "status", "--json"]);
+    let out = match quiet(&mut c).stderr(std::process::Stdio::null()).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (SignIn::Missing, String::new()),
+        Err(_) => return (SignIn::Unknown, String::new()),
+    };
+    let j = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_default();
+    let signed = j["loggedIn"].as_bool().unwrap_or(out.status.success());
+    if !signed {
+        return (SignIn::Out, String::new());
+    }
+    (SignIn::In, account_line(j["email"].as_str().unwrap_or_default(), j["subscriptionType"].as_str().unwrap_or_default()))
+}
+
+/// Base64url (a JWT's parts), padding or not; None on anything else.
+fn base64url(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for ch in s.trim_end_matches('=').bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// ChatGPT's account, from Codex's own sign-in file (`CODEX_HOME` or ~/.codex, `auth.json`): the email and plan in its
+/// ID token. Only those two are read; nothing is sent anywhere.
+fn chatgpt_account() -> String {
+    let home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".codex")));
+    let Some(auth) = home.and_then(|h| std::fs::read_to_string(h.join("auth.json")).ok()) else { return String::new() };
+    let j = serde_json::from_str::<serde_json::Value>(&auth).unwrap_or_default();
+    let claims = j["tokens"]["id_token"]
+        .as_str()
+        .and_then(|t| t.split('.').nth(1))
+        .and_then(base64url)
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .unwrap_or_default();
+    account_line(claims["email"].as_str().unwrap_or_default(), claims["https://api.openai.com/auth"]["chatgpt_plan_type"].as_str().unwrap_or_default())
+}
+
+/// Signs out of both when `sign_out`, then reads both sign-ins and their accounts, in a thread: [Claude, ChatGPT].
+fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<[(SignIn, String); 2]>> {
     let claude = tool_path(apps, "claude");
     let codex = tool_path(apps, "codex");
     let (tx, rx) = channel();
@@ -300,9 +370,10 @@ fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<(SignIn, SignIn
                 let _ = sign_in(&claude, &["auth", "logout"]);
                 let _ = sign_in(&codex, &["logout"]);
             }
-            let c = sign_in(&claude, &["auth", "status", "--text"]);
+            let c = claude_account(&claude);
             let g = sign_in(&codex, &["login", "status"]);
-            let _ = tx.send((c, g));
+            let g = (g, if g == SignIn::In { chatgpt_account() } else { String::new() });
+            let _ = tx.send([c, g]);
         })
         .ok()?;
     Some(rx)
@@ -593,6 +664,7 @@ impl Hub {
             note: String::new(),
             login: None,
             failed: None,
+            who: Default::default(),
         };
         let mut hub = Self { root, apps, owner, update_url, check: None, checked_at: 0.0, install: None, accounts, note: String::new() };
         if !hub.owner {
@@ -623,10 +695,11 @@ impl Hub {
             l.stop(false);
         }
         if let Some(rx) = &a.rx
-            && let Ok((c, g)) = rx.try_recv()
+            && let Ok([(c, cw), (g, gw)]) = rx.try_recv()
         {
             a.claude = c;
             a.chatgpt = g;
+            a.who = [cw, gw];
             a.rx = None;
             a.checked_at = now();
             if a.signing_out {
@@ -666,6 +739,7 @@ impl Hub {
         if a.signing_out {
             a.claude = SignIn::Checking;
             a.chatgpt = SignIn::Checking;
+            a.who = Default::default();
         } else {
             a.note = "Could not start the sign-out.".into();
         }
@@ -869,6 +943,8 @@ fn app_kind(name: &str) -> &'static str {
         "Vector design"
     } else if name.starts_with("Word") {
         "Documents"
+    } else if name.starts_with("Effect") {
+        "Motion graphics"
     } else {
         "App"
     }
@@ -998,8 +1074,11 @@ impl Hub {
                 continue;
             }
             let (text, color) = s.label();
+            let who = &a.who[i];
             let desc = match &a.failed {
                 Some((f, why)) if *f == b && s != SignIn::In => RichText::new(why.as_str()).color(ERR),
+                // who: the account every app on this computer uses for this brain
+                _ if s == SignIn::In && !who.is_empty() => RichText::new(format!("• {text} · {who}")).color(color),
                 _ if b == Brain::Claude && s == SignIn::Missing => RichText::new(format!("• {text}: Sign in installs Claude Code")).color(color),
                 _ => RichText::new(format!("• {text}")).color(color),
             };
