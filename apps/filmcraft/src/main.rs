@@ -69,35 +69,7 @@ fn app_icon() -> egui::IconData {
         include_bytes!("../../../assets/app-icon/filmcraft-nightly.png"),
     );
     let png = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 { nightly } else { stable };
-    if let Some(icon) = client_icon().and_then(|c| eframe::icon_data::from_png_bytes(&c).ok()) {
-        return icon;
-    }
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
-}
-
-/// A client build's own icon (AiClient: the app's icon with a red "CLIENT" ribbon), staged beside its brain as
-/// `adzim/app-icon.png` (Windows: `<app>\adzim\`, the Mac: `Contents/Resources/adzim/`); none in the editor's own app.
-fn client_icon() -> Option<Vec<u8>> {
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let mac = dir.parent().map(|c| c.join("Resources/adzim/app-icon.png"));
-    std::iter::once(dir.join("adzim/app-icon.png")).chain(mac).find(|f| f.is_file()).and_then(|f| std::fs::read(f).ok())
-}
-
-/// AiClient (Windows): this engine opened by itself, say from its folder, has no brain and no control channel, so the
-/// panel would wait forever. A client build (`adzim\build.json` beside it, "client": true) opens its launcher
-/// (`<app_name>.exe`, beside it) instead, which starts the brain and then this engine with `ADZIM_CLIENT` set.
-fn client_relaunch() -> bool {
-    if std::env::var_os("ADZIM_CLIENT").is_some() {
-        return false;
-    }
-    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) else { return false };
-    let Some(build) = std::fs::read_to_string(dir.join("adzim/build.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
-        return false;
-    };
-    let Some(name) = build["app_name"].as_str().filter(|_| build["client"] == true) else { return false };
-    let launcher = dir.join(format!("{name}.exe"));
-    launcher.is_file() && std::process::Command::new(launcher).args(std::env::args_os().skip(1)).spawn().is_ok()
 }
 
 /// Print `text` (stdout, or stderr for an error). A Windows release build has no console
@@ -233,9 +205,6 @@ fn runnable_argv(internal: bool, argv: Vec<std::ffi::OsString>, launch: &launch_
 }
 
 fn main() -> eframe::Result {
-    if client_relaunch() {
-        return Ok(());
-    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     let nightly = launch_profile::current().is_nightly();
     // Windows: the update helper is a copy of this program started with `--finish-update`. A

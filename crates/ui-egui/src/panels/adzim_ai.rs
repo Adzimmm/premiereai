@@ -35,9 +35,9 @@
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
 
-use crate::{FileDialog, FilmcraftApp};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
+use crate::{FileDialog, FilmcraftApp};
 
 /// Chat lines kept in memory (oldest dropped first).
 const MAX_LINES: usize = 200;
@@ -51,8 +51,8 @@ const MAX_FILES: usize = 10;
 const INPUT_MAX_LINES: usize = 6;
 /// What the "+" button offers (a drop on the panel takes any file).
 const REF_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg", "psd", "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
-    "mts", "mp3", "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff", "pdf", "txt", "md", "srt", "vtt", "docx", "pptx", "key", "pages", "fcproj",
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "svg", "psd", "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf", "mts", "mp3",
+    "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff", "pdf", "txt", "md", "srt", "vtt", "docx", "pptx", "key", "pages", "fcproj",
     // a zip: Adzim unpacks it into the project's media folder and sorts its media into bins
     "zip",
 ];
@@ -181,7 +181,7 @@ pub struct Chat {
     login_url: String,
     login_mtime: Option<std::time::SystemTime>,
     login_read: f64,
-    /// AiClient: Claude's login on this computer (`claude auth status`, asked when the menu opens; None = not known)
+    /// Claude's login on this computer (`claude auth status`, asked when the menu opens; None = not known)
     claude_in: Option<bool>,
     claude_rx: Option<std::sync::mpsc::Receiver<bool>>,
     /// When Claude Code's sign-in was last asked, and its Log in was pressed (the Terminal login is open).
@@ -211,15 +211,9 @@ pub struct Build {
     /// PremiereAI's own version ("1.7": one step per day of development), from make_app.sh.
     #[serde(default)]
     pub pai_version: String,
-    /// AiClient: the build given to clients (ChatGPT only; new versions come from `update_url`, not from a fork).
-    #[serde(default)]
-    pub client: bool,
-    /// The app's name as the editor sees it ("PremiereAI (Client)"); empty = PremiereAI.
+    /// The app's name as the editor sees it; empty = PremiereAI.
     #[serde(default)]
     pub app_name: String,
-    /// The client build's `latest.json` ({"version", "url", "notes"}).
-    #[serde(default)]
-    pub update_url: String,
 }
 
 /// Auto-update: every 10 minutes the fork (`repo`, `branch`) is asked for commits newer than this build; Update builds
@@ -240,10 +234,6 @@ pub struct Update {
     status_check: f64,
     /// The editor closed the banner for this commit.
     dismissed: String,
-    /// A client build's Update now: the installer being downloaded, then run once the app has closed; the app was
-    /// asked to close for it (once).
-    install: Option<InstallState>,
-    closing: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -251,12 +241,6 @@ pub struct Newer {
     pub head: String,
     pub count: usize,
     pub subject: String,
-    /// A client build: where the new version is downloaded (the update is a download, not a build).
-    pub url: String,
-    /// A client build: the installer itself (Update now), its SHA-256 and its size in bytes.
-    pub installer: String,
-    pub sha256: String,
-    pub size: u64,
 }
 
 /// A background task of the brain program (a transcript), as it reports it with `adzim.task`.
@@ -331,17 +315,35 @@ impl Usage {
 fn until(at: f64) -> String {
     let s = (at - now()).max(0.0) as u64;
     let (d, h, m) = (s / 86_400, (s % 86_400) / 3600, (s % 3600) / 60);
-    if d > 0 { format!("in {d} d {h} h") } else if h > 0 { format!("in {h} h {m} min") } else { format!("in {m} min") }
+    if d > 0 {
+        format!("in {d} d {h} h")
+    } else if h > 0 {
+        format!("in {h} h {m} min")
+    } else {
+        format!("in {m} min")
+    }
 }
 
 /// 31k, 1.2M tokens.
 fn tokens(n: u64) -> String {
-    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { format!("{}k", n / 1000) } else { n.to_string() }
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
+    }
 }
 
 /// The usage ring's colour: calm, then a warning, then red as the limit nears.
 fn usage_colour(f: f32) -> Color32 {
-    if f >= 0.85 { Color32::from_rgb(0xff, 0x4d, 0x5e) } else if f >= 0.6 { Color32::from_rgb(0xff, 0xb3, 0x40) } else { Color32::from_rgb(0x3f, 0xd0, 0x8a) }
+    if f >= 0.85 {
+        Color32::from_rgb(0xff, 0x4d, 0x5e)
+    } else if f >= 0.6 {
+        Color32::from_rgb(0xff, 0xb3, 0x40)
+    } else {
+        Color32::from_rgb(0x3f, 0xd0, 0x8a)
+    }
 }
 
 /// The small ring: a track and the used part drawn clockwise from the top.
@@ -372,7 +374,6 @@ fn effort_label(e: &str) -> &str {
 
 /// The brains the panel offers: (id, label).
 pub const BRAINS: [(&str, &str); 2] = [("claude", "Claude"), ("chatgpt", "ChatGPT")];
-
 
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -450,8 +451,7 @@ impl Chat {
         }
     }
 
-    /// ChatGPT does the work (always, for everything but motion graphics, in an AiClient) and is not signed in on this
-    /// computer: the panel shows its login screen.
+    /// The brain picked is not signed in on this computer: the panel shows its login screen.
     pub fn needs_login(&self) -> bool {
         self.login_for().is_some()
     }
@@ -459,10 +459,10 @@ impl Chat {
     /// The brain the login screen is for: ChatGPT when it does the work and is not signed in; Claude when it is the
     /// owner's brain picked and Claude Code is not signed in on this computer.
     fn login_for(&self) -> Option<&'static str> {
-        if (is_client() || self.brain_id() == "chatgpt") && matches!(self.login_state.as_str(), "out" | "waiting" | "error") {
+        if self.brain_id() == "chatgpt" && matches!(self.login_state.as_str(), "out" | "waiting" | "error") {
             return Some("chatgpt");
         }
-        (!is_client() && self.brain_id() == "claude" && self.claude_in == Some(false)).then_some("claude")
+        (self.brain_id() == "claude" && self.claude_in == Some(false)).then_some("claude")
     }
 
     /// Asks Claude Code's sign-in again now and then: often while it is out (the Terminal login may have just finished),
@@ -470,7 +470,13 @@ impl Chat {
     fn claude_poll(&mut self) {
         let every = match self.claude_in {
             None => 0.0,
-            Some(false) => if self.claude_wait { 3.0 } else { 10.0 },
+            Some(false) => {
+                if self.claude_wait {
+                    3.0
+                } else {
+                    10.0
+                }
+            }
             Some(true) => 60.0,
         };
         if self.claude_rx.is_none() && now() - self.claude_checked >= every {
@@ -510,7 +516,7 @@ impl Chat {
         &BRAINS
     }
 
-    /// Sign out of Claude on this computer (an AiClient on a PC that is not always the owner's).
+    /// Sign out of Claude on this computer.
     fn sign_out_claude(&mut self) {
         let mut c = std::process::Command::new(find_claude());
         c.args(["auth", "logout"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -525,17 +531,10 @@ impl Chat {
     }
 
     pub fn brain_id(&self) -> &str {
-        if self.brain.is_empty() {
-            "claude"
-        } else {
-            &self.brain
-        }
+        if self.brain.is_empty() { "claude" } else { &self.brain }
     }
 
     fn brain_label(&self) -> &'static str {
-        if is_client() {
-            return "Auto";
-        }
         BRAINS.iter().find(|(id, _)| *id == self.brain_id()).map_or("Claude", |(_, l)| *l)
     }
 
@@ -644,12 +643,8 @@ impl Chat {
         let r = match method {
             "adzim.inbox" => {
                 let ids = std::mem::take(&mut self.pending);
-                let messages: Vec<Value> = self
-                    .lines
-                    .iter()
-                    .filter(|l| ids.contains(&l.id))
-                    .map(|l| json!({"id": l.id, "text": l.text, "files": l.files, "t": l.t}))
-                    .collect();
+                let messages: Vec<Value> =
+                    self.lines.iter().filter(|l| ids.contains(&l.id)).map(|l| json!({"id": l.id, "text": l.text, "files": l.files, "t": l.t})).collect();
                 if !messages.is_empty() {
                     self.busy = true;
                 }
@@ -702,7 +697,11 @@ impl Chat {
                                     .filter_map(|m| {
                                         let id = m.get("id")?.as_str()?.to_string();
                                         let label = m.get("label").and_then(Value::as_str).unwrap_or(&id).to_string();
-                                        let efforts = m.get("efforts").and_then(Value::as_array).map(|e| e.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                                        let efforts = m
+                                            .get("efforts")
+                                            .and_then(Value::as_array)
+                                            .map(|e| e.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                                            .unwrap_or_default();
                                         Some(ModelOpt { id, label, efforts })
                                     })
                                     .collect()
@@ -739,7 +738,9 @@ impl Chat {
                 } else {
                     json!(false)
                 };
-                Ok(json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe, "lite": self.lite == Some(true), "mediaPick": media_pick, "version": self.update.build.as_ref().map(|b| b.label()) }))
+                Ok(
+                    json!({ "brain": self.brain_id(), "model": self.model_id(), "effort": self.effort_id(), "picks": picks, "refresh": refresh, "transcribe": transcribe, "lite": self.lite == Some(true), "mediaPick": media_pick, "version": self.update.build.as_ref().map(|b| b.label()) }),
+                )
             }
             "adzim.task" => {
                 if p.get("done").and_then(Value::as_bool).unwrap_or(false) || p.get("error").is_some() {
@@ -763,7 +764,8 @@ impl Chat {
             }
             // the same as "+" or a drop: references for the message being written (automation, tests)
             "adzim.attach" => {
-                let paths: Vec<String> = p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                let paths: Vec<String> =
+                    p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
                 self.attach(paths);
                 return Some(Ok(json!({ "attached": self.attachments })));
             }
@@ -776,7 +778,8 @@ impl Chat {
                     if text.is_empty() {
                         continue;
                     }
-                    let files = m.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+                    let files =
+                        m.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
                     let id = self.push(m.get("from").and_then(Value::as_str) == Some("editor"), text, files);
                     if let (Some(t), Some(l)) = (m.get("t").and_then(Value::as_f64), self.lines.iter_mut().find(|l| l.id == id)) {
                         l.t = t;
@@ -1003,17 +1006,12 @@ fn resource(name: &str) -> Option<std::path::PathBuf> {
     std::iter::once(dir.join("adzim").join(name)).chain(mac).find(|f| f.is_file())
 }
 
-/// An AiClient build (for clients: ChatGPT only, updates are downloads).
-pub fn is_client() -> bool {
-    read_build().is_some_and(|b| b.client)
-}
-
-/// The assistant's name on screen: "Bots" in a client build, "Agent" in the general app.
+/// The assistant's name on screen.
 pub fn bot_name() -> &'static str {
-    if is_client() { "Bots" } else { "Agent" }
+    "Agent"
 }
 
-/// The app's name: "PremiereAI", or the client build's own ("PremiereAI (Client)").
+/// The app's name: "PremiereAI", or the build's own.
 pub fn app_name() -> String {
     read_build().map(|b| b.app_name).filter(|n| !n.is_empty()).unwrap_or_else(|| "PremiereAI".to_string())
 }
@@ -1033,39 +1031,6 @@ fn open_url(url: &str) {
         c
     };
     let _ = c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-}
-
-/// "1.10" > "1.9": dotted numbers compared part by part.
-fn newer_version(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(a) > parts(b)
-}
-
-/// A client build: the release repo's latest.json (through curl, which Windows 10+ and macOS both have), newer than
-/// this build?
-fn check_release(b: Build) -> Option<Newer> {
-    if b.update_url.is_empty() {
-        return None;
-    }
-    let mut c = std::process::Command::new("curl");
-    c.args(["-fsSL", "--max-time", "15", &b.update_url]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashing up
-    }
-    let out = c.output().ok().filter(|o| o.status.success()).or_else(|| {
-        let mut g = gh_command(&b.update_url, None)?;
-        install_no_window(&mut g).output().ok().filter(|o| o.status.success())
-    })?;
-    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let version = v["version"].as_str()?.to_string();
-    let mine = if b.pai_version.is_empty() { &b.version } else { &b.pai_version };
-    if !newer_version(&version, mine) {
-        return None;
-    }
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Some(Newer { head: version, count: 1, subject: s("notes"), url: s("url"), installer: s("installer"), sha256: s("sha256"), size: v["size"].as_u64().unwrap_or(0) })
 }
 
 /// The app bundle this runs from (`…/VideoKraf.app`).
@@ -1102,7 +1067,7 @@ fn check_newer(b: Build) -> Option<Newer> {
     }
     let count = git(&["rev-list", "--count", &format!("{}..{head}", b.commit)])?.parse().ok()?;
     let subject = git(&["log", "-1", "--format=%s", &head]).unwrap_or_default();
-    Some(Newer { head, count, subject, ..Newer::default() })
+    Some(Newer { head, count, subject })
 }
 
 const UPDATE_EVERY: f64 = 600.0;
@@ -1131,7 +1096,7 @@ pub fn update_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
     if u.rx.is_none() && u.running.is_none() && !u.done && t - u.checked >= UPDATE_EVERY {
         u.checked = t;
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new().name("videokraf-update-check".into()).spawn(move || drop(tx.send(if b.client { check_release(b) } else { check_newer(b) }))).is_ok() {
+        if std::thread::Builder::new().name("videokraf-update-check".into()).spawn(move || drop(tx.send(check_newer(b)))).is_ok() {
             u.rx = Some(rx);
         }
     }
@@ -1232,7 +1197,11 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
                 ui.label(RichText::new("Updating PremiereAI…").font(Tokens::semibold(12.5)).color(t.text));
             });
             let mins = ((now() - at) / 60.0).floor();
-            ui.label(RichText::new(format!("{} · {mins:.0} min. Keep editing, and keep PremiereAI open while it builds.", u.status)).font(Tokens::ui(11.0)).color(t.text_dim));
+            ui.label(
+                RichText::new(format!("{} · {mins:.0} min. Keep editing, and keep PremiereAI open while it builds.", u.status))
+                    .font(Tokens::ui(11.0))
+                    .color(t.text_dim),
+            );
         } else if !u.error.is_empty() {
             ui.label(RichText::new("The update did not finish").font(Tokens::semibold(12.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
             ui.label(RichText::new(short(&u.error, 160)).font(Tokens::ui(11.0)).color(t.text_dim));
@@ -1240,64 +1209,6 @@ fn update_banner(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) -> Option<egui:
                 again = ui.add(egui::Button::new(RichText::new("Try again").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
                 later = ui.add(egui::Button::new(RichText::new("Close").font(Tokens::ui(12.0))).corner_radius(8.0)).clicked();
             });
-        } else if let Some(n) = newer.filter(|n| !n.url.is_empty() || !n.installer.is_empty()) {
-            // a client build: Update now installs it by itself on Windows (see start_install)
-            let name = app_name();
-            let inst = u.install.as_ref().and_then(|i| i.lock().ok().map(|s| (s.pct, s.ready, s.error.clone())));
-            match &inst {
-                Some((_, true, _)) => {
-                    ui.label(RichText::new(format!("Installing {name} {}…", n.head)).font(Tokens::semibold(12.5)).color(t.text));
-                    ui.label(RichText::new(format!("{name} closes now and opens again when it is done.")).font(Tokens::ui(11.0)).color(t.text_dim));
-                }
-                Some((pct, false, e)) if e.is_empty() => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(12.0));
-                        let p = pct.map_or(String::new(), |f| format!(" · {:.0}%", f * 100.0));
-                        ui.label(RichText::new(format!("Downloading {name} {}{p}", n.head)).font(Tokens::semibold(12.5)).color(t.text));
-                    });
-                    ui.label(RichText::new("Keep editing: it installs when the download is done.").font(Tokens::ui(11.0)).color(t.text_dim));
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                }
-                _ => {
-                    ui.label(RichText::new(format!("{name} {} is available", n.head)).font(Tokens::semibold(12.5)).color(t.text));
-                    if let Some((_, _, e)) = &inst {
-                        ui.label(RichText::new(short(e, 160)).font(Tokens::ui(11.0)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
-                    } else if !n.subject.is_empty() {
-                        ui.label(RichText::new(short(&n.subject, 140)).font(Tokens::ui(11.0)).color(t.text_dim));
-                    }
-                    ui.add_space(4.0);
-                    let mut install = false;
-                    ui.horizontal(|ui| {
-                        let primary = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::semibold(12.0))).fill(t.accent).corner_radius(8.0);
-                        let plain = |text: &str| egui::Button::new(RichText::new(text).font(Tokens::ui(12.0))).corner_radius(8.0);
-                        if can_install(&n.installer) {
-                            let r = ui
-                                .add(primary(if inst.is_some() { "Try again" } else { "Update now" }))
-                                .on_hover_text(format!("Downloads and installs {name} {}, then opens it again. Save your work first.", n.head));
-                            install = r.clicked();
-                            resp = Some(r);
-                            if ui.add_enabled(!n.url.is_empty(), plain("Download")).on_hover_text("Opens the download page in your browser").clicked() {
-                                open_url(&n.url);
-                            }
-                        } else {
-                            let r = ui.add_enabled(!n.url.is_empty(), primary("Download"));
-                            if r.clicked() {
-                                open_url(&n.url);
-                            }
-                            resp = Some(r);
-                        }
-                        later = ui.add(plain("Later")).clicked();
-                    });
-                    if install {
-                        u.install = Some(start_install(n.installer.clone(), n.sha256.clone(), n.size, n.head.clone(), name.clone()));
-                    }
-                }
-            }
-            // the installer is ready and waits for this app to end: close (the app still asks to save open work)
-            if matches!(inst, Some((_, true, _))) && !u.closing {
-                u.closing = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         } else if let Some(n) = newer {
             ui.label(RichText::new("A new PremiereAI is ready to install").font(Tokens::semibold(12.5)).color(t.text));
             let what = if n.count == 1 { "1 change".to_string() } else { format!("{} changes", n.count) };
@@ -1389,9 +1300,21 @@ fn round_button(ui: &mut egui::Ui, id: &str, icon: Icon, size: f32, fill: Option
     let resp = ui.interact(r, ui.scope_id().with(id), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     let bg = match fill {
-        Some(c) if enabled => if resp.hovered() { t.accent_hover } else { c },
+        Some(c) if enabled => {
+            if resp.hovered() {
+                t.accent_hover
+            } else {
+                c
+            }
+        }
         Some(_) => t.control_well,
-        None => if resp.hovered() && enabled { t.hover } else { Color32::TRANSPARENT },
+        None => {
+            if resp.hovered() && enabled {
+                t.hover
+            } else {
+                Color32::TRANSPARENT
+            }
+        }
     };
     p.circle_filled(r.center(), size / 2.0, bg);
     if fill.is_none() {
@@ -1414,9 +1337,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     // ---- header: the mark, the name, the status, the brain switch
     let width = ui.available_width();
-    // AiClient: no switch in the header (the brain is picked in Adzim's menu)
     let seg: Vec<(&str, &str, std::sync::Arc<egui::Galley>)> =
-        chat.brains().iter().filter(|_| !is_client()).map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
+        chat.brains().iter().map(|(id, l)| (*id, *l, ui.painter().layout_no_wrap((*l).to_string(), Tokens::semibold(11.5), Color32::WHITE))).collect();
     let seg_w: f32 = seg.iter().map(|(_, _, g)| g.size().x + 20.0).sum();
     // responsive: when the name, the status and the switch don't fit on one row, the switch goes under them
     let stacked = width < seg_w + 190.0;
@@ -1428,11 +1350,18 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(f) = chat.task.as_ref().map(|t| t.pct.unwrap_or(0.0)).or(chat.proxy_pct) {
         let n = (64.0 * f).ceil().max(2.0) as usize;
         ui.painter().circle_stroke(mark_c, 20.5, Stroke::new(2.0, t.field_border));
-        let pts: Vec<Pos2> = (0..=n).map(|k| { let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * k as f32 / n as f32; mark_c + vec2(a.cos(), a.sin()) * 20.5 }).collect();
+        let pts: Vec<Pos2> = (0..=n)
+            .map(|k| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * k as f32 / n as f32;
+                mark_c + vec2(a.cos(), a.sin()) * 20.5
+            })
+            .collect();
         ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0, t.accent_hover)));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
-    let mark_resp = ui.interact(Rect::from_center_size(mark_c, vec2(40.0, 40.0)), ui.scope_id().with("adzim-menu"), Sense::click()).on_hover_text(format!("{} menu", bot_name()));
+    let mark_resp = ui
+        .interact(Rect::from_center_size(mark_c, vec2(40.0, 40.0)), ui.scope_id().with("adzim-menu"), Sense::click())
+        .on_hover_text(format!("{} menu", bot_name()));
     if mark_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1521,29 +1450,31 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add_response("adzim.usage", &ring_resp, "Usage");
     // the hover details, while the card is closed
-    if !chat.usage_open && signed { ring_resp.on_hover_ui(|ui| {
-        ui.label(RichText::new(format!("{brain_name} usage")).font(Tokens::semibold(12.5)));
-        match &usage {
-            None => {
-                ui.label(format!("Shows after the first message with {brain_name}."));
+    if !chat.usage_open && signed {
+        ring_resp.on_hover_ui(|ui| {
+            ui.label(RichText::new(format!("{brain_name} usage")).font(Tokens::semibold(12.5)));
+            match &usage {
+                None => {
+                    ui.label(format!("Shows after the first message with {brain_name}."));
+                }
+                Some(u) => {
+                    for w in &u.windows {
+                        let reset = w.resets.map_or(String::new(), |r| format!(" · resets {}", until(r)));
+                        ui.label(RichText::new(format!("{} limit: {:.0}% used{reset}", w.label, w.used * 100.0)).color(usage_colour(w.used)));
+                    }
+                    if u.ctx_limit > 0 {
+                        ui.label(format!("Context: {} of {} tokens", tokens(u.ctx_used), tokens(u.ctx_limit)));
+                    }
+                    if !u.plan.is_empty() {
+                        ui.label(format!("Plan: {}", u.plan));
+                    }
+                    let ago = ((now() - u.updated).max(0.0) / 60.0).round() as u64;
+                    ui.label(RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") }).color(t.text_faint));
+                }
             }
-            Some(u) => {
-                for w in &u.windows {
-                    let reset = w.resets.map_or(String::new(), |r| format!(" · resets {}", until(r)));
-                    ui.label(RichText::new(format!("{} limit: {:.0}% used{reset}", w.label, w.used * 100.0)).color(usage_colour(w.used)));
-                }
-                if u.ctx_limit > 0 {
-                    ui.label(format!("Context: {} of {} tokens", tokens(u.ctx_used), tokens(u.ctx_limit)));
-                }
-                if !u.plan.is_empty() {
-                    ui.label(format!("Plan: {}", u.plan));
-                }
-                let ago = ((now() - u.updated).max(0.0) / 60.0).round() as u64;
-                ui.label(RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") }).color(t.text_faint));
-            }
-        }
-        ui.label(RichText::new("Click for details").color(t.text_faint));
-    }); }
+            ui.label(RichText::new("Click for details").color(t.text_faint));
+        });
+    }
     // the details: a card under the ring with a bar per limit, the context, the plan and Refresh
     let mut refresh_resp = None;
     if chat.usage_open {
@@ -1576,7 +1507,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     };
                     match &usage {
                         None => {
-                            ui.label(RichText::new(format!("Shows after the first message with {brain_name}, or press Refresh.")).font(Tokens::ui(12.0)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(format!("Shows after the first message with {brain_name}, or press Refresh."))
+                                    .font(Tokens::ui(12.0))
+                                    .color(t.text_dim),
+                            );
                             ui.add_space(6.0);
                         }
                         Some(u) => {
@@ -1589,14 +1524,25 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 bar(ui, "Context", f, format!("{} of {} tokens", tokens(u.ctx_used), tokens(u.ctx_limit)), t.accent_hover);
                             }
                             let ago = ((now() - u.updated).max(0.0) / 60.0).round() as u64;
-                            ui.label(RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") }).font(Tokens::ui(11.0)).color(t.text_faint));
+                            ui.label(
+                                RichText::new(if ago == 0 { "Updated just now".to_string() } else { format!("Updated {ago} min ago") })
+                                    .font(Tokens::ui(11.0))
+                                    .color(t.text_faint),
+                            );
                         }
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let waiting = chat.refresh || chat.busy;
-                        let b = ui.add_enabled(!waiting, egui::Button::new(RichText::new(if waiting { "Refreshing…" } else { "Refresh" }).font(Tokens::ui(12.0))).corner_radius(8.0));
-                        let tip = if chat.brain_id() == "claude" { "Asks Claude for its current limits (one tiny request)" } else { "Reads ChatGPT's current limits (no request)" };
+                        let b = ui.add_enabled(
+                            !waiting,
+                            egui::Button::new(RichText::new(if waiting { "Refreshing…" } else { "Refresh" }).font(Tokens::ui(12.0))).corner_radius(8.0),
+                        );
+                        let tip = if chat.brain_id() == "claude" {
+                            "Asks Claude for its current limits (one tiny request)"
+                        } else {
+                            "Reads ChatGPT's current limits (no request)"
+                        };
                         let b = b.on_hover_text(tip);
                         let pressed = b.clicked();
                         refresh_resp = Some(b);
@@ -1634,10 +1580,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if chat.menu_open {
         let proxies_on = app.session.media.use_proxies();
         let mut toggle = None;
-        let area = egui::Area::new(egui::Id::unique("adzim-menu-card"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos2(head.min.x, head.min.y + 44.0))
-            .show(ui.ctx(), |ui| {
+        let area = egui::Area::new(egui::Id::unique("adzim-menu-card")).order(egui::Order::Foreground).fixed_pos(pos2(head.min.x, head.min.y + 44.0)).show(
+            ui.ctx(),
+            |ui| {
                 egui::Frame::popup(ui.style()).corner_radius(12.0).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.set_width(250.0);
                     ui.label(RichText::new(bot_name()).font(Tokens::semibold(13.0)).color(t.text));
@@ -1668,9 +1613,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         }
                     });
                     ui.label(
-                        RichText::new(if lite_now { "Lite: ¼ playback; heavy clips (4K, 10-bit) get light copies, one at a time. Export always uses full quality." } else { "Standard: your own playback settings." })
-                            .font(Tokens::ui(11.0))
-                            .color(t.text_dim),
+                        RichText::new(if lite_now {
+                            "Lite: ¼ playback; heavy clips (4K, 10-bit) get light copies, one at a time. Export always uses full quality."
+                        } else {
+                            "Standard: your own playback settings."
+                        })
+                        .font(Tokens::ui(11.0))
+                        .color(t.text_dim),
                     );
                     ui.add_space(8.0);
                     ui.separator();
@@ -1679,7 +1628,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         ui.vertical(|ui| {
                             ui.set_width(190.0);
                             ui.label(RichText::new("Smooth playback (proxies)").font(Tokens::ui(12.5)).color(t.text));
-                            ui.label(RichText::new("Edits with light copies of your clips. Export always uses full quality.").font(Tokens::ui(11.0)).color(t.text_dim));
+                            ui.label(
+                                RichText::new("Edits with light copies of your clips. Export always uses full quality.")
+                                    .font(Tokens::ui(11.0))
+                                    .color(t.text_dim),
+                            );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                             let r = switch(ui, proxies_on, &t).on_hover_text(if proxies_on { "Turn proxies off" } else { "Turn proxies on" });
@@ -1705,7 +1658,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     } else if total == 0 {
                         ui.label(RichText::new("No video files in this project yet.").font(Tokens::ui(11.0)).color(t.text_dim));
                     } else if proxies_on && ready == total {
-                        ui.label(RichText::new(format!("All {total} clips ready").to_string()).font(Tokens::ui(11.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)));
+                        ui.label(
+                            RichText::new(format!("All {total} clips ready").to_string()).font(Tokens::ui(11.5)).color(Color32::from_rgb(0x3f, 0xd0, 0x8a)),
+                        );
                     } else {
                         ui.label(RichText::new(format!("{ready} of {total} clips have proxies")).font(Tokens::ui(11.0)).color(t.text_dim));
                     }
@@ -1717,7 +1672,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.separator();
                     ui.add_space(6.0);
                     ui.label(RichText::new("Transcribe (Whisper)").font(Tokens::ui(12.5)).color(t.text));
-                    ui.label(RichText::new("Writes a transcript of every clip with speech, for text-based editing and subtitles. Runs in the background.").font(Tokens::ui(11.0)).color(t.text_dim));
+                    ui.label(
+                        RichText::new("Writes a transcript of every clip with speech, for text-based editing and subtitles. Runs in the background.")
+                            .font(Tokens::ui(11.0))
+                            .color(t.text_dim),
+                    );
                     ui.add_space(6.0);
                     if let Some(k) = &chat.task {
                         ui.horizontal(|ui| {
@@ -1739,21 +1698,32 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         let mut b = None;
                         ui.horizontal(|ui| {
                             b = Some(
-                                ui.add_enabled(ready && !chat.transcribe, egui::Button::new(RichText::new(if chat.transcribe { "Starting…" } else { "Transcribe" }).font(Tokens::ui(12.0))).corner_radius(8.0))
-                                    .on_hover_text(if ready { "Transcribe the clips that have no transcript yet".to_string() } else { format!("Needs {}'s brain to be connected", bot_name()) }),
+                                ui.add_enabled(
+                                    ready && !chat.transcribe,
+                                    egui::Button::new(RichText::new(if chat.transcribe { "Starting…" } else { "Transcribe" }).font(Tokens::ui(12.0)))
+                                        .corner_radius(8.0),
+                                )
+                                .on_hover_text(if ready {
+                                    "Transcribe the clips that have no transcript yet".to_string()
+                                } else {
+                                    format!("Needs {}'s brain to be connected", bot_name())
+                                }),
                             );
                             // the language of the speech: auto-detect can mistake Malay for English
                             let langs = [("auto", "Auto-detect"), ("ms", "Malay"), ("en", "English")];
                             let cur = if chat.transcribe_lang.is_empty() { "auto" } else { chat.transcribe_lang.as_str() };
                             let shown = langs.iter().find(|(id, _)| *id == cur).map_or("Auto-detect", |(_, l)| *l);
                             let mut pick = None;
-                            egui::ComboBox::from_id_salt("adzim-transcribe-lang").selected_text(RichText::new(shown).font(Tokens::ui(11.5))).width(110.0).show_ui(ui, |ui| {
-                                for (id, l) in langs {
-                                    if ui.selectable_label(cur == id, l).clicked() {
-                                        pick = Some(id.to_string());
+                            egui::ComboBox::from_id_salt("adzim-transcribe-lang")
+                                .selected_text(RichText::new(shown).font(Tokens::ui(11.5)))
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    for (id, l) in langs {
+                                        if ui.selectable_label(cur == id, l).clicked() {
+                                            pick = Some(id.to_string());
+                                        }
                                     }
-                                }
-                            });
+                                });
                             if let Some(l) = pick {
                                 chat.transcribe_lang = l;
                             }
@@ -1778,47 +1748,38 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.label(RichText::new(short(shown, 90)).font(Tokens::ui(11.0)).color(t.text_dim)).on_hover_text(shown);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let c = ui.add_enabled(chat.brain_connected(), egui::Button::new(RichText::new("Choose…").font(Tokens::ui(12.0))).corner_radius(8.0))
+                        let c = ui
+                            .add_enabled(chat.brain_connected(), egui::Button::new(RichText::new("Choose…").font(Tokens::ui(12.0))).corner_radius(8.0))
                             .on_hover_text(format!("Where {} saves motion graphics, B-roll and pictures for this project", bot_name()));
                         media_browse = c.clicked();
                         app_auto_media = Some(c);
                         if !chat.media_folder.is_empty()
-                            && ui.add(egui::Button::new(RichText::new(if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }).font(Tokens::ui(12.0))).corner_radius(8.0)).clicked()
+                            && ui
+                                .add(
+                                    egui::Button::new(RichText::new(if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }).font(Tokens::ui(12.0)))
+                                        .corner_radius(8.0),
+                                )
+                                .clicked()
                         {
                             let _ = std::fs::create_dir_all(&chat.media_folder);
                             open_url(&chat.media_folder);
                         }
                     });
-                    // ---- the two brains, each with its sign-in on this computer (Log in or Sign out), in every build; an
-                    // AiClient picks one by the work (its header has no switch)
+                    // ---- the two brains, each with its sign-in on this computer (Log in or Sign out)
                     {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("AI brains").font(Tokens::ui(12.5)).color(t.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if is_client() {
-                                    ui.label(RichText::new("Automatic").font(Tokens::ui(11.0)).color(t.text_dim))
-                                        .on_hover_text(format!("{} picks the brain for each message", bot_name()));
-                                }
-                            });
-                        });
+                        ui.label(RichText::new("AI brains").font(Tokens::ui(12.5)).color(t.text));
                         ui.add_space(6.0);
                         let chatgpt_in = match chat.login_state.as_str() {
                             "in" => Some(true),
                             "out" | "error" => Some(false),
                             _ => None,
                         };
-                        let (names, roles) = if is_client() {
-                            (["Claude Opus 5.5", "ChatGPT Sol"], ["Motion graphics", "Everything else"])
-                        } else {
-                            (["Claude", "ChatGPT"], ["Claude Code", "Codex"])
-                        };
-                        let rows = [
-                            (names[0], roles[0], chat.claude_in, chat.claude_rx.is_some()),
-                            (names[1], roles[1], chatgpt_in, chat.login_state == "waiting"),
-                        ];
+                        let (names, roles) = (["Claude", "ChatGPT"], ["Claude Code", "Codex"]);
+                        let rows =
+                            [(names[0], roles[0], chat.claude_in, chat.claude_rx.is_some()), (names[1], roles[1], chatgpt_in, chat.login_state == "waiting")];
                         let mut act: Option<(usize, bool)> = None; // (row, signed in now)
                         for (i, (name, role, signed, busy)) in rows.into_iter().enumerate() {
                             egui::Frame::new().fill(t.control_well).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -1834,8 +1795,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                     ui.add_space(2.0);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
-                                        ui.label(RichText::new(name).font(Tokens::semibold(12.5)).color(t.text))
-                                            .on_hover_text(if i == 0 { "Claude Opus 5.5, medium effort: for motion graphics" } else { "ChatGPT Sol, default effort: for every other edit" });
+                                        ui.label(RichText::new(name).font(Tokens::semibold(12.5)).color(t.text)).on_hover_text(if i == 0 {
+                                            "Claude Code, with your own Claude account"
+                                        } else {
+                                            "Codex, with your own ChatGPT account"
+                                        });
                                         let sub = match signed {
                                             Some(true) => format!("{role} · signed in"),
                                             Some(false) => format!("{role} · not signed in"),
@@ -1848,7 +1812,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                             Some(true) => ("Sign out", "Sign out on this computer"),
                                             _ => ("Log in", "Sign in to your account"),
                                         };
-                                        let b = egui::Button::new(RichText::new(if busy { "…" } else { label }).font(Tokens::ui(11.5))).corner_radius(8.0).min_size(vec2(64.0, 24.0));
+                                        let b = egui::Button::new(RichText::new(if busy { "…" } else { label }).font(Tokens::ui(11.5)))
+                                            .corner_radius(8.0)
+                                            .min_size(vec2(64.0, 24.0));
                                         if ui.add_enabled(!busy, b).on_hover_text(tip).clicked() {
                                             act = Some((i, signed == Some(true)));
                                         }
@@ -1885,8 +1851,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         "updated, restart".to_string()
                     } else if u.running.is_some() {
                         "updating…".to_string()
-                    } else if let Some(n) = u.newer.as_ref().filter(|n| !n.url.is_empty()) {
-                        format!("{} available", n.head)
                     } else if let Some(n) = &u.newer {
                         format!("{} new", n.count)
                     } else if u.build.is_some() {
@@ -1901,7 +1865,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         });
                     });
                 });
-            });
+            },
+        );
         let at = ui.input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
         let outside = !menu_opened_now && at.is_some_and(|p| !area.response.rect.contains(p) && !Rect::from_center_size(mark_c, vec2(40.0, 40.0)).contains(p));
         if outside || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -2000,13 +1965,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                     ui.label(RichText::new(format!("Hi, I'm {}", bot_name())).font(Tokens::semibold(16.0)).color(t.text));
                     ui.add_space(2.0);
-                    ui.label(RichText::new("Tell me what to do with this video,\nor attach pictures, video or audio as references.").font(Tokens::ui(12.0)).color(t.text_dim));
+                    ui.label(
+                        RichText::new("Tell me what to do with this video,\nor attach pictures, video or audio as references.")
+                            .font(Tokens::ui(12.0))
+                            .color(t.text_dim),
+                    );
                     ui.add_space(14.0);
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     for s in SUGGESTIONS {
-                        let b = egui::Button::new(RichText::new(*s).font(Tokens::ui(12.0)).color(t.text)).fill(t.control_well).stroke(Stroke::new(1.0, t.field_border)).corner_radius(14.0);
+                        let b = egui::Button::new(RichText::new(*s).font(Tokens::ui(12.0)).color(t.text))
+                            .fill(t.control_well)
+                            .stroke(Stroke::new(1.0, t.field_border))
+                            .corner_radius(14.0);
                         if ui.add(b).clicked() {
                             chat.draft = (*s).to_string();
                         }
@@ -2055,7 +2027,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                 } else {
                                     (format!("Log in to {name}"), "Opens Terminal with the login command")
                                 };
-                                let r = ui.add(egui::Button::new(RichText::new(label).font(Tokens::semibold(12.0)).color(Color32::WHITE)).fill(t.accent).corner_radius(8.0))
+                                let r = ui
+                                    .add(
+                                        egui::Button::new(RichText::new(label).font(Tokens::semibold(12.0)).color(Color32::WHITE))
+                                            .fill(t.accent)
+                                            .corner_radius(8.0),
+                                    )
                                     .on_hover_text(tip);
                                 if r.clicked() {
                                     if b == "chatgpt" {
@@ -2076,18 +2053,22 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                     avatar(ui.painter(), r.center(), 11.0, &t);
                     ui.add_space(4.0);
-                    egui::Frame::new().fill(t.control_well).corner_radius(CornerRadius { nw: 4, ne: 14, sw: 14, se: 14 }).inner_margin(Margin::symmetric(11, 8)).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let tm = ui.input(|i| i.time);
-                            let (r, _) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::hover());
-                            for k in 0..3 {
-                                let a = 0.3 + 0.7 * ((tm * 5.0 - k as f64 * 0.8).sin().max(0.0) as f32);
-                                ui.painter().circle_filled(pos2(r.min.x + 5.0 + k as f32 * 8.0, r.center().y), 3.0, t.accent_hover.gamma_multiply(a));
-                            }
-                            let s = if chat.status.is_empty() { "Thinking…" } else { chat.status.as_str() };
-                            ui.label(RichText::new(s).font(Tokens::ui(12.0)).color(t.text_dim));
+                    egui::Frame::new()
+                        .fill(t.control_well)
+                        .corner_radius(CornerRadius { nw: 4, ne: 14, sw: 14, se: 14 })
+                        .inner_margin(Margin::symmetric(11, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let tm = ui.input(|i| i.time);
+                                let (r, _) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::hover());
+                                for k in 0..3 {
+                                    let a = 0.3 + 0.7 * ((tm * 5.0 - k as f64 * 0.8).sin().max(0.0) as f32);
+                                    ui.painter().circle_filled(pos2(r.min.x + 5.0 + k as f32 * 8.0, r.center().y), 3.0, t.accent_hover.gamma_multiply(a));
+                                }
+                                let s = if chat.status.is_empty() { "Thinking…" } else { chat.status.as_str() };
+                                ui.label(RichText::new(s).font(Tokens::ui(12.0)).color(t.text_dim));
+                            });
                         });
-                    });
                 });
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -2100,132 +2081,131 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // are checked first: otherwise Shift+Enter would send too
     let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.alt);
     let mut send = false;
-    let composer = egui::Frame::new().fill(t.field_bg).stroke(Stroke::new(1.0, focus_stroke)).corner_radius(14.0).inner_margin(Margin::symmetric(8, 7)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if !chat.attachments.is_empty() {
-            let mut gone = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for (k, f) in chat.attachments.iter().enumerate() {
-                    if chip(ui, &t, f, true) {
-                        gone = Some(k);
+    let composer =
+        egui::Frame::new().fill(t.field_bg).stroke(Stroke::new(1.0, focus_stroke)).corner_radius(14.0).inner_margin(Margin::symmetric(8, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if !chat.attachments.is_empty() {
+                let mut gone = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for (k, f) in chat.attachments.iter().enumerate() {
+                        if chip(ui, &t, f, true) {
+                            gone = Some(k);
+                        }
+                    }
+                });
+                if let Some(k) = gone {
+                    chat.attachments.remove(k);
+                }
+                ui.add_space(4.0);
+            }
+            // the input, the full width of the composer (it grows to INPUT_MAX_LINES, then scrolls)
+            let edit_w = ui.available_width();
+            let r = ui
+                .allocate_ui_with_layout(vec2(edit_w, INPUT_MAX_LINES as f32 * row_h + 10.0), Layout::top_down(Align::Min), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("adzim-input-scroll")
+                        .max_height(INPUT_MAX_LINES as f32 * row_h + 10.0)
+                        .max_width(edit_w)
+                        .auto_shrink([true, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut chat.draft)
+                                    .id_salt("adzim-input")
+                                    // Shift+Enter is the new line (a plain Enter is left for sending, below)
+                                    .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                                    .frame(egui::Frame::NONE)
+                                    .font(Tokens::ui(13.0))
+                                    .text_color(t.text)
+                                    .desired_rows(lines)
+                                    .desired_width(edit_w)
+                                    .hint_text(format!("Message {}…  (Shift+Enter for a new line)", bot_name())),
+                            )
+                        })
+                        .inner
+                })
+                .inner;
+            chat.input_focused = r.has_focus();
+            // the input takes only Shift+Enter (its return key), so a plain Enter is still there to take: send
+            if r.has_focus() && plain && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                send = true;
+            }
+            edit_resp = Some(r);
+            ui.add_space(4.0);
+            // the toolbar: "+", the model, the effort, and send at the right; the pickers share what room there is
+            ui.horizontal(|ui| {
+                let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true)
+                    .on_hover_text("Add references: pictures, video, audio, documents, or a zip to unpack into the project (or drop files here)");
+                if add.clicked() {
+                    want_pick = true;
+                }
+                add_resp = Some(add);
+                let gap = ui.spacing().item_spacing.x;
+                let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
+                let compact = room < 220.0;
+                let model_w = (room * 0.56).min(170.0);
+                let effort_w = (room - model_w - gap).min(130.0).max(40.0);
+                let small = |s: &str| RichText::new(s).font(Tokens::ui(11.5)).color(t.text_dim);
+                {
+                    // model
+                    let models = chat.models().to_vec();
+                    let cur = chat.model_id();
+                    let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Default model".to_string(), |m| m.label.clone());
+                    let mut pick_model = None;
+                    egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
+                        .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
+                        .width(model_w)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur.is_empty(), "Default model").clicked() {
+                                pick_model = Some(String::new());
+                            }
+                            for m in &models {
+                                if ui.selectable_label(cur == m.id, &m.label).clicked() {
+                                    pick_model = Some(m.id.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(format!("{} model for {}", chat.brain_label(), bot_name()));
+                    if let Some(m) = pick_model {
+                        chat.set_model(m);
+                    }
+                    // effort
+                    let efforts = chat.efforts();
+                    let cur_e = chat.effort_id();
+                    let shown = if cur_e.is_empty() { "default".to_string() } else { effort_label(&cur_e).to_string() };
+                    let mut pick_effort = None;
+                    egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
+                        .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
+                        .width(effort_w)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur_e.is_empty(), "Default").clicked() {
+                                pick_effort = Some(String::new());
+                            }
+                            for e in &efforts {
+                                if ui.selectable_label(cur_e == *e, effort_label(e)).clicked() {
+                                    pick_effort = Some(e.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(format!("Effort: how deeply {} thinks (higher = more careful, slower)", bot_name()));
+                    if let Some(e) = pick_effort {
+                        let b = chat.brain_id().to_string();
+                        chat.effort.insert(b, e);
                     }
                 }
-            });
-            if let Some(k) = gone {
-                chat.attachments.remove(k);
-            }
-            ui.add_space(4.0);
-        }
-        // the input, the full width of the composer (it grows to INPUT_MAX_LINES, then scrolls)
-        let edit_w = ui.available_width();
-        let r = ui
-            .allocate_ui_with_layout(vec2(edit_w, INPUT_MAX_LINES as f32 * row_h + 10.0), Layout::top_down(Align::Min), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("adzim-input-scroll")
-                    .max_height(INPUT_MAX_LINES as f32 * row_h + 10.0)
-                    .max_width(edit_w)
-                    .auto_shrink([true, true])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut chat.draft)
-                                .id_salt("adzim-input")
-                                // Shift+Enter is the new line (a plain Enter is left for sending, below)
-                                .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
-                                .frame(egui::Frame::NONE)
-                                .font(Tokens::ui(13.0))
-                                .text_color(t.text)
-                                .desired_rows(lines)
-                                .desired_width(edit_w)
-                                .hint_text(format!("Message {}…  (Shift+Enter for a new line)", bot_name())),
-                        )
-                    })
-                    .inner
-            })
-            .inner;
-        chat.input_focused = r.has_focus();
-        // the input takes only Shift+Enter (its return key), so a plain Enter is still there to take: send
-        if r.has_focus() && plain && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            send = true;
-        }
-        edit_resp = Some(r);
-        ui.add_space(4.0);
-        // the toolbar: "+", the model, the effort, and send at the right; the pickers share what room there is
-        ui.horizontal(|ui| {
-            let add = round_button(ui, "adzim-attach", Icon::Plus, 28.0, None, t.text, &t, true).on_hover_text("Add references: pictures, video, audio, documents, or a zip to unpack into the project (or drop files here)");
-            if add.clicked() {
-                want_pick = true;
-            }
-            add_resp = Some(add);
-            let gap = ui.spacing().item_spacing.x;
-            let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
-            let compact = room < 220.0;
-            let model_w = (room * 0.56).min(170.0);
-            let effort_w = (room - model_w - gap).min(130.0).max(40.0);
-            let small = |s: &str| RichText::new(s).font(Tokens::ui(11.5)).color(t.text_dim);
-            // AiClient: the brain, model and effort are picked by the work (see Adzim's menu), so no pickers
-            if is_client() {
-                ui.label(small("Auto")).on_hover_text("Motion graphics: Claude Opus 5.5, medium effort. Everything else: ChatGPT Sol.");
-            } else {
-                // model
-                let models = chat.models().to_vec();
-                let cur = chat.model_id();
-                let cur_label = models.iter().find(|m| m.id == cur).map_or_else(|| "Default model".to_string(), |m| m.label.clone());
-                let mut pick_model = None;
-                egui::ComboBox::from_id_salt(("adzim-model", chat.brain_id().to_string()))
-                    .selected_text(small(&short(&cur_label, if compact { 10 } else { 22 })))
-                    .width(model_w)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(cur.is_empty(), "Default model").clicked() {
-                            pick_model = Some(String::new());
-                        }
-                        for m in &models {
-                            if ui.selectable_label(cur == m.id, &m.label).clicked() {
-                                pick_model = Some(m.id.clone());
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(format!("{} model for {}", chat.brain_label(), bot_name()));
-                if let Some(m) = pick_model {
-                    chat.set_model(m);
-                }
-                // effort
-                let efforts = chat.efforts();
-                let cur_e = chat.effort_id();
-                let shown = if cur_e.is_empty() { "default".to_string() } else { effort_label(&cur_e).to_string() };
-                let mut pick_effort = None;
-                egui::ComboBox::from_id_salt(("adzim-effort", chat.brain_id().to_string()))
-                    .selected_text(small(&if compact { shown.clone() } else { format!("Effort: {shown}") }))
-                    .width(effort_w)
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(cur_e.is_empty(), "Default").clicked() {
-                            pick_effort = Some(String::new());
-                        }
-                        for e in &efforts {
-                            if ui.selectable_label(cur_e == *e, effort_label(e)).clicked() {
-                                pick_effort = Some(e.clone());
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(format!("Effort: how deeply {} thinks (higher = more careful, slower)", bot_name()));
-                if let Some(e) = pick_effort {
-                    let b = chat.brain_id().to_string();
-                    chat.effort.insert(b, e);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
-                let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Send (Enter)");
-                if s.clicked() {
-                    send = true;
-                }
-                send_resp = Some(s);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
+                    let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Send (Enter)");
+                    if s.clicked() {
+                        send = true;
+                    }
+                    send_resp = Some(s);
+                });
             });
         });
-    });
     let measured = composer.response.rect.height();
     if (measured - chat.composer_h).abs() > 0.5 {
         chat.composer_h = measured;
@@ -2341,11 +2321,7 @@ fn claude_login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(12.0);
         ui.label(RichText::new("Sign in to Claude").font(Tokens::semibold(16.0)).color(t.text));
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Works with your own Claude account (Claude Code).\nSign in once on this computer.")
-                .font(Tokens::ui(12.0))
-                .color(t.text_dim),
-        );
+        ui.label(RichText::new("Works with your own Claude account (Claude Code).\nSign in once on this computer.").font(Tokens::ui(12.0)).color(t.text_dim));
         ui.add_space(16.0);
         if chat.claude_wait {
             ui.horizontal(|ui| {
@@ -2430,10 +2406,8 @@ fn load_notes(chat: &mut Chat) {
     if chat.notes.is_some() {
         return;
     }
-    let notes: Vec<Release> = resource("release-notes.json")
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let notes: Vec<Release> =
+        resource("release-notes.json").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     chat.notes = Some(notes);
     let Some(dir) = adzim_dir() else { return };
     let f = dir.join("versions.json");
@@ -2486,171 +2460,66 @@ pub fn release_notes(app: &mut FilmcraftApp, ctx: &egui::Context) {
     let releases = chat.notes.clone().unwrap_or_default();
     let installed = chat.installed.clone();
     let this = chat.update.build.clone();
-    egui::Window::new("PremiereAI Release Notes").id(egui::Id::unique("adzim-notes-window")).open(&mut open).default_size(vec2(560.0, 520.0)).collapsible(false).show(ctx, |ui| {
-        if let Some(b) = &this {
-            ui.label(RichText::new(format!("You are running PremiereAI {}", b.label())).font(Tokens::semibold(12.5)).color(t.text));
-        } else {
-            ui.label(RichText::new("Development build").color(t.text_dim));
-        }
-        let total: usize = releases.iter().map(|r| r.notes.len()).sum();
-        ui.label(RichText::new(format!("{} builds · {total} changes since development began. Click a build to see its changes.", releases.len())).font(Tokens::ui(11.0)).color(t.text_dim));
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if releases.is_empty() {
-                ui.label(RichText::new("No release notes in this build.").color(t.text_dim));
+    egui::Window::new("PremiereAI Release Notes")
+        .id(egui::Id::unique("adzim-notes-window"))
+        .open(&mut open)
+        .default_size(vec2(560.0, 520.0))
+        .collapsible(false)
+        .show(ctx, |ui| {
+            if let Some(b) = &this {
+                ui.label(RichText::new(format!("You are running PremiereAI {}", b.label())).font(Tokens::semibold(12.5)).color(t.text));
+            } else {
+                ui.label(RichText::new("Development build").color(t.text_dim));
             }
-            for (k, r) in releases.iter().enumerate() {
-                let current = this.as_ref().is_some_and(|b| b.pai_version == r.version);
-                let ran = installed.iter().any(|i| r.notes.iter().any(|n| n.commit == i.commit));
-                let mut title = format!("PremiereAI {}   ·   {}   ·   {} change{}", r.version, nice_date(&r.date), r.notes.len(), if r.notes.len() == 1 { "" } else { "s" });
-                if current {
-                    title.push_str("   ·   this build");
-                } else if ran {
-                    title.push_str("   ·   installed here");
+            let total: usize = releases.iter().map(|r| r.notes.len()).sum();
+            ui.label(
+                RichText::new(format!("{} builds · {total} changes since development began. Click a build to see its changes.", releases.len()))
+                    .font(Tokens::ui(11.0))
+                    .color(t.text_dim),
+            );
+            ui.separator();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if releases.is_empty() {
+                    ui.label(RichText::new("No release notes in this build.").color(t.text_dim));
                 }
-                let head = RichText::new(title).font(Tokens::semibold(12.5)).color(if current { t.accent_hover } else { t.text });
-                egui::CollapsingHeader::new(head).id_salt(("release", &r.version)).default_open(k == 0).show(ui, |ui| {
-                    for n in &r.notes {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("•").color(t.accent_hover));
-                            ui.label(RichText::new(&n.subject).font(Tokens::ui(12.0)).color(t.text));
-                        });
-                        if !n.body.trim().is_empty() {
-                            ui.indent(("note-body", &n.commit), |ui| {
-                                ui.label(RichText::new(n.body.trim()).font(Tokens::ui(11.0)).color(t.text_dim));
-                            });
-                        }
-                        ui.add_space(3.0);
+                for (k, r) in releases.iter().enumerate() {
+                    let current = this.as_ref().is_some_and(|b| b.pai_version == r.version);
+                    let ran = installed.iter().any(|i| r.notes.iter().any(|n| n.commit == i.commit));
+                    let mut title = format!(
+                        "PremiereAI {}   ·   {}   ·   {} change{}",
+                        r.version,
+                        nice_date(&r.date),
+                        r.notes.len(),
+                        if r.notes.len() == 1 { "" } else { "s" }
+                    );
+                    if current {
+                        title.push_str("   ·   this build");
+                    } else if ran {
+                        title.push_str("   ·   installed here");
                     }
-                });
-                ui.add_space(2.0);
-            }
+                    let head = RichText::new(title).font(Tokens::semibold(12.5)).color(if current { t.accent_hover } else { t.text });
+                    egui::CollapsingHeader::new(head).id_salt(("release", &r.version)).default_open(k == 0).show(ui, |ui| {
+                        for n in &r.notes {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("•").color(t.accent_hover));
+                                ui.label(RichText::new(&n.subject).font(Tokens::ui(12.0)).color(t.text));
+                            });
+                            if !n.body.trim().is_empty() {
+                                ui.indent(("note-body", &n.commit), |ui| {
+                                    ui.label(RichText::new(n.body.trim()).font(Tokens::ui(11.0)).color(t.text_dim));
+                                });
+                            }
+                            ui.add_space(3.0);
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+            });
         });
-    });
     chat.notes_open = open;
 }
 
 /// "2026-12-04" -> "4 Dec 2026"
 fn nice_date(d: &str) -> String {
     chrono::NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d").map_or_else(|_| d.to_string(), |x| x.format("%-d %b %Y").to_string())
-}
-
-// ---- AiClient's "Update now" (Windows): the new installer is downloaded and checked here, the app closes (the editor
-// can still save), and once it is gone the installer runs by itself (/SILENT: a progress window, no questions). It
-// closes the other AiClient app if that is open, installs over this version and opens this app again (/RELAUNCH).
-
-/// An update being installed: how much of the installer is here, it is ready (the app now closes), or what went wrong.
-#[derive(Debug, Default)]
-pub struct Install {
-    pub pct: Option<f32>,
-    pub ready: bool,
-    pub error: String,
-}
-
-pub type InstallState = std::sync::Arc<std::sync::Mutex<Install>>;
-
-/// Starts "Update now": downloads `installer` (`size` bytes, `sha256` from latest.json) in the background, checks it,
-/// and leaves a hidden PowerShell waiting for this process to end, which then runs it and reopens `app`.
-pub fn start_install(installer: String, sha256: String, size: u64, version: String, app: String) -> InstallState {
-    let state: InstallState = std::sync::Arc::default();
-    let st = state.clone();
-    let fail = move |st: &InstallState, e: String| {
-        if let Ok(mut s) = st.lock() {
-            s.error = e;
-        }
-    };
-    let _ = std::thread::Builder::new().name("aiclient-install".into()).spawn(move || {
-        let safe = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect::<String>();
-        let dest = std::env::temp_dir().join(format!("AiClient-Setup-{}.exe", safe(&version)));
-        let _ = std::fs::remove_file(&dest);
-        let mut c = std::process::Command::new("curl");
-        c.args(["-fsSL", "--max-time", "1800", "-o"]).arg(&dest).arg(&installer).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        // curl, then the GitHub CLI (a private release repo); the % from the file's size as it grows
-        let run = |c: &mut std::process::Command| -> bool {
-            let Ok(mut child) = install_no_window(c).stdout(std::process::Stdio::null()).spawn() else { return false };
-            loop {
-                match child.try_wait() {
-                    Ok(Some(s)) => return s.success(),
-                    Ok(None) => {
-                        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                        if let Ok(mut s) = st.lock() {
-                            s.pct = (size > 0).then(|| (got as f32 / size as f32).min(1.0));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                    Err(_) => return false,
-                }
-            }
-        };
-        let ok = run(&mut c) || gh_command(&installer, Some(&dest)).is_some_and(|mut g| run(&mut g));
-        if !ok {
-            return fail(&st, "The download did not finish. Check the internet connection and try again.".into());
-        }
-        // the file is the one latest.json names (its SHA-256), not a broken or swapped download
-        let q = |s: &str| s.replace('\'', "''");
-        let path = dest.to_string_lossy().to_string();
-        if !sha256.is_empty() {
-            let mut h = std::process::Command::new("powershell.exe");
-            h.args(["-NoProfile", "-Command", &format!("(Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash", q(&path))]);
-            let got = install_no_window(&mut h).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            if !got.eq_ignore_ascii_case(sha256.trim()) {
-                let _ = std::fs::remove_file(&dest);
-                return fail(&st, "The downloaded update did not match its checksum, so it was not installed.".into());
-            }
-        }
-        let script = format!(
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2; Start-Process -FilePath '{}' -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/RELAUNCH=\"{}\"'",
-            std::process::id(),
-            q(&path),
-            q(&app).replace('"', "")
-        );
-        let mut w = std::process::Command::new("powershell.exe");
-        w.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match install_no_window(&mut w).spawn() {
-            Ok(_) => {
-                if let Ok(mut s) = st.lock() {
-                    s.pct = Some(1.0);
-                    s.ready = true;
-                }
-            }
-            Err(e) => fail(&st, format!("Could not start the installer: {e}")),
-        }
-    });
-    state
-}
-
-/// Hides the console window of a program started for the update (Windows).
-/// The same file through the GitHub CLI (its own sign-in) when plain curl can't reach it: the release repo is private.
-/// `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>` is read with `gh api` (to stdout);
-/// `github.com/<owner>/<repo>/releases/download/<tag>/<name>` is saved to `dest` with `gh release download`.
-fn gh_command(url: &str, dest: Option<&std::path::Path>) -> Option<std::process::Command> {
-    let gh = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\GitHub CLI\gh.exe").exists() { r"C:\Program Files\GitHub CLI\gh.exe" } else { "gh" };
-    let mut c = std::process::Command::new(gh);
-    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
-        let p: Vec<&str> = rest.splitn(4, '/').collect();
-        let [owner, repo, branch, path] = p[..] else { return None };
-        c.args(["api", &format!("repos/{owner}/{repo}/contents/{path}?ref={branch}"), "-H", "Accept: application/vnd.github.raw"]);
-    } else if let Some(rest) = url.strip_prefix("https://github.com/") {
-        let p: Vec<&str> = rest.split('/').collect();
-        let [owner, repo, "releases", "download", tag, name] = p[..] else { return None };
-        c.args(["release", "download", tag, "-R", &format!("{owner}/{repo}"), "-p", name, "--clobber", "-O"]).arg(dest?);
-    } else {
-        return None;
-    }
-    c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    Some(c)
-}
-
-fn install_no_window(c: &mut std::process::Command) -> &mut std::process::Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c
-}
-
-/// "Update now" is offered: Windows (the installer is a Windows program) and a latest.json that names the installer.
-pub fn can_install(installer: &str) -> bool {
-    cfg!(windows) && installer.starts_with("https://")
 }

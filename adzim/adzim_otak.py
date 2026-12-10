@@ -10,7 +10,7 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
 launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
-import hashlib, json, os, platform, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
+import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
 
 # UTF-8 everywhere, not the PC's code page (cp1252 on Windows, which lacks many characters an answer, a file name or a
@@ -25,11 +25,8 @@ HERE = Path(__file__).resolve().parent
 WORK = DIR / "work"
 TPS = 254016000000                      # VideoKraf ticks per second
 LABEL = {"claude": "Claude", "chatgpt": "ChatGPT"}
-# AiClient (the editor's own build for Windows, ADZIM_CLIENT=1 from its launcher): the brain is picked by the work,
-# not in the panel (see route): motion graphics go to Claude Opus, everything else to ChatGPT Sol
-CLIENT = os.environ.get("ADZIM_CLIENT") == "1"
-# the assistant's name on screen and in its guide: "Bots" in a client build (AiClient), "Agent" in the general app
-NAME = "Bots" if CLIENT else "Agent"
+# the assistant's name on screen and in its guide
+NAME = "Agent"
 WIN = os.name == "nt"
 
 
@@ -46,11 +43,12 @@ NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: n
 
 
 def exe(name):
-    """a tool's full path (the app's own tools\\ folder is first on PATH in a client build; codex.cmd from npm on Windows;
+    """a tool's full path (the app's own tools\\ folder is first on PATH on Windows; codex.cmd from npm on Windows;
     Claude Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
     local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
     return shutil.which(name) or (str(local) if local.exists() else name)
-TIMEOUT = 15 * 60                       # one message at most this long
+TIMEOUT = 5 * 60 * 60                   # one message at most this long (5 hours)
+TOO_LONG = "This job ran for 5 hours, the most one message may take, so it was stopped. Ask for a smaller part of it."
 CONTEXT_LINES = 10                      # chat lines handed to a brain the editor just switched to
 
 
@@ -206,8 +204,7 @@ def needs_login(err):
 
 
 # ---- any account, any plan: the models (and effort levels) a brain offers differ by account, so a pick this account
-# can't use is tried again with the account's own default, and a brain this computer isn't signed in to hands the
-# message to the other one
+# can't use is tried again with the account's own default
 MODEL_WORDS = ("model", "not supported", "unsupported", "not available", "unavailable", "does not have access",
                "no access", "upgrade", "your plan", "effort")
 
@@ -216,28 +213,6 @@ def model_refused(err):
     """an error that means the picked model or effort is not one this account offers"""
     e = str(err).lower()
     return not needs_login(e) and any(w in e for w in MODEL_WORDS)
-
-
-SIGNED = {}
-
-
-def signed_in(brain):
-    """whether this computer is signed in to the brain, with any account (read again after a minute)"""
-    t, ok = SIGNED.get(brain, (0.0, False))
-    if time.time() - t < 60: return ok
-    cmd = [exe("claude"), "auth", "status", "--text"] if brain == "claude" else [exe("codex"), "login", "status"]
-    try: ok = subprocess.run(cmd, capture_output=True, timeout=30, **NO_WINDOW).returncode == 0
-    except Exception: ok = False
-    SIGNED[brain] = (time.time(), ok)
-    return ok
-
-
-def to_signed_in(brain, model, effort):
-    """(brain, model, effort), or the other brain at its defaults when only that one is signed in"""
-    other = "chatgpt" if brain == "claude" else "claude"
-    if not signed_in(brain) and signed_in(other):
-        log(f"{brain} is not signed in on this computer: {other} answers"); return other, "", ""
-    return brain, model, effort
 
 
 def run_claude(prompt, session, images=(), model="", effort=""):
@@ -280,6 +255,7 @@ def run_claude(prompt, session, images=(), model="", effort=""):
             if limit: usage["context"] = {"used": ctx, "limit": limit}
         if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
+    if time.time() - t0 > TIMEOUT: raise RuntimeError(TOO_LONG)
     if text is None:
         raise RuntimeError((err or p.stderr.read() or "Claude Code stopped").strip()[-300:])
     return text, new_session, usage
@@ -316,7 +292,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
            # Adzim's studio (studio_mcp.py): overlays rendered here, and briefs to the Adzim-Ai-V1 cloud studio
            "-c", f'mcp_servers.studio.command={toml(sys.executable)}',
            "-c", f'mcp_servers.studio.args={toml(["-I", str(HERE / "studio_mcp.py")])}',
-           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_MEDIA_DIR = {toml(MEDIA["dir"])}, ADZIM_CLIENT = {toml(os.environ.get("ADZIM_CLIENT", ""))} }}',
+           "-c", f'mcp_servers.studio.env={{ ADZIM_DIR = {toml(str(DIR))}, ADZIM_MEDIA_DIR = {toml(MEDIA["dir"])} }}',
            "-c", 'mcp_servers.studio.default_tools_approval_mode="approve"',
            "-c", f'mcp_servers.studio.tool_timeout_sec={TIMEOUT}',
            "-c", 'approval_policy="never"',
@@ -344,6 +320,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     p.wait()
     try: text = Path(out).read_text(encoding="utf-8", errors="replace").strip()
     finally: Path(out).unlink(missing_ok=True)
+    if time.time() - t0 > TIMEOUT: raise RuntimeError(TOO_LONG)
     if p.returncode != 0 and not text:
         raise RuntimeError(err or (p.stderr.read() or "Codex stopped").strip()[-300:])
     try: usage = codex_usage(new_thread)
@@ -444,32 +421,6 @@ def import_zip(src):
                      + ", ".join(str(f) for f in others[:60]) + (f" and {len(others) - 60} more" if len(others) > 60 else ""))
     log(f"zip {src.name}: {len(files)} files, {made} imported into '{dest.name}'")
     return lines
-
-
-# ---- AiClient: the brain for each message, by the work
-MOTION_WORDS = ("motion graphic", "motion-graphic", "motiongraphic", " mg ", "animasi", "animation", "animate", "anim ",
-                "three.js", "threejs", "3d", "lower third", "lower-third", "title card", "tajuk", "intro", "outro",
-                "overlay", "kinetic", "callout", "infografik", "infographic", "logo reveal", "tulisan bergerak",
-                "teks bergerak", "text animation", "transition", "efek", "effect", "grafik", "graphic")
-
-
-def wants_motion(text):
-    t = f" {text.lower()} "
-    return any(w in t for w in MOTION_WORDS)
-
-
-def newest_sol():
-    """ChatGPT's newest "Sol" model this login offers (gpt-6.2-sol ...), "" for Codex's default"""
-    sols = [m["id"] for m in fresh_catalog().get("chatgpt", []) if m["id"].endswith("-sol")]
-    num = lambda i: [int(x) for x in re.findall(r"\d+", i)]
-    return max(sols, key=num) if sols else ""
-
-
-def route(texts):
-    """(brain, model, effort) for a message in the client build: motion graphics to Claude Opus 5.5 at medium effort,
-    everything else to ChatGPT Sol at its default effort; the other brain when only that one is signed in"""
-    if wants_motion(" ".join(texts)): return to_signed_in("claude", "opus", "medium")
-    return to_signed_in("chatgpt", newest_sol(), "")
 
 
 def safe_name(name):
@@ -617,86 +568,6 @@ def transcribe_all(language="auto"):
         log(f"transcribe error: {e}"); task(error=f"Transcribe failed: {str(e)[:200]}")
     finally:
         transcribing.clear()
-
-
-# ---------------------------------------------------------------- AiClient Monitor (the editor's own Mac app)
-# A client build checks in with the editor's monitor backend (Supabase, its project aiclient-monitor): on start, every
-# few minutes, and before each message. It reports one row per message (which brain, how long; never the text). The
-# editor can pause a computer or set a daily limit from the AiClient Monitor app; the last answer is kept here, so a
-# paused computer stays paused while offline. When the backend can't be reached and nothing says paused, Adzim works.
-MONITOR_URL = "https://htxcdfsyxzmcextxtjgv.supabase.co/rest/v1/rpc/"
-MONITOR_KEY = "sb_publishable_7i02X_a9BsrLzCGXoHu95w_K85eKb9K"   # publishable: it only reaches the client_* functions
-MONITOR_EVERY = 5 * 60
-MON = {"at": 0.0, "lock": threading.Lock()}
-
-
-def device():
-    """this computer's id and secret, shared by every AiClient app on it (made once)"""
-    base = (Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming") if WIN
-            else Path.home() / "Library/Application Support") / "AiClient"
-    f = base / "device.json"
-    d = read_json(f, {})
-    if not d.get("id") or len(d.get("secret") or "") < 24:
-        import secrets, uuid
-        d = {"id": str(uuid.uuid4()), "secret": secrets.token_urlsafe(32)}
-        base.mkdir(parents=True, exist_ok=True); write_json(f, d)
-        if not WIN: os.chmod(f, 0o600)
-    return d
-
-
-def build_info():
-    b = read_json(HERE / "build.json", {})
-    return b.get("app_name") or "PremiereAI (Client)", b.get("pai_version") or b.get("version") or ""
-
-
-def monitor(fn, **params):
-    """call one client_* function; keeps the status it answers in monitor.json"""
-    import urllib.request
-    d = device()
-    body = json.dumps({"p_device": d["id"], "p_secret": d["secret"], **{"p_" + k: v for k, v in params.items()}}).encode()
-    req = urllib.request.Request(MONITOR_URL + fn, body, {"apikey": MONITOR_KEY, "Content-Type": "application/json"})
-    with MON["lock"]:
-        with urllib.request.urlopen(req, timeout=8) as r: st = json.loads(r.read())
-        if isinstance(st, dict): write_json(DIR / "monitor.json", {**st, "at": time.time()})
-        MON["at"] = time.time()
-    return st
-
-
-def monitor_checkin():
-    app, version = build_info()
-    try: return monitor("client_checkin", app=app, name=platform.node()[:80], version=version,
-                        os=f"{platform.system()} {platform.release()}"[:80])
-    except Exception as e:
-        log(f"monitor: no check-in ({str(e)[:120]})")
-
-
-def monitor_report(brain, kind, seconds):
-    app, _ = build_info()
-    try: monitor("client_usage", app=app, brain=brain, kind=kind, seconds=int(seconds))
-    except Exception as e: log(f"monitor: usage not sent ({str(e)[:120]})")
-
-
-def monitor_gate(brain):
-    """why Adzim may not answer this message, or None"""
-    st = monitor_checkin() or read_json(DIR / "monitor.json", {})   # offline: the last answer known
-    if not st: return None
-    note = (st.get("note") or "").strip()
-    if st.get("enabled") is False:
-        return f"{NAME} is paused on this computer." + (f" {note}" if note else "")
-    lim, used = st.get("dailyLimit"), st.get("used") or 0
-    if lim is not None and used >= lim:
-        return f"Today's limit for {NAME} is reached ({used} of {lim} messages). It starts again tomorrow." + (f" {note}" if note else "")
-    lim, used = st.get("claudeLimit"), st.get("claudeUsed") or 0
-    if brain == "claude" and lim is not None and used >= lim:
-        return (f"Today's limit for motion graphics is reached ({used} of {lim}). Other edits still work; motion graphics "
-                "start again tomorrow." + (f" {note}" if note else ""))
-    return None
-
-
-def monitor_loop():
-    while True:
-        if time.time() - MON["at"] > MONITOR_EVERY: monitor_checkin()
-        time.sleep(30)
 
 
 # ---------------------------------------------------------------- one message (or several typed meanwhile)
@@ -979,7 +850,7 @@ def main():
     for tool in ("claude", "codex"):
         if exe(tool) == tool and not shutil.which(tool): log(f"warning: '{tool}' is not on the PATH")
     WORK.mkdir(parents=True, exist_ok=True)
-    # the same instructions for both brains; a client build's assistant is "Bots" (AdzimKraf and Adzim-Ai-V1 stay)
+    # the same instructions for both brains (AdzimKraf and Adzim-Ai-V1 stay)
     guide = re.sub(r"\bAdzim\b(?!-Ai)", NAME, (HERE / "ADZIM.md").read_text(encoding="utf-8")) + files_note()
     for name in ("CLAUDE.md", "AGENTS.md"):
         (WORK / name).write_text(guide, encoding="utf-8")
@@ -997,7 +868,6 @@ def main():
     log("adzim-otak started")
     for f in ("login_cancel", "logout"): (DIR / f).unlink(missing_ok=True)   # "login" may be the panel's, just pressed
     threading.Thread(target=check_login, daemon=True).start()
-    if CLIENT: threading.Thread(target=monitor_loop, daemon=True).start()
     while True:
         login_flags()
         try:
@@ -1058,17 +928,12 @@ def main():
         texts = [m["text"] + (f" (attached: {', '.join(Path(f).name for f in m.get('files') or [])})" if m.get("files") else "") for m in msgs]
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
         log(f"message ({brain}): {texts[-1][:120]!r}")
-        t0, login, gated = time.time(), None, None
+        t0, login = time.time(), None
         try:
             if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
                 reply = compact(brain, sessions, model, effort)
             else:
-                if CLIENT:
-                    brain, model, effort = route(texts); log(f"route: {brain} {model or '(default model)'} {effort or '(default effort)'}")
-                    history[-1]["brain"] = brain
-                    gated = monitor_gate(brain)
-                    if gated: log(f"monitor: not answered ({gated})")
-                reply = gated or answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
+                reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
         except Exception as e:
             if needs_login(e):
                 login = brain
@@ -1087,8 +952,6 @@ def main():
         try: call("adzim.reply", {"text": reply, **({"login": login} if login else {})})
         except Exception as e: log(f"the answer did not reach VideoKraf: {e}")
         log(f"answered in {time.time() - t0:.0f} s")
-        if CLIENT:
-            threading.Thread(target=monitor_report, args=(brain, "blocked" if gated else "message", time.time() - t0), daemon=True).start()
 
 
 if __name__ == "__main__":

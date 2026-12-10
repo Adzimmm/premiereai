@@ -1,4 +1,4 @@
-# AiClient's Windows launcher (PremiereAI (Client).exe): app-launcher.zsh's job on Windows. Std only, its own workspace.
+# PremiereAI's Windows launcher (PremiereAI.exe in AILauncher): app-launcher.zsh's job on Windows. Std only, its own workspace.
 #   cargo build --release --manifest-path adzim/launcher/Cargo.toml
 [package]
 name = "aiclient-launcher"

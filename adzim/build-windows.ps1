@@ -1,7 +1,7 @@
 #Requires -Version 7
 <#
 .SYNOPSIS
-  Build the editor's own Windows apps (not the AiClient client builds): PremiereAI (this repo), VectorAI
+  Build the editor's own Windows apps: PremiereAI (this repo), VectorAI
   (vektorkraf-adzim), WordAI (wordkraf-adzim) and EffectAI (effectkraf-adzim), each a folder and a zip to copy to a PC.
 
 .DESCRIPTION
@@ -43,7 +43,7 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Target = 'x86_64-pc-windows-msvc'
 $Out = Join-Path $Root 'dist\windows'
 $Suite = Join-Path $Out 'AILauncher'   # AILauncher.exe and the app folders
-$Cache = Join-Path $Root 'dist\aiclient\cache'   # shared with build-client.ps1: the tools are downloaded once
+$Cache = Join-Path $Root 'dist\aiclient\cache'   # the tools, downloaded once (the folder keeps its old name)
 $Tools = Join-Path $Cache 'tools'
 
 function Invoke-Native([string] $What, [scriptblock] $Block) {
@@ -142,7 +142,7 @@ function Write-Build([string] $Repo, [string] $Dir, [string] $Name, [int] $Port,
   $b = [ordered]@{
     version = $version; commit = $commit; branch = 'adzim'; repo = ''
     built = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    client = $false; app_name = $Name; port = $Port; engine = $Engine
+    app_name = $Name; port = $Port; engine = $Engine
   }
   [IO.File]::WriteAllText((Join-Path $Dir 'build.json'), ($b | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
 }
@@ -273,7 +273,7 @@ if ($Apps -contains 'EffectAI') {
   Save-Zip 'EffectAI'
 }
 
-# ---- AILauncher: one window that opens any of the apps beside it (apps\aiclient-hub, as for AiClient)
+# ---- AILauncher: one window that opens any of the apps beside it (apps\aiclient-hub)
 if (-not $SkipBuild) { Invoke-Build $Root 'AILauncher' @('-p', 'aiclient-hub') -NoLauncher }
 Copy-Item -LiteralPath (Join-Path $Root "target\$Target\release\aiclient-hub.exe") -Destination (Join-Path $Suite 'AILauncher.exe') -Force
 Copy-Licences $Root $Suite

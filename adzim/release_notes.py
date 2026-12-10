@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PremiereAI's release notes, shown in the header's "What's new": every commit since the fork began (newest first,
 first-parent only), one build version per day of development (1.0 the first day). Merges of upstream FilmCraft become
-one line. Prints the JSON. Used by make_app.sh (Mac) and build-client.ps1 (Windows).
+one line. Prints the JSON. Used by make_app.sh (Mac) and build-windows.ps1 (Windows).
 
   python3 adzim/release_notes.py > release-notes.json      (run in the repo)"""
 import json, subprocess, sys

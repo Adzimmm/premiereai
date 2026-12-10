@@ -7,13 +7,6 @@ RES="$CONTENTS/Resources/adzim"
 DIR="${ADZIM_DIR:-$HOME/Library/Application Support/VideoKraf/adzim}"
 PORT=${VIDEOKRAF_PORT:-9877}
 NAME="PremiereAI"
-# AiClient (make_app.sh --client fills CLIENT_NAME in): its own data folder and port, ChatGPT only
-CLIENT_NAME=""
-if [[ -n $CLIENT_NAME ]]; then
-  NAME=$CLIENT_NAME
-  export ADZIM_CLIENT=1 FILMCRAFT_DATA_DIR="$HOME/Library/Application Support/$CLIENT_NAME"
-  DIR="$FILMCRAFT_DATA_DIR/adzim"; PORT=${VIDEOKRAF_PORT:-9879}
-fi
 export ADZIM_DIR="$DIR"
 
 # Apps opened from Finder or Spotlight get a bare PATH: add the places claude, codex, uv and python3 live

@@ -1,13 +1,6 @@
-//! AiClient: the window clients open first. It lists the apps installed beside it (PremiereAI (Client), VectorAI
-//! (Client): every folder with an `adzim\build.json` that says `"client": true`), opens them through their own
-//! launchers, and checks the release repo's latest.json: when a newer AiClient is out, "Update now" downloads the
-//! installer, checks its SHA-256, closes this window and installs it (/SILENT), then opens AiClient again.
-//!
-//! Installed as `AiClient.exe` at the top of the install folder (adzim/build-client.ps1). `AICLIENT_ROOT` points it
-//! at another folder (to try it on a Mac).
-//!
-//! The editor's own apps use it too, as `AILauncher.exe` (adzim/build-windows.ps1): with no client app beside it, it lists
-//! the apps whose `build.json` says `"client": false` (PremiereAI, VectorAI, WordAI, EffectAI) and has no update check.
+//! AILauncher: one window that opens the editor's own apps installed beside it (PremiereAI, VectorAI, WordAI, EffectAI:
+//! every folder with an `adzim\build.json`), through their own launchers. Installed as `AILauncher.exe` at the top of
+//! the install folder (adzim/build-windows.ps1). `AICLIENT_ROOT` points it at another folder (to try it on a Mac).
 //!
 //! Every app on a computer shares that computer's Claude Code and ChatGPT (Codex) sign-ins, in the user's profile: the
 //! hub shows both, signs in to either (`claude auth login`, `codex login`, run here with no window: the tool opens its
@@ -42,9 +35,8 @@ const HEAD_L: Color32 = Color32::from_rgb(0x26, 0x21, 0x40);
 const HEAD_R: Color32 = Color32::from_rgb(0x3d, 0x20, 0x46);
 const HEAD_H: f32 = 112.0;
 const FOOT_H: f32 = 68.0;
-const CHECK_EVERY: f64 = 30.0 * 60.0;
 
-/// One app installed beside AiClient.
+/// One app installed beside AILauncher.
 struct App {
     name: String,
     dir: PathBuf,
@@ -52,30 +44,6 @@ struct App {
     color: Color32,
     /// Its own logo (`adzim\icon.png`), once loaded; without one, its first letter on `color`.
     icon: Option<egui::TextureHandle>,
-}
-
-/// What the release repo says.
-#[derive(Clone, Default)]
-struct Latest {
-    version: String,
-    notes: String,
-    installer: String,
-    sha256: String,
-    size: u64,
-    page: String,
-}
-
-enum Check {
-    Checking(Receiver<Result<Latest, String>>),
-    Done(Latest),
-    Failed(String),
-}
-
-#[derive(Default)]
-struct Install {
-    pct: Option<f32>,
-    ready: bool,
-    error: String,
 }
 
 /// One brain's sign-in on this computer.
@@ -199,24 +167,12 @@ const ACCOUNTS_EVERY: f64 = 2.0 * 60.0;
 struct Hub {
     root: PathBuf,
     apps: Vec<App>,
-    /// The editor's own apps (`"client": false`): no update check.
-    owner: bool,
-    update_url: String,
-    check: Option<Check>,
-    checked_at: f64,
-    install: Option<Arc<Mutex<Install>>>,
     accounts: Accounts,
     note: String,
 }
 
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
-/// "1.10" > "1.9": dotted numbers, part by part.
-fn newer(a: &str, b: &str) -> bool {
-    let parts = |v: &str| v.split('.').map(|p| p.trim().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    parts(a) > parts(b)
 }
 
 /// Console programs (curl, PowerShell) run without a window.
@@ -229,11 +185,9 @@ fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
     c.stdin(std::process::Stdio::null())
 }
 
-/// The apps beside the hub, PremiereAI first: the client apps, or with none, the editor's own (`owner` true).
-fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
-    let mut client = Vec::new();
-    let mut own = Vec::new();
-    let mut url = String::new();
+/// The apps beside the hub, PremiereAI first.
+fn find_apps(root: &Path) -> Vec<App> {
+    let mut apps = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let dir = entry.path();
         let Some(b) = std::fs::read_to_string(dir.join("adzim/build.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
@@ -242,10 +196,6 @@ fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
         let name = b["app_name"].as_str().unwrap_or_default().to_string();
         if name.is_empty() || (cfg!(windows) && !dir.join(format!("{name}.exe")).is_file()) {
             continue;
-        }
-        let is_client = b["client"] == true;
-        if is_client && url.is_empty() {
-            url = b["update_url"].as_str().unwrap_or_default().to_string();
         }
         let version = b["pai_version"].as_str().filter(|v| !v.is_empty()).or_else(|| b["version"].as_str()).unwrap_or("?").to_string();
         let color = if name.starts_with("Vector") {
@@ -257,12 +207,10 @@ fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
         } else {
             ACCENT
         };
-        if is_client { &mut client } else { &mut own }.push(App { name, dir, version, color, icon: None });
+        apps.push(App { name, dir, version, color, icon: None });
     }
-    let owner = client.is_empty() && !own.is_empty();
-    let mut apps = if owner { own } else { client };
     apps.sort_by_key(|a| (!a.name.starts_with("Premiere"), a.name.clone()));
-    (apps, url, owner)
+    apps
 }
 
 /// A tool the brains use: the apps' own `tools\` first, then Claude Code's installer's `~/.local/bin`, then the PATH
@@ -530,118 +478,6 @@ fn run_login(st: &Arc<Mutex<LoginState>>, brain: Brain, mut claude: PathBuf, cod
     (after, why)
 }
 
-fn fetch(url: &str) -> Result<Latest, String> {
-    if url.is_empty() {
-        return Err("No update address in this install".into());
-    }
-    let out = quiet(std::process::Command::new("curl").args(["-fsSL", "--max-time", "20", url]))
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .or_else(|| quiet(&mut gh_command(url, None)?).output().ok().filter(|o| o.status.success()));
-    let Some(out) = out else {
-        return Err("Can't reach the release repo. Check the internet connection, and that GitHub CLI is signed in (gh auth login).".into());
-    };
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "The release info is unreadable".to_string())?;
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Ok(Latest {
-        version: s("version"),
-        notes: s("notes"),
-        installer: s("installer"),
-        sha256: s("sha256"),
-        size: v["size"].as_u64().unwrap_or(0),
-        page: s("url"),
-    })
-}
-
-/// Downloads the installer, checks its SHA-256, and leaves a hidden PowerShell that waits for this window to close,
-/// then runs it silently; the installer opens AiClient again (/HUB).
-fn start_install(l: Latest) -> Arc<Mutex<Install>> {
-    let state = Arc::new(Mutex::new(Install::default()));
-    let st = state.clone();
-    let fail = |st: &Arc<Mutex<Install>>, e: String| {
-        if let Ok(mut s) = st.lock() {
-            s.error = e;
-        }
-    };
-    let _ = std::thread::Builder::new().name("aiclient-install".into()).spawn(move || {
-        let safe: String = l.version.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
-        let dest = std::env::temp_dir().join(format!("AiClient-Setup-{safe}.exe"));
-        let _ = std::fs::remove_file(&dest);
-        let mut c = std::process::Command::new("curl");
-        c.args(["-fsSL", "--max-time", "1800", "-o"]).arg(&dest).arg(&l.installer).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        // curl, then the GitHub CLI (a private release repo); the % from the file's size as it grows
-        let run = |c: &mut std::process::Command| -> bool {
-            let Ok(mut child) = quiet(c).stdout(std::process::Stdio::null()).spawn() else { return false };
-            loop {
-                match child.try_wait() {
-                    Ok(Some(s)) => return s.success(),
-                    Ok(None) => {
-                        let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                        if let Ok(mut s) = st.lock() {
-                            s.pct = (l.size > 0).then(|| (got as f32 / l.size as f32).min(1.0));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
-                    Err(_) => return false,
-                }
-            }
-        };
-        if !(run(&mut c) || gh_command(&l.installer, Some(&dest)).is_some_and(|mut g| run(&mut g))) {
-            return fail(&st, "The download did not finish. Check the internet connection and try again.".into());
-        }
-        let q = |s: &str| s.replace('\'', "''");
-        let path = dest.to_string_lossy().to_string();
-        if !l.sha256.is_empty() {
-            let mut h = std::process::Command::new("powershell.exe");
-            h.args(["-NoProfile", "-Command", &format!("(Get-FileHash -LiteralPath '{}' -Algorithm SHA256).Hash", q(&path))]);
-            let got = quiet(&mut h).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-            if !got.eq_ignore_ascii_case(l.sha256.trim()) {
-                let _ = std::fs::remove_file(&dest);
-                return fail(&st, "The download did not match its checksum, so it was not installed.".into());
-            }
-        }
-        let script = format!(
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; Start-Process -FilePath '{}' -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/HUB=1'",
-            std::process::id(),
-            q(&path)
-        );
-        let mut w = std::process::Command::new("powershell.exe");
-        w.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match quiet(&mut w).spawn() {
-            Ok(_) => {
-                if let Ok(mut s) = st.lock() {
-                    s.pct = Some(1.0);
-                    s.ready = true;
-                }
-            }
-            Err(e) => fail(&st, format!("Could not start the installer: {e}")),
-        }
-    });
-    state
-}
-
-/// The same file through the GitHub CLI (its own sign-in) when plain curl can't reach it: the release repo is private.
-/// `raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>` is read with `gh api` (to stdout);
-/// `github.com/<owner>/<repo>/releases/download/<tag>/<name>` is saved to `dest` with `gh release download`.
-fn gh_command(url: &str, dest: Option<&std::path::Path>) -> Option<std::process::Command> {
-    let gh = if cfg!(windows) && std::path::Path::new(r"C:\Program Files\GitHub CLI\gh.exe").exists() { r"C:\Program Files\GitHub CLI\gh.exe" } else { "gh" };
-    let mut c = std::process::Command::new(gh);
-    if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
-        let p: Vec<&str> = rest.splitn(4, '/').collect();
-        let [owner, repo, branch, path] = p[..] else { return None };
-        c.args(["api", &format!("repos/{owner}/{repo}/contents/{path}?ref={branch}"), "-H", "Accept: application/vnd.github.raw"]);
-    } else {
-        let rest = url.strip_prefix("https://github.com/")?;
-        let p: Vec<&str> = rest.split('/').collect();
-        let [owner, repo, "releases", "download", tag, name] = p[..] else { return None };
-        c.args(["release", "download", tag, "-R", &format!("{owner}/{repo}"), "-p", name, "--clobber", "-O"]).arg(dest?);
-    }
-    c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    Some(c)
-}
-
 fn open_url(url: &str) {
     let mut c = std::process::Command::new(if cfg!(windows) { "explorer.exe" } else { "open" });
     let _ = quiet(c.arg(url)).spawn();
@@ -653,7 +489,7 @@ impl Hub {
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
             .unwrap_or_default();
-        let (apps, update_url, owner) = find_apps(&root);
+        let apps = find_apps(&root);
         let accounts = Accounts {
             claude: SignIn::Checking,
             chatgpt: SignIn::Checking,
@@ -666,15 +502,11 @@ impl Hub {
             failed: None,
             who: Default::default(),
         };
-        let mut hub = Self { root, apps, owner, update_url, check: None, checked_at: 0.0, install: None, accounts, note: String::new() };
-        if !hub.owner {
-            hub.start_check();
-        }
-        hub
+        Self { root, apps, accounts, note: String::new() }
     }
 
     fn title(&self) -> &'static str {
-        if self.owner { "AILauncher" } else { "AiClient" }
+        "AILauncher"
     }
 
     /// Takes a finished check, sign-out or sign-in; checks again now and then (a sign-in made in an app shows here too).
@@ -743,24 +575,6 @@ impl Hub {
         } else {
             a.note = "Could not start the sign-out.".into();
         }
-    }
-
-    fn start_check(&mut self) {
-        let (tx, rx) = channel();
-        let url = self.update_url.clone();
-        if std::thread::Builder::new().name("aiclient-check".into()).spawn(move || drop(tx.send(fetch(&url)))).is_ok() {
-            self.check = Some(Check::Checking(rx));
-            self.checked_at = now();
-        }
-    }
-
-    /// The installed AiClient version: the oldest of its apps (one installer brings them all).
-    fn installed(&self) -> String {
-        self.apps
-            .iter()
-            .map(|a| a.version.clone())
-            .min_by(|a, b| if newer(a, b) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less })
-            .unwrap_or_default()
     }
 
     fn open(&mut self, i: usize) {
@@ -962,62 +776,10 @@ impl Hub {
         }
     }
 
-    fn update_rows(&self, ui: &mut egui::Ui, install_now: &mut Option<Latest>, check_again: &mut bool) {
-        let installed = self.installed();
-        if let Some(st) = &self.install {
-            let (pct, ready, error) = st.lock().map(|s| (s.pct, s.ready, s.error.clone())).unwrap_or((None, false, String::new()));
-            if !error.is_empty() {
-                row(ui, None, "The update did not finish", RichText::new(error).color(ERR), |_| {});
-            } else if ready {
-                row(ui, None, "Installing…", RichText::new("AiClient opens again when it's done.").color(DIM), |_| {});
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                let p = pct.unwrap_or(0.0);
-                row(ui, None, "Downloading the update…", RichText::new(format!("{:.0}%", p * 100.0)).color(DIM), |ui| {
-                    ui.add(egui::Spinner::new().size(16.0));
-                });
-                ui.add(egui::ProgressBar::new(p).fill(PURPLE).desired_height(6.0));
-                ui.add_space(14.0);
-            }
-            return;
-        }
-        match &self.check {
-            None | Some(Check::Checking(_)) => {
-                row(ui, None, "Checking for updates…", RichText::new(format!("Installed: version {installed}")).color(DIM), |ui| {
-                    ui.add(egui::Spinner::new().size(16.0));
-                });
-            }
-            Some(Check::Failed(e)) => {
-                row(ui, None, "Couldn't check for updates", RichText::new(e).color(DIM), |ui| *check_again = btn(ui, "Try again", false).clicked());
-            }
-            Some(Check::Done(l)) if newer(&l.version, &installed) => {
-                let desc = if l.notes.is_empty() { format!("You have version {installed}.") } else { l.notes.clone() };
-                row(ui, None, &format!("AiClient {} is available", l.version), RichText::new(desc).color(DIM), |ui| {
-                    if cfg!(windows) && l.installer.starts_with("https://") {
-                        if btn(ui, "Update now", true).clicked() {
-                            *install_now = Some(l.clone());
-                        }
-                    } else if btn(ui, "Download", true).clicked() {
-                        open_url(&l.page);
-                    }
-                });
-            }
-            Some(Check::Done(_)) => {
-                row(ui, None, "Up to date", RichText::new(format!("• Version {installed}")).color(GREEN), |ui| {
-                    *check_again = btn(ui, "Check again", false).clicked();
-                });
-            }
-        }
-    }
-
     fn apps_rows(&self, ui: &mut egui::Ui, open: &mut Option<usize>) {
         if self.apps.is_empty() {
             row(ui, None, "No apps found", RichText::new(format!("Nothing to open in {}", self.root.display())).color(DIM), |_| {});
         }
-        let latest = match &self.check {
-            Some(Check::Done(l)) => Some(l.version.clone()),
-            _ => None,
-        };
         for (i, a) in self.apps.iter().enumerate() {
             if i > 0 {
                 divider(ui);
@@ -1033,11 +795,7 @@ impl Hub {
                 }
             };
             let kind = app_kind(&a.name);
-            let desc = match &latest {
-                Some(v) if newer(v, &a.version) => RichText::new(format!("{kind} · version {} · {v} available", a.version)).color(ERR),
-                Some(_) => RichText::new(format!("{kind} · version {} · up to date", a.version)).color(GREEN),
-                None => RichText::new(format!("{kind} · version {}", a.version)).color(DIM),
-            };
+            let desc = RichText::new(format!("{kind} · version {}", a.version)).color(DIM);
             row(ui, Some(&paint), &a.name, desc, |ui| {
                 if btn_for(ui, "Open", true, &format!("Open {}", a.name)).clicked() {
                     *open = Some(i);
@@ -1124,19 +882,8 @@ impl Hub {
 
 impl eframe::App for Hub {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some(Check::Checking(rx)) = &self.check
-            && let Ok(r) = rx.try_recv()
-        {
-            self.check = Some(match r {
-                Ok(l) => Check::Done(l),
-                Err(e) => Check::Failed(e),
-            });
-        }
-        if !self.owner && !matches!(self.check, Some(Check::Checking(_))) && now() - self.checked_at > CHECK_EVERY {
-            self.start_check();
-        }
         self.poll_accounts();
-        let busy = self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) || self.accounts.rx.is_some() || self.accounts.login.is_some();
+        let busy = self.accounts.rx.is_some() || self.accounts.login.is_some();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if busy { 250 } else { 5000 }));
 
         let ctx = ui.ctx().clone();
@@ -1159,24 +906,16 @@ impl eframe::App for Hub {
         ui.scope_builder(egui::UiBuilder::new().max_rect(head.shrink2(vec2(24.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(58.0, 58.0), egui::Sense::hover());
             ui.painter().rect_filled(r, CornerRadius::same(15), ACCENT);
-            if self.owner {
-                robot(ui.painter(), r.center(), 24.0, ACCENT);
-            } else {
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(28.0), Color32::WHITE);
-            }
+            robot(ui.painter(), r.center(), 24.0, ACCENT);
             ui.add_space(8.0);
             // the name and the line under it, as tall as the logo and level with it (– and ✕ keep 76 px)
             ui.allocate_ui_with_layout(vec2(ui.available_width() - 76.0, 58.0), Layout::top_down(Align::Min), |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(self.title()).font(FontId::proportional(22.0)).strong().color(TEXT));
-                    let v = if self.owner { env!("CARGO_PKG_VERSION").to_string() } else { self.installed() };
-                    if !v.is_empty() {
-                        pill(ui, &format!("v{v}"));
-                    }
+                    pill(ui, concat!("v", env!("CARGO_PKG_VERSION")));
                 });
-                let sub =
-                    if self.owner { "Your apps in one place: open one, or sign in to Claude and ChatGPT." } else { "Your apps in one place, kept up to date." };
+                let sub = "Your apps in one place: open one, or sign in to Claude and ChatGPT.";
                 ui.label(RichText::new(sub).font(FontId::proportional(13.0)).color(DIM));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1191,16 +930,12 @@ impl eframe::App for Hub {
         });
 
         // ---- the cards
-        let (mut open, mut sign_out, mut install_now, mut check_again) = (None, false, None, false);
+        let (mut open, mut sign_out) = (None, false);
         let (mut want_sign_in, mut cancel_sign_in) = (None, false);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 18 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if !self.owner {
-                        section(ui, "Updates");
-                        card(ui, |ui| self.update_rows(ui, &mut install_now, &mut check_again));
-                    }
                     section(ui, "Apps");
                     card(ui, |ui| self.apps_rows(ui, &mut open));
                     if !self.note.is_empty() {
@@ -1218,13 +953,9 @@ impl eframe::App for Hub {
         // ---- footer
         let (mut open_folder, mut uninstall) = (false, false);
         ui.scope_builder(egui::UiBuilder::new().max_rect(foot.shrink2(vec2(24.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
-            if self.owner {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Developed by").font(FontId::proportional(13.0)).color(DIM));
-                ui.label(RichText::new("Adzim").font(FontId::proportional(13.0)).color(PURPLE_TEXT));
-            } else {
-                ui.label(RichText::new("Each app signs in to your own ChatGPT account.").font(FontId::proportional(12.0)).color(DIM));
-            }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new("Developed by").font(FontId::proportional(13.0)).color(DIM));
+            ui.label(RichText::new("Adzim").font(FontId::proportional(13.0)).color(PURPLE_TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if btn(ui, "Done", true).clicked() {
@@ -1255,12 +986,6 @@ impl eframe::App for Hub {
             }
         }
 
-        if let Some(l) = install_now {
-            self.install = Some(start_install(l));
-        }
-        if check_again {
-            self.start_check();
-        }
         if sign_out {
             self.sign_out();
         }
@@ -1284,11 +1009,7 @@ impl eframe::App for Hub {
 
 fn main() -> eframe::Result {
     let hub = Hub::new();
-    let icon = if hub.owner {
-        robot_icon(256)
-    } else {
-        eframe::icon_data::from_png_bytes(include_bytes!("../../../adzim/brand/premiereai-client-256.png")).unwrap_or_default()
-    };
+    let icon = robot_icon(256);
     let title = hub.title();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

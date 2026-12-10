@@ -1,6 +1,6 @@
-//! AiClient's launcher on Windows: what `adzim/app-launcher.zsh` does on the Mac.
+//! PremiereAI's launcher on Windows: what `adzim/app-launcher.zsh` does on the Mac.
 //!
-//! Installed as `<App>\PremiereAI (Client).exe` beside the engine (`filmcraft.exe`), `adzim\` (the brain, build.json)
+//! Installed as `<App>\PremiereAI.exe` beside the engine (`filmcraft.exe`), `adzim\` (the brain, build.json)
 //! and `tools\` (codex.exe, uv.exe, ffmpeg.exe). It:
 //! 1. reads `adzim\build.json`: `app_name`, `port`, `engine`;
 //! 2. keeps the data in `%APPDATA%\<app_name>` (projects' recovery, settings) and Adzim's in its `adzim\`;
@@ -65,11 +65,9 @@ fn main() {
     let exe = std::env::current_exe().expect("own path");
     let here = exe.parent().expect("own folder").to_path_buf();
     let build = std::fs::read_to_string(here.join("adzim/build.json")).unwrap_or_default();
-    let app = field(&build, "app_name").filter(|s| !s.is_empty()).unwrap_or_else(|| "PremiereAI (Client)".into());
+    let app = field(&build, "app_name").filter(|s| !s.is_empty()).unwrap_or_else(|| "PremiereAI".into());
     let port: u16 = field(&build, "port").and_then(|p| p.parse().ok()).unwrap_or(9879);
     let engine = here.join(field(&build, "engine").filter(|s| !s.is_empty()).unwrap_or_else(|| "filmcraft.exe".into()));
-    // a client build (AiClient) or the editor's own app on Windows (adzim/build-windows.ps1: "client": false)
-    let client = field(&build, "client").as_deref() != Some("false");
 
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| here.clone());
     let data = base.join(&app);
@@ -94,9 +92,6 @@ fn main() {
             .env("ADZIM_TOOLS", &tools)
             .env("FILMCRAFT_DATA_DIR", &data)
             .env("VIDEOKRAF_CLI", here.join("adzim/filmcraft-cli.exe"));
-        if client {
-            c.env("ADZIM_CLIENT", "1");
-        }
     };
 
     // a brain left from a crash: end it (its pid is kept beside the token)

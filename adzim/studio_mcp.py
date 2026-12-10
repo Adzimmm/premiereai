@@ -83,7 +83,7 @@ def task(label=None, pct=None, detail=None, done=""):
 
 def node_env():
     env = dict(os.environ)
-    extra = [os.environ["ADZIM_TOOLS"]] if os.environ.get("ADZIM_TOOLS") else []   # a client build's own tools\\
+    extra = [os.environ["ADZIM_TOOLS"]] if os.environ.get("ADZIM_TOOLS") else []   # the app's own tools\\ (Windows)
     if os.name != "nt": extra += [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
     return env
@@ -587,7 +587,7 @@ TOOLS = [
          "endSec": {"type": "number", "description": "source time of the clip's out point (default: the end)"}}}},
 ]
 CALLS = {"overlay_render": overlay_render, "set_media_folder": set_media_folder, "cloud_brief": cloud_brief, "cloud_status": cloud_status, "download_media": download_media, "keep_image": keep_image, "generate_image": generate_image, "cutout_matte": cutout_matte, "transcribe": transcribe}
-# a client build has no Adzim-Ai-V1 cloud studio (it is the editor's own); Windows has no Apple Vision for the cutout
+# Windows has no Apple Vision for the cutout
 HIDDEN = {"cutout_matte"} if os.name == "nt" else set()
 TOOLS = [t for t in TOOLS if t["name"] not in HIDDEN]
 CALLS = {k: v for k, v in CALLS.items() if k not in HIDDEN}
