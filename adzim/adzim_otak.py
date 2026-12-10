@@ -13,6 +13,13 @@ launcher), settings.json (the brain picked), sessions.json, history.json, work/ 
 import hashlib, json, os, platform, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
 
+# UTF-8 everywhere, not the PC's code page (cp1252 on Windows, which lacks many characters an answer, a file name or a
+# tool's output can hold): the log (this program's stdout), the files it keeps, and what it reads from each tool
+for _s in (sys.stdout, sys.stderr):
+    try: _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError): pass
+UTF8 = {"text": True, "encoding": "utf-8", "errors": "replace"}   # for subprocess: a tool's output as text
+
 DIR = Path(os.environ.get("ADZIM_DIR") or Path.home() / "Library/Application Support/VideoKraf/adzim")
 HERE = Path(__file__).resolve().parent
 WORK = DIR / "work"
@@ -51,12 +58,12 @@ def log(msg): print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
 def read_json(path, default):
-    try: return json.loads(Path(path).read_text())
+    try: return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError): return default
 
 
 def write_json(path, value):
-    tmp = Path(str(path) + ".tmp"); tmp.write_text(json.dumps(value, ensure_ascii=False)); tmp.replace(path)
+    tmp = Path(str(path) + ".tmp"); tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8"); tmp.replace(path)
 
 
 # ---------------------------------------------------------------- VideoKraf's control channel
@@ -117,7 +124,7 @@ def catalog():
     Codex's from `codex debug models` (what this login can use now; "ultra" left out: it hands work to helpers)"""
     cat = {"chatgpt": []} if not claude_open() else {"claude": [{"id": m, "label": l, "efforts": CLAUDE_EFFORTS} for m, l in CLAUDE_MODELS], "chatgpt": []}
     try:
-        r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, text=True, timeout=30, **NO_WINDOW)
+        r = subprocess.run([exe("codex"), "debug", "models"], capture_output=True, timeout=30, **UTF8, **NO_WINDOW)
         for m in json.loads(r.stdout or "{}").get("models", []):
             if m.get("visibility") != "list": continue
             eff = [x["effort"] for x in m.get("supported_reasoning_levels", []) if x.get("effort") != "ultra"]
@@ -198,18 +205,54 @@ def needs_login(err):
     return any(w in e for w in LOGIN_WORDS)
 
 
+# ---- any account, any plan: the models (and effort levels) a brain offers differ by account, so a pick this account
+# can't use is tried again with the account's own default, and a brain this computer isn't signed in to hands the
+# message to the other one
+MODEL_WORDS = ("model", "not supported", "unsupported", "not available", "unavailable", "does not have access",
+               "no access", "upgrade", "your plan", "effort")
+
+
+def model_refused(err):
+    """an error that means the picked model or effort is not one this account offers"""
+    e = str(err).lower()
+    return not needs_login(e) and any(w in e for w in MODEL_WORDS)
+
+
+SIGNED = {}
+
+
+def signed_in(brain):
+    """whether this computer is signed in to the brain, with any account (read again after a minute)"""
+    t, ok = SIGNED.get(brain, (0.0, False))
+    if time.time() - t < 60: return ok
+    cmd = [exe("claude"), "auth", "status", "--text"] if brain == "claude" else [exe("codex"), "login", "status"]
+    try: ok = subprocess.run(cmd, capture_output=True, timeout=30, **NO_WINDOW).returncode == 0
+    except Exception: ok = False
+    SIGNED[brain] = (time.time(), ok)
+    return ok
+
+
+def to_signed_in(brain, model, effort):
+    """(brain, model, effort), or the other brain at its defaults when only that one is signed in"""
+    other = "chatgpt" if brain == "claude" else "claude"
+    if not signed_in(brain) and signed_in(other):
+        log(f"{brain} is not signed in on this computer: {other} answers"); return other, "", ""
+    return brain, model, effort
+
+
 def run_claude(prompt, session, images=(), model="", effort=""):
     vk_cmd, vk_args = videokraf_server()
     mcp = {"mcpServers": {"videokraf": {"command": vk_cmd, "args": vk_args, "env": mcp_env()},
                           "studio": {"command": sys.executable, "args": ["-I", str(HERE / "studio_mcp.py")], "env": mcp_env()}}}
+    model = model or os.environ.get("ADZIM_CLAUDE_MODEL", "")   # none: the account's own default (each plan has its own)
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
-            "--model", model or os.environ.get("ADZIM_CLAUDE_MODEL", "opus"), *(["--effort", effort] if effort else []),
+            *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
             "--allowedTools", "mcp__videokraf,mcp__studio,Read,WebSearch,WebFetch", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
-    p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
+    p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
     err = ""
     text, new_session, t0, usage = None, session, time.time(), {}
     for line in p.stdout:
@@ -245,7 +288,7 @@ def codex_usage(thread):
     files = sorted((Path.home() / ".codex" / "sessions").glob(f"*/*/*/rollout-*{thread}.jsonl"), key=lambda f: f.stat().st_mtime)
     if not thread or not files: return {}
     last = None
-    for line in files[-1].read_text().splitlines():
+    for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
         try: m = json.loads(line)
         except ValueError: continue
         if (m.get("payload") or {}).get("type") == "token_count": last = m["payload"]
@@ -284,7 +327,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     pics = [a for i in images for a in ("-i", str(i))]
     base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
-    p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
+    p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
     new_thread, t0, err = thread, time.time(), ""
     for line in p.stdout:
         try: m = json.loads(line)
@@ -296,7 +339,7 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
         if m.get("type") in ("error", "turn.failed"): err = json.dumps(m, ensure_ascii=False)[:300]
         if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
-    try: text = Path(out).read_text().strip()
+    try: text = Path(out).read_text(encoding="utf-8", errors="replace").strip()
     finally: Path(out).unlink(missing_ok=True)
     if p.returncode != 0 and not text:
         raise RuntimeError(err or (p.stderr.read() or "Codex stopped").strip()[-300:])
@@ -318,7 +361,7 @@ def probe(path):
     """(seconds, "WxH" or "", audio channels) of a media file, from ffprobe"""
     try:
         r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height,channels", "-of", "json", str(path)],
-                           capture_output=True, text=True, timeout=30, **NO_WINDOW)
+                           capture_output=True, timeout=30, **UTF8, **NO_WINDOW)
         j = json.loads(r.stdout or "{}"); st = j.get("streams", [])
         v = next((x for x in st if x.get("codec_type") == "video"), {}); a = next((x for x in st if x.get("codec_type") == "audio"), {})
         return float(j.get("format", {}).get("duration") or 0), (f"{v['width']}x{v['height']}" if v.get("width") else ""), a.get("channels")
@@ -421,9 +464,9 @@ def newest_sol():
 
 def route(texts):
     """(brain, model, effort) for a message in the client build: motion graphics to Claude Opus 5.5 at medium effort,
-    everything else to ChatGPT Sol at its default effort"""
-    if wants_motion(" ".join(texts)): return "claude", "opus", "medium"
-    return "chatgpt", newest_sol(), ""
+    everything else to ChatGPT Sol at its default effort; the other brain when only that one is signed in"""
+    if wants_motion(" ".join(texts)): return to_signed_in("claude", "opus", "medium")
+    return to_signed_in("chatgpt", newest_sol(), "")
 
 
 def safe_name(name):
@@ -547,7 +590,7 @@ def transcribe_all(language="auto"):
             detail = f"{name} ({k + 1} of {len(clips)})"
             task(label="Transcribing", pct=base, detail=detail)
             w = subprocess.Popen([exe("uv"), "run", "-q", "--script", str(HERE / "whisper_worker.py"), path, language or "auto"],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **NO_WINDOW)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
             result, last = None, 0.0
             for line in w.stdout:
                 line = line.strip()
@@ -695,19 +738,18 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
                      "an 'original' path can be imported into the project when needed):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
     status(f"{NAME} is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
-    if brain == "chatgpt":
-        try:
-            text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
-        except RuntimeError as e:
-            if not model or "not supported" not in str(e): raise
-            log(f"chatgpt: {model} refused ({e}); again with the default model")
-            fresh_catalog(force=True)
-            try: call("adzim.settings", {"brain": "chatgpt", "model": ""})
-            except Exception: pass
-            model = ""
-            text, sessions["chatgpt"], usage = run_codex(prompt, sessions.get("chatgpt"), images, model, effort)
-    else:
-        text, sessions["claude"], usage = run_claude(prompt, sessions.get("claude"), images, model, effort)
+    run = run_codex if brain == "chatgpt" else run_claude
+    try:
+        text, sessions[brain], usage = run(prompt, sessions.get(brain), images, model, effort)
+    except RuntimeError as e:
+        # a model or effort this account's plan doesn't offer: once more with the account's own defaults
+        if not (model or effort) or not model_refused(e): raise
+        log(f"{brain}: {model or '(default model)'} {effort or ''} refused ({e}); again with this account's defaults")
+        if brain == "chatgpt": fresh_catalog(force=True)
+        try: call("adzim.settings", {"brain": brain, "model": "", "effort": ""})
+        except Exception: pass
+        model, effort = "", ""
+        text, sessions[brain], usage = run(prompt, sessions.get(brain), images, model, effort)
     if usage: publish_usage(brain, usage)
     # The fast way (as Aiman in VibeVideo): an answer of `fc:` lines is run here, one step at a time, so the editor
     # sees each change land; a step PremiereAI refuses goes back to the brain to fix (at most twice)

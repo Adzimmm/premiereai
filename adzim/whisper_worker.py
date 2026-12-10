@@ -1,7 +1,9 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mlx-whisper; sys_platform == 'darwin'", "faster-whisper; sys_platform != 'darwin'", "huggingface_hub"]
+# dependencies = ["mlx-whisper; sys_platform == 'darwin'", "faster-whisper; sys_platform != 'darwin'",
+#                 "av<19; sys_platform != 'darwin'", "huggingface_hub"]
 # ///
+# av<19: faster-whisper 1.2.1 opens the media with av.open(..., metadata_errors=...), which PyAV 19 no longer takes
 """One clip's transcript with Whisper, offline once the model is here: mlx-whisper on a Mac (Apple silicon),
 faster-whisper (CPU) on Windows.
   uv run -q --script adzim/whisper_worker.py <media file> [language]   (language: "ms", "en", ... or "auto")
@@ -48,7 +50,7 @@ def main():
                                condition_on_previous_text=False)
     words = [{"w": w["word"].strip(), "s": round(float(w["start"]), 3), "e": round(float(w["end"]), 3)}
              for seg in r.get("segments", []) for w in seg.get("words", []) if w.get("word", "").strip()]
-    say("RESULT " + json.dumps({"language": r.get("language"), "words": words}, ensure_ascii=False))
+    say("RESULT " + json.dumps({"language": r.get("language"), "words": words}))
 
 
 def faster(path, lang):
@@ -65,7 +67,8 @@ def faster(path, lang):
         if info.duration:
             f = round(min(seg.end / info.duration, 1.0), 3)
             if f - last >= 0.01: last = f; say(f"PCT {f}")
-    say("RESULT " + json.dumps({"language": info.language, "words": words}, ensure_ascii=False))
+    # ASCII JSON (\u escapes): any word survives a pipe in the PC's own code page (cp1252 on Windows)
+    say("RESULT " + json.dumps({"language": info.language, "words": words}))
 
 
 if __name__ == "__main__":

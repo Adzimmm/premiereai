@@ -10,7 +10,9 @@
 //! the apps whose `build.json` says `"client": false` (PremiereAI, VectorAI, WordAI) and has no update check.
 //!
 //! Every app on a computer shares that computer's Claude Code and ChatGPT (Codex) sign-ins, in the user's profile: the
-//! hub shows both and signs out of both at once (`claude auth logout`, `codex logout`), for every app.
+//! hub shows both, signs in to either (`claude auth login`, `codex login`, run here with no window: the tool opens its
+//! own sign-in page in the browser; Claude Code is installed first when the computer has none), and signs out of both at
+//! once (`claude auth logout`, `codex logout`), for every app.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
@@ -99,6 +101,65 @@ impl SignIn {
     }
 }
 
+/// The two brains every app uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brain {
+    Claude,
+    ChatGpt,
+}
+
+impl Brain {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::ChatGpt => "ChatGPT",
+        }
+    }
+}
+
+/// A sign-in under way, run here with no window (`claude auth login`, `codex login`): the tool opens its own sign-in
+/// page in the browser and waits for it; the sign-in lands in the user's profile, for every app on this computer.
+struct Login {
+    brain: Brain,
+    started: f64,
+    state: Arc<Mutex<LoginState>>,
+}
+
+#[derive(Default)]
+struct LoginState {
+    /// What the row says while it runs.
+    step: String,
+    /// The sign-in page the tool opened, for "Open page".
+    url: String,
+    /// The tool (or Claude Code's installer), so Cancel can end it.
+    child: Option<std::process::Child>,
+    cancelled: bool,
+    /// The end: the brain's sign-in after it, and why it did not finish ("" when it did, or was cancelled).
+    done: Option<(SignIn, String)>,
+}
+
+impl Login {
+    /// Ends the tool: Cancel (`cancelled`: nothing to report), or the time is up (reported as not finished).
+    fn stop(&self, cancelled: bool) {
+        if let Ok(mut s) = self.state.lock() {
+            s.cancelled |= cancelled;
+            if let Some(c) = s.child.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
+}
+
+impl Drop for Login {
+    /// A sign-in still waiting when the window closes is ended with it.
+    fn drop(&mut self) {
+        self.stop(true);
+    }
+}
+
+/// A sign-in is given up after this long.
+const LOGIN_MAX: f64 = 10.0 * 60.0;
+
 /// Claude's and ChatGPT's sign-ins, shared by every app on this computer.
 struct Accounts {
     claude: SignIn,
@@ -109,6 +170,26 @@ struct Accounts {
     confirm: bool,
     checked_at: f64,
     note: String,
+    /// A sign-in under way (one at a time).
+    login: Option<Login>,
+    /// Why the last sign-in did not finish, shown in that brain's row.
+    failed: Option<(Brain, String)>,
+}
+
+impl Accounts {
+    fn status(&self, b: Brain) -> SignIn {
+        match b {
+            Brain::Claude => self.claude,
+            Brain::ChatGpt => self.chatgpt,
+        }
+    }
+
+    fn set_status(&mut self, b: Brain, s: SignIn) {
+        match b {
+            Brain::Claude => self.claude = s,
+            Brain::ChatGpt => self.chatgpt = s,
+        }
+    }
 }
 
 const ACCOUNTS_EVERY: f64 = 2.0 * 60.0;
@@ -225,6 +306,157 @@ fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<(SignIn, SignIn
         })
         .ok()?;
     Some(rx)
+}
+
+/// Starts a sign-in in a thread.
+fn start_login(apps: &[App], brain: Brain) -> Login {
+    let state = Arc::new(Mutex::new(LoginState { step: "Starting…".into(), ..LoginState::default() }));
+    let st = state.clone();
+    let (claude, codex) = (tool_path(apps, "claude"), tool_path(apps, "codex"));
+    let spawned = std::thread::Builder::new().name("hub-login".into()).spawn(move || {
+        let (status, why) = run_login(&st, brain, claude, &codex);
+        if let Ok(mut s) = st.lock() {
+            s.child = None;
+            let why = if s.cancelled { String::new() } else { why };
+            s.done = Some((status, why));
+        }
+    });
+    if spawned.is_err()
+        && let Ok(mut s) = state.lock()
+    {
+        s.done = Some((SignIn::Unknown, "Could not start the sign-in.".into()));
+    }
+    Login { brain, started: now(), state }
+}
+
+/// Whether a tool runs at all on this computer.
+fn runs(exe: &Path) -> bool {
+    let mut c = std::process::Command::new(exe);
+    quiet(c.arg("--version")).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok()
+}
+
+/// The first https address in a line of a tool's output: its sign-in page.
+fn page_url(line: &str) -> Option<&str> {
+    let i = line.find("https://")?;
+    let url = line[i..].split_whitespace().next()?;
+    Some(url.trim_end_matches(['.', ',', ')', '"', '\'']))
+}
+
+/// Waits for the tool in `st` to end, at most `max`, then ends it.
+fn wait_child(st: &Arc<Mutex<LoginState>>, max: std::time::Duration) {
+    let until = std::time::Instant::now() + max;
+    loop {
+        let ended = match st.lock() {
+            Ok(mut s) => match s.child.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(None) if std::time::Instant::now() < until => false,
+                    Ok(None) => {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                        true
+                    }
+                    _ => true,
+                },
+                None => true,
+            },
+            Err(_) => true,
+        };
+        if ended {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// One sign-in, start to end: (the brain's sign-in after it, why it did not finish). Claude Code is installed first
+/// when this computer has none, with Anthropic's own installer (into ~/.local/bin), as the apps' Agent panel does.
+fn run_login(st: &Arc<Mutex<LoginState>>, brain: Brain, mut claude: PathBuf, codex: &Path) -> (SignIn, String) {
+    let step = |t: &str| {
+        if let Ok(mut s) = st.lock() {
+            s.step = t.to_string();
+        }
+    };
+    let cancelled = || st.lock().map(|s| s.cancelled).unwrap_or(true);
+    if brain == Brain::Claude && !runs(&claude) {
+        step("Installing Claude Code (the first time only, about a minute)…");
+        let mut c = if cfg!(windows) {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://claude.ai/install.ps1 | iex"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("bash");
+            c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
+            c
+        };
+        match quiet(&mut c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            Ok(child) => {
+                if let Ok(mut s) = st.lock() {
+                    s.child = Some(child);
+                }
+                wait_child(st, std::time::Duration::from_secs(600));
+            }
+            Err(e) => return (SignIn::Missing, format!("Could not start Claude Code's installer: {e}")),
+        }
+        claude = tool_path(&[], "claude");
+        if cancelled() {
+            return (SignIn::Missing, String::new());
+        }
+        if !runs(&claude) {
+            return (SignIn::Missing, "Claude Code could not be installed. Check the internet connection, then try again.".into());
+        }
+    }
+    let (exe, args, status): (&Path, &[&str], &[&str]) = match brain {
+        Brain::Claude => (&claude, &["auth", "login", "--claudeai"], &["auth", "status", "--text"]),
+        Brain::ChatGpt => (codex, &["login"], &["login", "status"]),
+    };
+    step("Opening the sign-in page in your browser…");
+    // the tool's output and errors in one pipe: each tool prints its page's address on one or the other
+    let Ok((reader, writer)) = std::io::pipe() else { return (SignIn::Out, "Could not start the sign-in.".into()) };
+    let Ok(writer2) = writer.try_clone() else { return (SignIn::Out, "Could not start the sign-in.".into()) };
+    let mut c = std::process::Command::new(exe);
+    quiet(c.args(args)).stdout(writer).stderr(writer2);
+    if brain == Brain::Claude {
+        // Claude Code waits on its input for a pasted code when the browser can't reach it: kept open (and empty)
+        c.stdin(std::process::Stdio::piped());
+    }
+    let child = match c.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let tool = if brain == Brain::Claude { "Claude Code" } else { "Codex (the ChatGPT helper)" };
+            return (SignIn::Missing, format!("{tool} is not on this computer."));
+        }
+        Err(e) => return (SignIn::Unknown, format!("Could not start the sign-in: {e}")),
+    };
+    // the pipe's ends this side holds: closed, so reading ends when the tool does
+    drop(c);
+    if let Ok(mut s) = st.lock() {
+        s.child = Some(child);
+        s.step = "Finish signing in in your browser.".into();
+    }
+    let mut out = std::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if !matches!(std::io::BufRead::read_until(&mut out, b'\n', &mut line), Ok(n) if n > 0) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(url) = page_url(&text)
+            && let Ok(mut s) = st.lock()
+            && s.url.is_empty()
+        {
+            s.url = url.to_string();
+        }
+        let low = text.to_lowercase();
+        if low.contains("login successful") || low.contains("successfully logged in") {
+            break;
+        }
+    }
+    // the tool ends by itself after a sign-in (Claude Code may still wait on its input: 5 s, then it is ended)
+    wait_child(st, std::time::Duration::from_secs(5));
+    let after = sign_in(exe, status);
+    let why = if after == SignIn::In { String::new() } else { "The sign-in was not finished. Try again.".into() };
+    (after, why)
 }
 
 fn fetch(url: &str) -> Result<Latest, String> {
@@ -359,6 +591,8 @@ impl Hub {
             confirm: false,
             checked_at: now(),
             note: String::new(),
+            login: None,
+            failed: None,
         };
         let mut hub = Self { root, apps, owner, update_url, check: None, checked_at: 0.0, install: None, accounts, note: String::new() };
         if !hub.owner {
@@ -371,9 +605,23 @@ impl Hub {
         if self.owner { "AILauncher" } else { "AiClient" }
     }
 
-    /// Takes a finished check or sign-out; checks again now and then (a sign-in made in an app shows here too).
+    /// Takes a finished check, sign-out or sign-in; checks again now and then (a sign-in made in an app shows here too).
     fn poll_accounts(&mut self) {
         let a = &mut self.accounts;
+        let ended = a.login.as_ref().and_then(|l| l.state.lock().ok().and_then(|mut s| s.done.take()).map(|d| (l.brain, d)));
+        if let Some((brain, (status, why))) = ended {
+            a.login = None;
+            a.set_status(brain, status);
+            a.note = if status == SignIn::In { format!("Signed in to {} for every app on this computer.", brain.name()) } else { String::new() };
+            a.failed = (!why.is_empty()).then_some((brain, why));
+            // both again, fresh (a check started before the sign-in ended would show it signed out)
+            a.rx = accounts_job(&self.apps, false);
+            a.checked_at = now();
+        } else if let Some(l) = &a.login
+            && now() - l.started > LOGIN_MAX
+        {
+            l.stop(false);
+        }
         if let Some(rx) = &a.rx
             && let Ok((c, g)) = rx.try_recv()
         {
@@ -391,16 +639,28 @@ impl Hub {
                 };
             }
         }
-        if a.rx.is_none() && now() - a.checked_at > ACCOUNTS_EVERY {
+        if a.rx.is_none() && a.login.is_none() && now() - a.checked_at > ACCOUNTS_EVERY {
             a.rx = accounts_job(&self.apps, false);
             a.checked_at = now();
         }
+    }
+
+    fn sign_in_to(&mut self, brain: Brain) {
+        let a = &mut self.accounts;
+        if a.login.is_some() || a.signing_out {
+            return;
+        }
+        a.confirm = false;
+        a.note.clear();
+        a.failed = None;
+        a.login = Some(start_login(&self.apps, brain));
     }
 
     fn sign_out(&mut self) {
         let a = &mut self.accounts;
         a.confirm = false;
         a.note.clear();
+        a.failed = None;
         a.rx = accounts_job(&self.apps, true);
         a.signing_out = a.rx.is_some();
         if a.signing_out {
@@ -490,6 +750,13 @@ fn btn(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
             .corner_radius(CornerRadius::same(8))
             .min_size(vec2(80.0, 34.0)),
     )
+}
+
+/// A button whose name for screen readers says what it acts on ("Open" → "Open WordAI"): the rows repeat their labels.
+fn btn_for(ui: &mut egui::Ui, text: &str, primary: bool, name: &str) -> egui::Response {
+    let resp = btn(ui, text, primary);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    resp
 }
 
 /// A button drawn as text only.
@@ -696,23 +963,53 @@ impl Hub {
                 None => RichText::new(format!("{kind} · version {}", a.version)).color(DIM),
             };
             row(ui, Some(&paint), &a.name, desc, |ui| {
-                if btn(ui, "Open", true).clicked() {
+                if btn_for(ui, "Open", true, &format!("Open {}", a.name)).clicked() {
                     *open = Some(i);
                 }
             });
         }
     }
 
-    fn accounts_rows(&mut self, ui: &mut egui::Ui, sign_out: &mut bool) {
+    /// Claude's and ChatGPT's rows (each signs in on its own), then "Sign out of both".
+    fn accounts_rows(&mut self, ui: &mut egui::Ui, sign_out: &mut bool, want_sign_in: &mut Option<Brain>, cancel_sign_in: &mut bool) {
         let a = &mut self.accounts;
-        for (i, (name, s)) in [("Claude", a.claude), ("ChatGPT", a.chatgpt)].into_iter().enumerate() {
+        let idle = a.login.is_none() && !a.signing_out;
+        for (i, b) in [Brain::Claude, Brain::ChatGpt].into_iter().enumerate() {
             if i > 0 {
                 divider(ui);
             }
+            let s = a.status(b);
+            if let Some(l) = a.login.as_ref().filter(|l| l.brain == b) {
+                // signing in: what is happening, the page again, and Cancel
+                let (step, url) = l.state.lock().map(|s| (s.step.clone(), s.url.clone())).unwrap_or_default();
+                row(ui, None, b.name(), RichText::new(step).color(DIM), |ui| {
+                    if btn_for(ui, "Cancel", false, &format!("Cancel signing in to {}", b.name())).clicked() {
+                        *cancel_sign_in = true;
+                    }
+                    if !url.is_empty()
+                        && btn_for(ui, "Open page", false, &format!("Open page to sign in to {}", b.name()))
+                            .on_hover_text("Open the sign-in page in your browser again")
+                            .clicked()
+                    {
+                        open_url(&url);
+                    }
+                    ui.add(egui::Spinner::new().size(14.0));
+                });
+                continue;
+            }
             let (text, color) = s.label();
-            row(ui, None, name, RichText::new(format!("• {text}")).color(color), |ui| {
+            let desc = match &a.failed {
+                Some((f, why)) if *f == b && s != SignIn::In => RichText::new(why.as_str()).color(ERR),
+                _ if b == Brain::Claude && s == SignIn::Missing => RichText::new(format!("• {text}: Sign in installs Claude Code")).color(color),
+                _ => RichText::new(format!("• {text}")).color(color),
+            };
+            // Claude Code comes with its first sign-in; Codex is in the apps' tools
+            let can_sign_in = s == SignIn::Out || (b == Brain::Claude && s == SignIn::Missing);
+            row(ui, None, b.name(), desc, |ui| {
                 if s == SignIn::Checking {
                     ui.add(egui::Spinner::new().size(14.0));
+                } else if idle && can_sign_in && btn_for(ui, "Sign in", true, &format!("Sign in to {}", b.name())).clicked() {
+                    *want_sign_in = Some(b);
                 }
             });
         }
@@ -738,7 +1035,7 @@ impl Hub {
             row(ui, None, "Sign out of both", RichText::new(desc).color(DIM), |ui| {
                 if a.signing_out {
                     ui.add(egui::Spinner::new().size(14.0));
-                } else if any_in && btn(ui, "Sign out…", false).clicked() {
+                } else if any_in && idle && btn(ui, "Sign out…", false).clicked() {
                     a.confirm = true;
                 }
             });
@@ -760,7 +1057,7 @@ impl eframe::App for Hub {
             self.start_check();
         }
         self.poll_accounts();
-        let busy = self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) || self.accounts.rx.is_some();
+        let busy = self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) || self.accounts.rx.is_some() || self.accounts.login.is_some();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if busy { 250 } else { 5000 }));
 
         let ctx = ui.ctx().clone();
@@ -799,11 +1096,8 @@ impl eframe::App for Hub {
                         pill(ui, &format!("v{v}"));
                     }
                 });
-                let sub = if self.owner {
-                    "Your apps in one place: open one, or sign out of Claude and ChatGPT."
-                } else {
-                    "Your apps in one place, kept up to date."
-                };
+                let sub =
+                    if self.owner { "Your apps in one place: open one, or sign in to Claude and ChatGPT." } else { "Your apps in one place, kept up to date." };
                 ui.label(RichText::new(sub).font(FontId::proportional(13.0)).color(DIM));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -819,6 +1113,7 @@ impl eframe::App for Hub {
 
         // ---- the cards
         let (mut open, mut sign_out, mut install_now, mut check_again) = (None, false, None, false);
+        let (mut want_sign_in, mut cancel_sign_in) = (None, false);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 18 }).show(ui, |ui| {
@@ -833,7 +1128,7 @@ impl eframe::App for Hub {
                         note(ui, &self.note);
                     }
                     section(ui, "Claude and ChatGPT");
-                    card(ui, |ui| self.accounts_rows(ui, &mut sign_out));
+                    card(ui, |ui| self.accounts_rows(ui, &mut sign_out, &mut want_sign_in, &mut cancel_sign_in));
                     if !self.accounts.note.is_empty() {
                         note(ui, &self.accounts.note);
                     }
@@ -889,6 +1184,12 @@ impl eframe::App for Hub {
         }
         if sign_out {
             self.sign_out();
+        }
+        if let Some(b) = want_sign_in {
+            self.sign_in_to(b);
+        }
+        if cancel_sign_in && let Some(l) = &self.accounts.login {
+            l.stop(true);
         }
         if let Some(i) = open {
             self.open(i);

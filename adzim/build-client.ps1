@@ -89,17 +89,38 @@ function Expand-Exe([string] $Zip, [string] $Exe, [string] $Into) {
   if (-not $found) { throw "$Exe not found in $Zip" }
   Copy-Item -LiteralPath $found.FullName -Destination (Join-Path $Into $Exe)
 }
+# Codex from its full Windows package (codex-package-*.tar.gz), not codex.exe alone: codex.exe runs every MCP tool call
+# through codex-code-mode-host.exe, which it looks for beside itself; without it each call fails ("host executable was
+# not found") and the ChatGPT brain can do nothing in the app. The sandbox helpers and rg.exe go with it. The release
+# tag is in the cached file's name, so a new Codex is fetched when one comes out.
+function Save-Codex {
+  $headers = @{ 'User-Agent' = 'aiclient-build' }
+  if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+  $rel = Invoke-RestMethod 'https://api.github.com/repos/openai/codex/releases/latest' -Headers $headers
+  $asset = $rel.assets | Where-Object { $_.name -eq 'codex-package-x86_64-pc-windows-msvc.tar.gz' } | Select-Object -First 1
+  if (-not $asset) { throw "no Codex package for Windows in openai/codex $($rel.tag_name)" }
+  $tgz = Join-Path $Cache "$($rel.tag_name)-$($asset.name)"
+  if (-not (Test-Path -LiteralPath $tgz)) {
+    Write-Host "==> download $($asset.name) (openai/codex $($rel.tag_name))"
+    Invoke-WebRequest $asset.browser_download_url -OutFile "$tgz.part" -Headers $headers
+    Move-Item -LiteralPath "$tgz.part" -Destination $tgz
+  }
+  $pkg = Join-Path $Cache 'codex-package'
+  if (Test-Path -LiteralPath $pkg) { Remove-Item -LiteralPath $pkg -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+  Invoke-Native 'unpack Codex' { & (Join-Path $env:WINDIR 'System32\tar.exe') -xzf $tgz -C $pkg }
+  foreach ($f in 'bin\codex.exe', 'bin\codex-code-mode-host.exe', 'codex-resources\codex-command-runner.exe',
+                 'codex-resources\codex-windows-sandbox-setup.exe', 'codex-path\rg.exe') {
+    $src = Join-Path $pkg $f
+    if (-not (Test-Path -LiteralPath $src)) { throw "the Codex package $($rel.tag_name) has no $f" }
+    Copy-Item -LiteralPath $src -Destination $Tools -Force
+  }
+}
 $Tools = Join-Path $Cache 'tools'
-if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex.exe'))) {
+if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex-code-mode-host.exe'))) {
   New-Item -ItemType Directory -Force -Path $Cache, $Tools | Out-Null
   Expand-Exe (Get-ReleaseAsset 'astral-sh/uv' '^uv-x86_64-pc-windows-msvc\.zip$' $Cache) 'uv.exe' $Tools
-  # Codex's Windows build: a zip (or a bare exe) named codex-x86_64-pc-windows-msvc*
-  $cx = Get-ReleaseAsset 'openai/codex' '^codex-x86_64-pc-windows-msvc(\.exe)?(\.zip)?$' $Cache
-  if ($cx -like '*.zip') {
-    $tmp = Join-Path $Cache 'codex'; if (-not (Test-Path $tmp)) { Expand-Archive -LiteralPath $cx -DestinationPath $tmp }
-    $exe = Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter '*.exe' | Where-Object { $_.Name -like 'codex*' } | Select-Object -First 1
-    Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $Tools 'codex.exe')
-  } else { Copy-Item -LiteralPath $cx -Destination (Join-Path $Tools 'codex.exe') }
+  Save-Codex
   # FFmpeg: the LGPL build (no GPL parts), fine to hand out with its licence
   $ff = Get-ReleaseAsset 'BtbN/FFmpeg-Builds' '^ffmpeg-master-latest-win64-lgpl\.zip$' $Cache
   Expand-Exe $ff 'ffmpeg.exe' $Tools
@@ -171,9 +192,11 @@ $icons = ($apps | ForEach-Object {
 $hubIco = if (Test-Path -LiteralPath (Join-Path $Stage "$Name\adzim\app.ico")) { "; IconFilename: ""{app}\$Name\adzim\app.ico""" } else { '' }
 $icons = "Name: ""{autoprograms}\AiClient""; Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""$hubIco`r`n" +
   "Name: ""{autodesktop}\AiClient""; Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""$hubIco; Tasks: desktopicon`r`n" + $icons
-# the last page opens AiClient (ticked); an update from AiClient's own window opens it again (/HUB=1)
-$runs = "Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""; Description: ""Open AiClient""; Flags: nowait postinstall skipifsilent`r`n" +
-  "Filename: ""{app}\AiClient.exe""; WorkingDir: ""{app}""; Flags: nowait; Check: Hub"
+# the last page opens AiClient (ticked); an update from AiClient's own window opens it again (/HUB=1). Each through
+# Explorer, not started by Setup itself: what Setup starts keeps Setup's RedirectionGuard (on Windows 11, despite Inno's
+# help), and an app opened under it can't start its assistant (uv can't follow its own Python link: os error 448)
+$runs = "Filename: ""{win}\explorer.exe""; Parameters: """"""{app}\AiClient.exe""""""; Description: ""Open AiClient""; Flags: nowait postinstall skipifsilent`r`n" +
+  "Filename: ""{win}\explorer.exe""; Parameters: """"""{app}\AiClient.exe""""""; Flags: nowait; Check: Hub"
 $iss = @"
 [Setup]
 AppId={{6E3B1C7A-5A41-4E0B-9C1E-AD21A1C1E0A1}
@@ -210,7 +233,7 @@ Type: dirifempty; Name: "{autoprograms}\AiClient"
 $icons
 
 [Run]
-Filename: "{app}\{param:relaunch}\{param:relaunch}.exe"; WorkingDir: "{app}\{param:relaunch}"; Flags: nowait; Check: Relaunch
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{param:relaunch}\{param:relaunch}.exe"""; Flags: nowait; Check: Relaunch
 $runs
 
 [Code]

@@ -1,6 +1,6 @@
 [package]
 name = "aiclient-hub"
-description = "AiClient and AILauncher: opens the apps beside it (PremiereAI, VectorAI, WordAI), signs out of Claude and ChatGPT, and keeps client builds up to date (Windows)"
+description = "AiClient and AILauncher: opens the apps beside it (PremiereAI, VectorAI, WordAI), signs in to and out of Claude and ChatGPT, and keeps client builds up to date (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 egui = { workspace = true }
-eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+# accesskit: its buttons and rows reach screen readers (and UI automation), as in the editor
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 serde_json = { workspace = true }
 
 # The exe's icon (build.rs); only needed when building on Windows.

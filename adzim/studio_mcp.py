@@ -21,6 +21,8 @@ Only these tools: no shell. Progress shows in Adzim's menu in VideoKraf (adzim.t
 import datetime, glob, json, os, re, shutil, socket, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
+UTF8 = {"text": True, "encoding": "utf-8", "errors": "replace"}   # a tool's output as text, whatever the PC's code page
+
 HERE = Path(__file__).resolve().parent
 DIR = Path(os.environ.get("ADZIM_DIR", Path.home() / "Library/Application Support/VideoKraf/adzim"))
 WORK = DIR / "work"
@@ -101,7 +103,7 @@ def ensure_workspace():
         task("Setting up the studio", None, "Installing three.js and its renderer (first time only)")
         # its own npm cache: the user's ~/.npm may hold root-owned files from old npm versions
         r = subprocess.run(["npm", "install", "--no-audit", "--no-fund", "--loglevel=error", "--cache", str(DIR / "npm-cache")],
-                           cwd=THREE, env=node_env(), capture_output=True, text=True, timeout=1800, shell=os.name == "nt")
+                           cwd=THREE, env=node_env(), capture_output=True, timeout=1800, shell=os.name == "nt", **UTF8)
         if r.returncode: raise RuntimeError("npm install failed: " + (r.stderr or r.stdout)[-800:])
     old = DIR / "overlay"   # the Remotion studio from before: not used any more
     if old.is_dir(): shutil.rmtree(old, ignore_errors=True)
@@ -202,17 +204,17 @@ def drive_root():
 
 
 def jobs():
-    try: return json.loads(JOBS.read_text())
+    try: return json.loads(JOBS.read_text(encoding="utf-8"))
     except Exception: return {}
 
 
 def save_jobs(j):
-    JOBS.write_text(json.dumps(j, indent=1, ensure_ascii=False))
+    JOBS.write_text(json.dumps(j, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 def cloud_session():
     """The cloud session the editor picked (an ID or URL), if any; otherwise each brief starts a new session."""
-    try: return (json.loads(SETTINGS.read_text()).get("cloud_session") or "").strip()
+    try: return (json.loads(SETTINGS.read_text(encoding="utf-8")).get("cloud_session") or "").strip()
     except Exception: return ""
 
 
@@ -233,7 +235,7 @@ def cloud_brief(a):
     args = ["claude", "--cloud", sess, "-p", msg] if sess else ["claude", "--cloud", msg]
     task("Sending brief to the cloud studio", None, job)
     try:
-        r = subprocess.run(args, cwd=STUDIO_REPO, env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(args, cwd=STUDIO_REPO, env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=120, **UTF8)
     except subprocess.TimeoutExpired as e:
         r = subprocess.CompletedProcess(args, 0, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "")
     finally:
@@ -322,7 +324,7 @@ def download_media(a):
         tmpl = (name + ".%(ext)s") if a.get("name") else "%(title).80B.%(ext)s"
         cmd = ["yt-dlp", "--no-playlist", "--max-filesize", "2G", "-f", "bv*+ba/b", "--merge-output-format", "mp4",
                "-P", str(folder), "-o", tmpl, "--print", "after_move:filepath", "--no-progress", url]
-        p = subprocess.run(cmd, env=node_env(), capture_output=True, text=True, timeout=1800)
+        p = subprocess.run(cmd, env=node_env(), capture_output=True, timeout=1800, **UTF8)
         files = [l for l in p.stdout.splitlines() if l.strip() and Path(l).exists()]
         if not files:
             return err(f"no media found at that page: {(p.stderr or p.stdout).strip()[-400:]}")
@@ -366,7 +368,7 @@ def generate_image(a):
                "Use image generation only (no code, no files). Reply with nothing but the image's file path.")
         p = subprocess.run(["codex", "exec", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only",
                             "-c", 'approval_policy="never"', ask],
-                           cwd=str(WORK), env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+                           cwd=str(WORK), env=node_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=600, **UTF8)
         made = sorted((f for f in GENERATED.glob("*/*") if f.is_file() and f.stat().st_mtime >= t0 - 1),
                       key=lambda f: f.stat().st_mtime)
         if not made:
@@ -594,6 +596,7 @@ CALLS = {k: v for k, v in CALLS.items() if k not in HIDDEN}
 def main():
     if os.name == "nt":   # MCP over stdio: UTF-8 and bare "\n" line ends on Windows too
         sys.stdin.reconfigure(encoding="utf-8"); sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")   # its log: any character
     for line in sys.stdin:
         try: m = json.loads(line)
         except ValueError: continue
