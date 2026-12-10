@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
+mod robot_rgba;
+
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, vec2};
 
 const ACCENT: Color32 = Color32::from_rgb(0xe8, 0x44, 0x5f);
@@ -423,6 +425,33 @@ impl Hub {
     }
 }
 
+/// The agent's robot mark, as the Agent panel draws it (`crates/ui-egui/src/panels/adzim_ai.rs`, `avatar`): a disc
+/// with a robot's head (antenna, ears, eyes and a smile).
+fn robot(p: &egui::Painter, center: egui::Pos2, r: f32, disc: Color32) {
+    let w = Color32::WHITE;
+    p.circle_filled(center, r, disc);
+    let c = center + vec2(0.0, r * 0.12);
+    let head = egui::Rect::from_center_size(c, vec2(r * 1.06, r * 0.82));
+    p.rect_filled(head, CornerRadius::same((r * 0.22).round().clamp(1.0, 255.0) as u8), w);
+    for dx in [-1.0, 1.0] {
+        let ear = egui::Rect::from_center_size(c + vec2(dx * r * 0.62, 0.0), vec2(r * 0.14, r * 0.34));
+        p.rect_filled(ear, CornerRadius::same((r * 0.06).round().clamp(0.0, 255.0) as u8), w);
+    }
+    let top = head.top();
+    p.line_segment([egui::pos2(c.x, top), egui::pos2(c.x, top - r * 0.2)], egui::Stroke::new((r * 0.09).max(1.0), w));
+    p.circle_filled(egui::pos2(c.x, top - r * 0.26), (r * 0.1).max(1.0), w);
+    for dx in [-1.0, 1.0] {
+        p.circle_filled(c + vec2(dx * r * 0.22, -r * 0.08), (r * 0.11).max(1.0), disc);
+    }
+    let sm = r * 0.16;
+    p.line_segment([c + vec2(-sm, r * 0.18), c + vec2(sm, r * 0.18)], egui::Stroke::new((r * 0.08).max(1.0), disc));
+}
+
+/// The same mark as the window's and the taskbar's icon (`build.rs` draws the exe's icon with the same code).
+fn robot_icon(size: u32) -> egui::IconData {
+    egui::IconData { rgba: robot_rgba::robot_rgba(size, [ACCENT.r(), ACCENT.g(), ACCENT.b()]), width: size, height: size }
+}
+
 fn button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
     let mut b = egui::Button::new(RichText::new(text).font(FontId::proportional(14.0)).color(Color32::WHITE))
         .corner_radius(CornerRadius::same(8))
@@ -455,8 +484,12 @@ impl eframe::App for Hub {
             // ---- header
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 20.0, ACCENT);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(22.0), Color32::WHITE);
+                if self.owner {
+                    robot(ui.painter(), r.center(), 20.0, ACCENT);
+                } else {
+                    ui.painter().circle_filled(r.center(), 20.0, ACCENT);
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(22.0), Color32::WHITE);
+                }
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(self.title()).font(FontId::proportional(22.0)).strong().color(Color32::WHITE));
@@ -647,8 +680,12 @@ impl eframe::App for Hub {
 }
 
 fn main() -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../adzim/brand/premiereai-client-256.png")).unwrap_or_default();
     let hub = Hub::new();
+    let icon = if hub.owner {
+        robot_icon(256)
+    } else {
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../adzim/brand/premiereai-client-256.png")).unwrap_or_default()
+    };
     let title = hub.title();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(title).with_inner_size([600.0, 560.0]).with_min_inner_size([500.0, 460.0]).with_icon(icon),

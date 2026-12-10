@@ -10,6 +10,8 @@
       AILauncher.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
       PremiereAI\  VectorAI\  WordAI\   each still runs on its own too: <Name>.exe in its folder
     AILauncher-windows.zip              all of it
+    AILauncher-Setup-<version>.exe      the installer for another PC: tick the apps to install (Inno Setup 6:
+                                        winget install JRSoftware.InnoSetup; without it, only the zips)
     PremiereAI-windows.zip  VectorAI-windows.zip  WordAI-windows.zip
 
   No sign-in goes into the zips: Claude's and ChatGPT's sign-ins live in the PC's user profile, so each PC starts
@@ -209,4 +211,71 @@ Copy-Item -LiteralPath (Join-Path $Root "target\$Target\release\aiclient-hub.exe
 Copy-Licences $Root $Suite
 Assert-NoSignIn $Suite
 Save-Zip 'AILauncher' $Suite
+
+# ---- AILauncher-Setup-<version>.exe: per user (no admin), a tick box for each app; AILauncher itself always goes in
+$version = (Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version\s*=\s*"(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$present = @('PremiereAI', 'VectorAI', 'WordAI') | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\$_.exe") }
+$components = ($present | ForEach-Object { "Name: ""$($_.ToLower())""; Description: ""$_""; Types: full custom" }) -join "`r`n"
+$files = (@("Source: ""$Suite\AILauncher.exe""; DestDir: ""{app}""; Flags: ignoreversion",
+    "Source: ""$Suite\*""; Excludes: ""\PremiereAI,\VectorAI,\WordAI,AILauncher.exe""; DestDir: ""{app}""; Flags: recursesubdirs ignoreversion") +
+  ($present | ForEach-Object { "Source: ""$Suite\$_\*""; DestDir: ""{app}\$_""; Components: $($_.ToLower()); Flags: recursesubdirs ignoreversion" })) -join "`r`n"
+$icons = (@("Name: ""{autoprograms}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""",
+    "Name: ""{autodesktop}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""; Tasks: desktopicon") +
+  ($present | ForEach-Object { "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""; Components: $($_.ToLower())" })) -join "`r`n"
+# an app unticked on a later install (a change of mind) is taken away, so AILauncher no longer lists it
+$removes = ($present | ForEach-Object { "Type: filesandordirs; Name: ""{app}\$_""; Check: not WizardIsComponentSelected('$($_.ToLower())')" }) -join "`r`n"
+# the robot icon build.rs drew for AILauncher.exe, for the setup's own exe
+$ico = Get-ChildItem -LiteralPath (Join-Path $Root "target\$Target\release\build") -Recurse -Filter 'ailauncher.ico' -ErrorAction SilentlyContinue |
+  Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
+$setupIcon = if ($ico) { "SetupIconFile=$ico" } else { '' }
+$iss = @"
+[Setup]
+AppId={{B7D4E2A9-3C61-4F8E-A0D5-1E9C7F42A6B3}
+AppName=AILauncher
+AppVersion=$version
+DefaultDirName={localappdata}\Programs\AILauncher
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+OutputDir=$Out
+OutputBaseFilename=AILauncher-Setup-$version
+$setupIcon
+UninstallDisplayIcon={app}\AILauncher.exe
+UninstallDisplayName=AILauncher
+Compression=lzma2
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=force
+
+[Types]
+Name: "full"; Description: "All apps"
+Name: "custom"; Description: "Choose the apps"; Flags: iscustom
+
+[Components]
+$components
+
+[Files]
+$files
+
+[InstallDelete]
+$removes
+
+[Tasks]
+Name: "desktopicon"; Description: "AILauncher on the desktop"; GroupDescription: "Shortcuts:"
+
+[Icons]
+$icons
+
+[Run]
+Filename: "{app}\AILauncher.exe"; WorkingDir: "{app}"; Description: "Open AILauncher"; Flags: nowait postinstall skipifsilent
+"@
+$issFile = Join-Path $Out 'AILauncher.iss'
+[IO.File]::WriteAllText($issFile, $iss, [Text.UTF8Encoding]::new($true))
+$iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($iscc) {
+  Invoke-Native 'installer (Inno Setup)' { & $iscc /Q $issFile }
+  Write-Output "Done: $(Join-Path $Out "AILauncher-Setup-$version.exe")"
+} else {
+  Write-Warning 'Inno Setup 6 not found: no setup, only the zips (winget install JRSoftware.InnoSetup)'
+}
 Write-Output "All done: $Suite (open AILauncher.exe)"
