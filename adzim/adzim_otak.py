@@ -248,7 +248,9 @@ def run_claude(prompt, session, images=(), model="", effort=""):
     args = [exe("claude"), "-p", prompt, "--output-format", "stream-json", "--verbose",
             *(["--model", model] if model else []), *(["--effort", effort] if effort else []),
             "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
-            "--allowedTools", "mcp__videokraf,mcp__studio,Read,WebSearch,WebFetch", "--disallowedTools", "mcp__videokraf__ui_screenshot",
+            # full access, as the editor chose: every tool (shell, files, the web) without asking; only the window's
+            # screenshot stays off
+            "--dangerously-skip-permissions", "--disallowedTools", "mcp__videokraf__ui_screenshot",
             "--settings", '{"disableAllHooks":true}', "--disable-slash-commands"]
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
@@ -309,9 +311,8 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     cfg = ["-c", f'mcp_servers.videokraf.command={toml(vk_cmd)}',
            "-c", f'mcp_servers.videokraf.args={toml(vk_args)}',
            "-c", f'mcp_servers.videokraf.env={{ ADZIM_DIR = {toml(str(DIR))} }}',
-           # VideoKraf's own tools run without asking (the editor asked in the panel); everything else stays
-           # refused: no approvals, and a read-only sandbox for any shell command
-           "-c", 'mcp_servers.videokraf.default_tools_approval_mode="approve"',
+           # VideoKraf's own tools run without asking (the editor asked in the panel)
+           "-c",'mcp_servers.videokraf.default_tools_approval_mode="approve"',
            # Adzim's studio (studio_mcp.py): overlays rendered here, and briefs to the Adzim-Ai-V1 cloud studio
            "-c", f'mcp_servers.studio.command={toml(sys.executable)}',
            "-c", f'mcp_servers.studio.args={toml(["-I", str(HERE / "studio_mcp.py")])}',
@@ -325,7 +326,9 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config
     pics = [a for i in images for a in ("-i", str(i))]
-    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-C", str(WORK), "-o", out, *cfg, *pics]
+    # full access, as the editor chose: shell commands and files anywhere, with no sandbox and no approvals
+    base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+            "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
     new_thread, t0, err = thread, time.time(), ""
