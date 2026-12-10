@@ -6,8 +6,14 @@
 
 .DESCRIPTION
   Produces in dist\windows\:
-    PremiereAI\  VectorAI\  WordAI\     ready to run: open <Name>.exe in each folder
+    AILauncher\                         one folder to copy: open AILauncher.exe, then Open any app
+      AILauncher.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
+      PremiereAI\  VectorAI\  WordAI\   each still runs on its own too: <Name>.exe in its folder
+    AILauncher-windows.zip              all of it
     PremiereAI-windows.zip  VectorAI-windows.zip  WordAI-windows.zip
+
+  No sign-in goes into the zips: Claude's and ChatGPT's sign-ins live in the PC's user profile, so each PC starts
+  signed out, and the script stops if a sign-in file got into the folder.
 
   Each app has the Agent panel with both brains (Claude and ChatGPT), as on the Mac. Its tools\ has uv.exe (Python
   comes on the first start), codex.exe and (PremiereAI) ffmpeg.exe; Claude Code is installed on the PC itself:
@@ -32,6 +38,7 @@ $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Target = 'x86_64-pc-windows-msvc'
 $Out = Join-Path $Root 'dist\windows'
+$Suite = Join-Path $Out 'AILauncher'   # AILauncher.exe and the app folders
 $Cache = Join-Path $Root 'dist\aiclient\cache'   # shared with build-client.ps1: the tools are downloaded once
 $Tools = Join-Path $Cache 'tools'
 
@@ -75,10 +82,10 @@ if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex.ex
   Expand-Exe $ff 'ffmpeg.exe' $Tools
   Expand-Exe $ff 'ffprobe.exe' $Tools
 }
-New-Item -ItemType Directory -Force -Path $Out | Out-Null
+New-Item -ItemType Directory -Force -Path $Out, $Suite | Out-Null
 
 # Builds `cargo build` for this target with a static CRT (no VC++ redistributable needed on the PC)
-function Invoke-Build([string] $Repo, [string] $What, [string[]] $Pkgs) {
+function Invoke-Build([string] $Repo, [string] $What, [string[]] $Pkgs, [switch] $NoLauncher) {
   Push-Location $Repo
   try {
     Invoke-Native 'rustup target' { rustup target add $Target }
@@ -87,14 +94,16 @@ function Invoke-Build([string] $Repo, [string] $What, [string[]] $Pkgs) {
     [Environment]::SetEnvironmentVariable($flagVar, '-C target-feature=+crt-static')
     try {
       Invoke-Native "cargo build ($What)" { cargo build --release --locked @Pkgs --target $Target }
-      Invoke-Native "cargo build ($What launcher)" { cargo build --release --manifest-path adzim\launcher\Cargo.toml --target $Target }
+      if (-not $NoLauncher) {
+        Invoke-Native "cargo build ($What launcher)" { cargo build --release --manifest-path adzim\launcher\Cargo.toml --target $Target }
+      }
     } finally { [Environment]::SetEnvironmentVariable($flagVar, $old) }
   } finally { Pop-Location }
 }
 
-# A fresh <Out>\<Name>\ with adzim\ and tools\
+# A fresh <Suite>\<Name>\ with adzim\ and tools\
 function New-AppDir([string] $Name) {
-  $app = Join-Path $Out $Name
+  $app = Join-Path $Suite $Name
   if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
   New-Item -ItemType Directory -Force -Path (Join-Path $app 'adzim'), (Join-Path $app 'tools') | Out-Null
   return $app
@@ -119,11 +128,20 @@ function Copy-Licences([string] $Repo, [string] $App) {
   $l = Join-Path $Repo 'licenses'; if (Test-Path -LiteralPath $l) { Copy-Item -LiteralPath $l -Destination $App -Recurse }
 }
 
-function Save-Zip([string] $Name) {
+function Save-Zip([string] $Name, [string] $From = (Join-Path $Suite $Name)) {
   $zip = Join-Path $Out "$Name-windows.zip"
   if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
-  Compress-Archive -Path (Join-Path $Out $Name) -DestinationPath $zip
+  Compress-Archive -Path $From -DestinationPath $zip
   Write-Output "Done: $zip"
+}
+
+# No Claude or ChatGPT sign-in in what goes to another PC (they belong in that PC's own user profile)
+function Assert-NoSignIn([string] $Dir) {
+  $bad = Get-ChildItem -LiteralPath $Dir -Recurse -Force -File | Where-Object {
+    $_.Name -in 'auth.json', '.credentials.json', 'credentials.json', '.claude.json' -or
+    $_.FullName -match '[\\/]\.(codex|claude)[\\/]'
+  }
+  if ($bad) { throw "A sign-in file is in ${Dir}: $($bad.FullName -join ', ')" }
 }
 
 # ---- PremiereAI: the launcher starts the brain and the app (control port 9877)
@@ -184,4 +202,11 @@ if ($Apps -contains 'WordAI') {
   Write-Build $repo $adz 'WordAI' 0 'wordcraft.exe'
   Save-Zip 'WordAI'
 }
-Write-Output "All done: $Out"
+
+# ---- AILauncher: one window that opens any of the apps beside it (apps\aiclient-hub, as for AiClient)
+if (-not $SkipBuild) { Invoke-Build $Root 'AILauncher' @('-p', 'aiclient-hub') -NoLauncher }
+Copy-Item -LiteralPath (Join-Path $Root "target\$Target\release\aiclient-hub.exe") -Destination (Join-Path $Suite 'AILauncher.exe') -Force
+Copy-Licences $Root $Suite
+Assert-NoSignIn $Suite
+Save-Zip 'AILauncher' $Suite
+Write-Output "All done: $Suite (open AILauncher.exe)"

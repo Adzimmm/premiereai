@@ -1,6 +1,6 @@
 [package]
 name = "aiclient-hub"
-description = "AiClient: opens PremiereAI (Client) and VectorAI (Client) and keeps them up to date (Windows)"
+description = "AiClient and AILauncher: opens the apps beside it (PremiereAI, VectorAI, WordAI), signs out of Claude and ChatGPT, and keeps client builds up to date (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -5,6 +5,12 @@
 //!
 //! Installed as `AiClient.exe` at the top of the install folder (adzim/build-client.ps1). `AICLIENT_ROOT` points it
 //! at another folder (to try it on a Mac).
+//!
+//! The editor's own apps use it too, as `AILauncher.exe` (adzim/build-windows.ps1): with no client app beside it, it lists
+//! the apps whose `build.json` says `"client": false` (PremiereAI, VectorAI, WordAI) and has no update check.
+//!
+//! Every app on a computer shares that computer's Claude Code and ChatGPT (Codex) sign-ins, in the user's profile: the
+//! hub shows both and signs out of both at once (`claude auth logout`, `codex logout`), for every app.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
@@ -52,13 +58,53 @@ struct Install {
     error: String,
 }
 
+/// One brain's sign-in on this computer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    Checking,
+    In,
+    Out,
+    /// The tool is not on this computer (Claude Code comes with its first sign-in): nobody is signed in.
+    Missing,
+    Unknown,
+}
+
+impl SignIn {
+    fn label(self) -> (&'static str, Color32) {
+        match self {
+            Self::Checking => ("Checking…", DIM),
+            Self::In => ("Signed in", GREEN),
+            Self::Out => ("Signed out", DIM),
+            Self::Missing => ("Not installed", DIM),
+            Self::Unknown => ("Unknown", ACCENT),
+        }
+    }
+}
+
+/// Claude's and ChatGPT's sign-ins, shared by every app on this computer.
+struct Accounts {
+    claude: SignIn,
+    chatgpt: SignIn,
+    /// A check or a sign-out under way: its answer (Claude, ChatGPT).
+    rx: Option<Receiver<(SignIn, SignIn)>>,
+    signing_out: bool,
+    confirm: bool,
+    checked_at: f64,
+    note: String,
+}
+
+const ACCOUNTS_EVERY: f64 = 2.0 * 60.0;
+
 struct Hub {
     root: PathBuf,
     apps: Vec<App>,
+    /// The editor's own apps (`"client": false`): no update check.
+    owner: bool,
     update_url: String,
     check: Option<Check>,
     checked_at: f64,
     install: Option<Arc<Mutex<Install>>>,
+    accounts: Accounts,
     note: String,
 }
 
@@ -82,31 +128,85 @@ fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
     c.stdin(std::process::Stdio::null())
 }
 
-/// The apps beside AiClient, PremiereAI first.
-fn find_apps(root: &Path) -> (Vec<App>, String) {
-    let mut apps = Vec::new();
+/// The apps beside the hub, PremiereAI first: the client apps, or with none, the editor's own (`owner` true).
+fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
+    let mut client = Vec::new();
+    let mut own = Vec::new();
     let mut url = String::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let dir = entry.path();
         let Some(b) = std::fs::read_to_string(dir.join("adzim/build.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
             continue;
         };
-        if b["client"] != true {
-            continue;
-        }
         let name = b["app_name"].as_str().unwrap_or_default().to_string();
-        if name.is_empty() {
+        if name.is_empty() || (cfg!(windows) && !dir.join(format!("{name}.exe")).is_file()) {
             continue;
         }
-        if url.is_empty() {
+        let is_client = b["client"] == true;
+        if is_client && url.is_empty() {
             url = b["update_url"].as_str().unwrap_or_default().to_string();
         }
         let version = b["pai_version"].as_str().filter(|v| !v.is_empty()).or_else(|| b["version"].as_str()).unwrap_or("?").to_string();
-        let color = if name.starts_with("Vector") { Color32::from_rgb(0x3b, 0x82, 0xf6) } else { ACCENT };
-        apps.push(App { name, dir, version, color });
+        let color = if name.starts_with("Vector") {
+            Color32::from_rgb(0x3b, 0x82, 0xf6)
+        } else if name.starts_with("Word") {
+            Color32::from_rgb(0x8b, 0x5c, 0xf6)
+        } else {
+            ACCENT
+        };
+        if is_client { &mut client } else { &mut own }.push(App { name, dir, version, color });
     }
+    let owner = client.is_empty() && !own.is_empty();
+    let mut apps = if owner { own } else { client };
     apps.sort_by_key(|a| (!a.name.starts_with("Premiere"), a.name.clone()));
-    (apps, url)
+    (apps, url, owner)
+}
+
+/// A tool the brains use: the apps' own `tools\` first, then Claude Code's installer's `~/.local/bin`, then the PATH
+/// (as the brains' `exe()` finds it).
+fn tool_path(apps: &[App], name: &str) -> PathBuf {
+    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    if let Some(p) = apps.iter().map(|a| a.dir.join("tools").join(&file)).find(|p| p.is_file()) {
+        return p;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    if let Some(p) = home.map(|h| h.join(".local").join("bin").join(&file)).filter(|p| p.is_file()) {
+        return p;
+    }
+    PathBuf::from(name)
+}
+
+/// A status command's answer: exit 0 is signed in.
+fn sign_in(exe: &Path, args: &[&str]) -> SignIn {
+    let mut c = std::process::Command::new(exe);
+    c.args(args);
+    match quiet(&mut c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
+        Ok(s) if s.success() => SignIn::In,
+        Ok(_) => SignIn::Out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SignIn::Missing,
+        Err(_) => SignIn::Unknown,
+    }
+}
+
+/// Signs out of both when `sign_out`, then reads both sign-ins, in a thread: the answer is (Claude, ChatGPT).
+fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<(SignIn, SignIn)>> {
+    let claude = tool_path(apps, "claude");
+    let codex = tool_path(apps, "codex");
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("hub-accounts".into())
+        .spawn(move || {
+            if sign_out {
+                // an answer other than 0 (already signed out, not installed) is fine: the status below is what counts
+                let _ = sign_in(&claude, &["auth", "logout"]);
+                let _ = sign_in(&codex, &["logout"]);
+            }
+            let c = sign_in(&claude, &["auth", "status", "--text"]);
+            let g = sign_in(&codex, &["login", "status"]);
+            let _ = tx.send((c, g));
+        })
+        .ok()?;
+    Some(rx)
 }
 
 fn fetch(url: &str) -> Result<Latest, String> {
@@ -124,7 +224,14 @@ fn fetch(url: &str) -> Result<Latest, String> {
     };
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "The release info is unreadable".to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Ok(Latest { version: s("version"), notes: s("notes"), installer: s("installer"), sha256: s("sha256"), size: v["size"].as_u64().unwrap_or(0), page: s("url") })
+    Ok(Latest {
+        version: s("version"),
+        notes: s("notes"),
+        installer: s("installer"),
+        sha256: s("sha256"),
+        size: v["size"].as_u64().unwrap_or(0),
+        page: s("url"),
+    })
 }
 
 /// Downloads the installer, checks its SHA-256, and leaves a hidden PowerShell that waits for this window to close,
@@ -204,12 +311,11 @@ fn gh_command(url: &str, dest: Option<&std::path::Path>) -> Option<std::process:
         let p: Vec<&str> = rest.splitn(4, '/').collect();
         let [owner, repo, branch, path] = p[..] else { return None };
         c.args(["api", &format!("repos/{owner}/{repo}/contents/{path}?ref={branch}"), "-H", "Accept: application/vnd.github.raw"]);
-    } else if let Some(rest) = url.strip_prefix("https://github.com/") {
+    } else {
+        let rest = url.strip_prefix("https://github.com/")?;
         let p: Vec<&str> = rest.split('/').collect();
         let [owner, repo, "releases", "download", tag, name] = p[..] else { return None };
         c.args(["release", "download", tag, "-R", &format!("{owner}/{repo}"), "-p", name, "--clobber", "-O"]).arg(dest?);
-    } else {
-        return None;
     }
     c.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     Some(c)
@@ -226,10 +332,65 @@ impl Hub {
             .map(PathBuf::from)
             .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
             .unwrap_or_default();
-        let (apps, update_url) = find_apps(&root);
-        let mut hub = Self { root, apps, update_url, check: None, checked_at: 0.0, install: None, note: String::new() };
-        hub.start_check();
+        let (apps, update_url, owner) = find_apps(&root);
+        let accounts = Accounts {
+            claude: SignIn::Checking,
+            chatgpt: SignIn::Checking,
+            rx: accounts_job(&apps, false),
+            signing_out: false,
+            confirm: false,
+            checked_at: now(),
+            note: String::new(),
+        };
+        let mut hub = Self { root, apps, owner, update_url, check: None, checked_at: 0.0, install: None, accounts, note: String::new() };
+        if !hub.owner {
+            hub.start_check();
+        }
         hub
+    }
+
+    fn title(&self) -> &'static str {
+        if self.owner { "AILauncher" } else { "AiClient" }
+    }
+
+    /// Takes a finished check or sign-out; checks again now and then (a sign-in made in an app shows here too).
+    fn poll_accounts(&mut self) {
+        let a = &mut self.accounts;
+        if let Some(rx) = &a.rx
+            && let Ok((c, g)) = rx.try_recv()
+        {
+            a.claude = c;
+            a.chatgpt = g;
+            a.rx = None;
+            a.checked_at = now();
+            if a.signing_out {
+                a.signing_out = false;
+                let still: Vec<&str> = [("Claude", c), ("ChatGPT", g)].into_iter().filter(|(_, s)| *s == SignIn::In).map(|(n, _)| n).collect();
+                a.note = if still.is_empty() {
+                    "Signed out of Claude and ChatGPT for every app on this computer. Reopen any app that is open.".into()
+                } else {
+                    format!("Could not sign out of {}. Try again, or sign out in that app's Agent panel.", still.join(" and "))
+                };
+            }
+        }
+        if a.rx.is_none() && now() - a.checked_at > ACCOUNTS_EVERY {
+            a.rx = accounts_job(&self.apps, false);
+            a.checked_at = now();
+        }
+    }
+
+    fn sign_out(&mut self) {
+        let a = &mut self.accounts;
+        a.confirm = false;
+        a.note.clear();
+        a.rx = accounts_job(&self.apps, true);
+        a.signing_out = a.rx.is_some();
+        if a.signing_out {
+            a.claude = SignIn::Checking;
+            a.chatgpt = SignIn::Checking;
+        } else {
+            a.note = "Could not start the sign-out.".into();
+        }
     }
 
     fn start_check(&mut self) {
@@ -243,7 +404,11 @@ impl Hub {
 
     /// The installed AiClient version: the oldest of its apps (one installer brings them all).
     fn installed(&self) -> String {
-        self.apps.iter().map(|a| a.version.clone()).min_by(|a, b| if newer(a, b) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }).unwrap_or_default()
+        self.apps
+            .iter()
+            .map(|a| a.version.clone())
+            .min_by(|a, b| if newer(a, b) { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less })
+            .unwrap_or_default()
     }
 
     fn open(&mut self, i: usize) {
@@ -259,7 +424,9 @@ impl Hub {
 }
 
 fn button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
-    let mut b = egui::Button::new(RichText::new(text).font(FontId::proportional(14.0)).color(Color32::WHITE)).corner_radius(CornerRadius::same(8)).min_size(vec2(96.0, 34.0));
+    let mut b = egui::Button::new(RichText::new(text).font(FontId::proportional(14.0)).color(Color32::WHITE))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(vec2(96.0, 34.0));
     if let Some(f) = fill {
         b = b.fill(f);
     }
@@ -276,10 +443,12 @@ impl eframe::App for Hub {
                 Err(e) => Check::Failed(e),
             });
         }
-        if !matches!(self.check, Some(Check::Checking(_))) && now() - self.checked_at > CHECK_EVERY {
+        if !self.owner && !matches!(self.check, Some(Check::Checking(_))) && now() - self.checked_at > CHECK_EVERY {
             self.start_check();
         }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) { 250 } else { 5000 }));
+        self.poll_accounts();
+        let busy = self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) || self.accounts.rx.is_some();
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if busy { 250 } else { 5000 }));
 
         egui::Frame::new().fill(BG).inner_margin(Margin::same(22)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
@@ -290,79 +459,139 @@ impl eframe::App for Hub {
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(22.0), Color32::WHITE);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("AiClient").font(FontId::proportional(22.0)).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(self.title()).font(FontId::proportional(22.0)).strong().color(Color32::WHITE));
                     let v = self.installed();
-                    ui.label(RichText::new(if v.is_empty() { "No apps found".to_string() } else { format!("Version {v}") }).font(FontId::proportional(13.0)).color(DIM));
+                    let sub = match (self.apps.len(), self.owner) {
+                        (0, _) => "No apps found".to_string(),
+                        (1, true) => "1 app".to_string(),
+                        (n, true) => format!("{n} apps"),
+                        _ => format!("Version {v}"),
+                    };
+                    ui.label(RichText::new(sub).font(FontId::proportional(13.0)).color(DIM));
                 });
             });
             ui.add_space(14.0);
 
-            // ---- update status
+            // ---- update status (client builds only: the editor's own apps are built from source)
             let installed = self.installed();
             let mut install_now = None;
             let mut check_again = false;
-            egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if let Some(st) = &self.install {
-                    let s = st.lock().map(|s| (s.pct, s.ready, s.error.clone())).unwrap_or((None, false, String::new()));
-                    if !s.2.is_empty() {
-                        ui.label(RichText::new("The update did not finish").strong().color(ACCENT));
-                        ui.label(RichText::new(&s.2).color(DIM));
-                    } else if s.1 {
-                        ui.label(RichText::new("Installing… AiClient opens again when it's done.").strong().color(Color32::WHITE));
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else {
-                        ui.label(RichText::new("Downloading the update…").strong().color(Color32::WHITE));
-                        ui.add(egui::ProgressBar::new(s.0.unwrap_or(0.0)).show_percentage().fill(ACCENT));
+            if !self.owner {
+                egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(st) = &self.install {
+                        let s = st.lock().map(|s| (s.pct, s.ready, s.error.clone())).unwrap_or((None, false, String::new()));
+                        if !s.2.is_empty() {
+                            ui.label(RichText::new("The update did not finish").strong().color(ACCENT));
+                            ui.label(RichText::new(&s.2).color(DIM));
+                        } else if s.1 {
+                            ui.label(RichText::new("Installing… AiClient opens again when it's done.").strong().color(Color32::WHITE));
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            ui.label(RichText::new("Downloading the update…").strong().color(Color32::WHITE));
+                            ui.add(egui::ProgressBar::new(s.0.unwrap_or(0.0)).show_percentage().fill(ACCENT));
+                        }
+                        return;
                     }
-                    return;
-                }
-                match &self.check {
-                    None | Some(Check::Checking(_)) => {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0));
-                            ui.label(RichText::new("Checking for updates…").color(DIM));
-                        });
-                    }
-                    Some(Check::Failed(e)) => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Couldn't check for updates. {e}")).color(DIM));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Try again", None).clicked());
-                        });
-                    }
-                    Some(Check::Done(l)) if newer(&l.version, &installed) => {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(format!("AiClient {} is available", l.version)).font(FontId::proportional(15.0)).strong().color(Color32::WHITE));
-                                if !l.notes.is_empty() {
-                                    ui.label(RichText::new(&l.notes).color(DIM));
-                                }
+                    match &self.check {
+                        None | Some(Check::Checking(_)) => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(RichText::new("Checking for updates…").color(DIM));
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cfg!(windows) && l.installer.starts_with("https://") {
-                                    if button(ui, "Update now", Some(ACCENT)).clicked() {
-                                        install_now = Some(l.clone());
+                        }
+                        Some(Check::Failed(e)) => {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Couldn't check for updates. {e}")).color(DIM));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Try again", None).clicked());
+                            });
+                        }
+                        Some(Check::Done(l)) if newer(&l.version, &installed) => {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("AiClient {} is available", l.version))
+                                            .font(FontId::proportional(15.0))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    if !l.notes.is_empty() {
+                                        ui.label(RichText::new(&l.notes).color(DIM));
                                     }
-                                } else if button(ui, "Download", Some(ACCENT)).clicked() {
-                                    open_url(&l.page);
-                                }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if cfg!(windows) && l.installer.starts_with("https://") {
+                                        if button(ui, "Update now", Some(ACCENT)).clicked() {
+                                            install_now = Some(l.clone());
+                                        }
+                                    } else if button(ui, "Download", Some(ACCENT)).clicked() {
+                                        open_url(&l.page);
+                                    }
+                                });
                             });
-                        });
+                        }
+                        Some(Check::Done(_)) => {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("●").color(GREEN));
+                                ui.label(RichText::new("Up to date").color(Color32::WHITE));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Check again", None).clicked());
+                            });
+                        }
                     }
-                    Some(Check::Done(_)) => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(GREEN));
-                            ui.label(RichText::new("Up to date").color(Color32::WHITE));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Check again", None).clicked());
-                        });
-                    }
-                }
-            });
+                });
+                ui.add_space(14.0);
+            }
             if let Some(l) = install_now {
                 self.install = Some(start_install(l));
             }
             if check_again {
                 self.start_check();
+            }
+
+            // ---- sign-ins: one for every app on this computer
+            let mut sign_out = false;
+            egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let a = &mut self.accounts;
+                ui.label(RichText::new("Sign-ins on this computer (all apps)").font(FontId::proportional(13.0)).color(DIM));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (name, s) in [("Claude", a.claude), ("ChatGPT", a.chatgpt)] {
+                        let (text, color) = s.label();
+                        ui.label(RichText::new(name).strong().color(Color32::WHITE));
+                        ui.label(RichText::new(format!("● {text}")).color(color));
+                        ui.add_space(14.0);
+                    }
+                    let any_in = a.claude == SignIn::In || a.chatgpt == SignIn::In || a.claude == SignIn::Unknown || a.chatgpt == SignIn::Unknown;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if a.signing_out {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        } else if !a.confirm && any_in && button(ui, "Sign out of both", None).clicked() {
+                            a.confirm = true;
+                        }
+                    });
+                });
+                if a.confirm {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Sign out of Claude and ChatGPT for every app here?").color(Color32::WHITE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, "Cancel", None).clicked() {
+                                a.confirm = false;
+                            }
+                            if button(ui, "Sign out", Some(ACCENT)).clicked() {
+                                sign_out = true;
+                            }
+                        });
+                    });
+                }
+                if !a.note.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&a.note).font(FontId::proportional(12.0)).color(DIM));
+                }
+            });
+            if sign_out {
+                self.sign_out();
             }
             ui.add_space(14.0);
 
@@ -403,13 +632,15 @@ impl eframe::App for Hub {
                 self.open(i);
             }
             if self.apps.is_empty() {
-                ui.label(RichText::new(format!("No AiClient apps in {}", self.root.display())).color(DIM));
+                ui.label(RichText::new(format!("No apps in {}", self.root.display())).color(DIM));
             }
             if !self.note.is_empty() {
                 ui.label(RichText::new(&self.note).font(FontId::proportional(12.0)).color(DIM));
             }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                ui.label(RichText::new("Each app signs in to your own ChatGPT account.").font(FontId::proportional(11.5)).color(DIM));
+                let foot =
+                    if self.owner { "Every app uses this computer's Claude and ChatGPT sign-ins." } else { "Each app signs in to your own ChatGPT account." };
+                ui.label(RichText::new(foot).font(FontId::proportional(11.5)).color(DIM));
             });
         });
     }
@@ -417,16 +648,18 @@ impl eframe::App for Hub {
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../adzim/brand/premiereai-client-256.png")).unwrap_or_default();
+    let hub = Hub::new();
+    let title = hub.title();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("AiClient").with_inner_size([560.0, 440.0]).with_min_inner_size([460.0, 380.0]).with_icon(icon),
+        viewport: egui::ViewportBuilder::default().with_title(title).with_inner_size([600.0, 560.0]).with_min_inner_size([500.0, 460.0]).with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
-        "AiClient",
+        title,
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(Hub::new()))
+            Ok(Box::new(hub))
         }),
     )
 }
