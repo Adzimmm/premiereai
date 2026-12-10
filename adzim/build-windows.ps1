@@ -23,8 +23,8 @@
   Data: %APPDATA%\<Name>. Finished files: %USERPROFILE%\Adzim\<Name>.
 
   Needs: Rust (rustup, MSVC toolchain: Visual Studio Build Tools with "Desktop development with C++"), git, and the
-  four repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
-  Developer\effectkraf-adzim).
+  five repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
+  Developer\effectkraf-adzim, and Developer\adzim-agent: the Agent panel and brain VectorAI, WordAI and EffectAI share).
 
 .EXAMPLE
   pwsh adzim\build-windows.ps1
@@ -35,6 +35,7 @@ param(
   [string] $VectorRepo = (Join-Path $PSScriptRoot '..\..\vektorkraf-adzim'),
   [string] $WordRepo = (Join-Path $PSScriptRoot '..\..\wordkraf-adzim'),
   [string] $EffectRepo = (Join-Path $PSScriptRoot '..\..\effectkraf-adzim'),
+  [string] $AgentRepo = (Join-Path $PSScriptRoot '..\..\adzim-agent'),
   [switch] $SkipBuild,
   [switch] $SkipTools
 )
@@ -204,6 +205,7 @@ if ($Apps -contains 'PremiereAI') {
   foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'ADZIM.md', 'STUDIO.md') {
     Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $adz
   }
+  Copy-Item -LiteralPath (Join-Path $AgentRepo 'brain\agent_jobs.py') -Destination $adz   # long jobs: progress and "continue" (shared)
   $th = Join-Path $adz 'three'; New-Item -ItemType Directory -Force -Path $th | Out-Null
   foreach ($f in 'package.json', 'page.html', 'lib.js', 'render.mjs') { Copy-Item -LiteralPath (Join-Path $Root "adzim\three\$f") -Destination $th }
   Push-Location $Root
@@ -230,7 +232,8 @@ if ($Apps -contains 'VectorAI') {
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft-cli.exe') -Destination $adz
   Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
-  foreach ($f in 'kraf_otak.py', 'VEKTORKRAF.md') { Copy-Item -LiteralPath (Join-Path $repo "adzim\$f") -Destination $adz }
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\VEKTORKRAF.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\VectorAI.icns') $adz
   Write-Build $repo $adz 'VectorAI' 7994 'vectorcraft.exe'
@@ -247,7 +250,8 @@ if ($Apps -contains 'WordAI') {
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft-cli.exe') -Destination $adz
   Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
-  foreach ($f in 'kraf_otak.py', 'WORDAI.md') { Copy-Item -LiteralPath (Join-Path $repo "adzim\$f") -Destination $adz }
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\WORDAI.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\WordAI.icns') $adz
   Write-Build $repo $adz 'WordAI' 0 'wordcraft.exe'
@@ -264,7 +268,8 @@ if ($Apps -contains 'EffectAI') {
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft-cli.exe') -Destination $adz
   Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools')
-  foreach ($f in 'kraf_otak.py', 'EFFECTAI.md') { Copy-Item -LiteralPath (Join-Path $repo "adzim\$f") -Destination $adz }
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\EFFECTAI.md') -Destination $adz
   Copy-Licences $repo $app
   # its logo is a PNG (drawn on Windows), and the .ico beside it
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\brand\EffectAI-256.png') -Destination (Join-Path $adz 'icon.png')
@@ -327,6 +332,33 @@ if ($ico) {
   $small = @(55, 138) | ForEach-Object { $p = Join-Path $Out "wizard-small-$_.bmp"; Save-WizardImage $p $_ $_ $false; $p }
   $wizardImages = "WizardImageFile=$($big -join ',')`r`nWizardSmallImageFile=$($small -join ',')"
 }
+# ---- the system requirements (adzim\SYSTEM-REQUIREMENTS.md): a page in the setup before it installs, and the notes
+# for the GitHub release (dist\windows\RELEASE-NOTES.md, for `gh release create --notes-file`)
+$reqMd = [IO.File]::ReadAllText((Join-Path $Root 'adzim\SYSTEM-REQUIREMENTS.md'))
+$reqTxt = Join-Path $Out 'system-requirements.txt'
+$plain = ($reqMd -split "`r?`n" | Where-Object { $_ -notmatch '^\|[-| ]+\|$' } | ForEach-Object {
+    ($_ -replace '^#+\s*', '' -replace '\*\*', '' -replace '`', '' -replace '^\|\s*', '' -replace '\s*\|\s*$', '' -replace '\s*\|\s*', ' | ').TrimEnd()
+  }) -join "`r`n"
+[IO.File]::WriteAllText($reqTxt, "Please check that this PC can run the apps before you install them.`r`n`r`n$plain`r`n", [Text.UTF8Encoding]::new($true))
+$appLines = foreach ($a in $present) {
+  $b = Join-Path $Suite "$a\adzim\build.json"
+  $v = if (Test-Path $b) { (Get-Content -Raw $b | ConvertFrom-Json).version } else { '' }
+  "- **$a**$(if ($v) { " $v" })"
+}
+$notes = @"
+# AILauncher $version
+
+One installer for the editor's apps: tick the ones you want, then open AILauncher.
+
+$($appLines -join "`n")
+
+**Install:** download ``AILauncher-Setup-$version.exe`` below and run it. Windows may warn that the publisher is unknown: choose
+**More info**, then **Run anyway**.
+
+$reqMd
+"@
+[IO.File]::WriteAllText((Join-Path $Out 'RELEASE-NOTES.md'), $notes.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+
 $year = (Get-Date).Year
 $iss = @"
 [Setup]
@@ -357,6 +389,9 @@ Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; Windows 10 or later (SYSTEM-REQUIREMENTS.md): on an older Windows the setup says so and stops
+MinVersion=10.0
+InfoBeforeFile=$reqTxt
 CloseApplications=force
 
 [Types]

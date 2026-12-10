@@ -9,9 +9,15 @@ instructions (ADZIM.md) and the same tool: VideoKraf's MCP server (mcp-videokraf
   python3 -I adzim_otak.py          (the launcher `videokraf` starts it)
 
 State lives in ~/Library/Application Support/VideoKraf/adzim/ (ADZIM_DIR): port, token (mode 600, written by the
-launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log."""
+launcher), settings.json (the brain picked), sessions.json, history.json, work/ (the brains' folder), otak.log,
+unfinished.json (a job cut off by Stop, the time limit or the app closing: "continue" goes on with it)."""
 import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
+
+# agent_jobs.py: beside this file in a build; in the repo, in adzim-agent beside it (python -I leaves both out)
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[2] / "adzim-agent" / "brain")]
+import agent_jobs as jobs
+from agent_jobs import Cut, Job
 
 # UTF-8 everywhere, not the PC's code page (cp1252 on Windows, which lacks many characters an answer, a file name or a
 # tool's output can hold): the log (this program's stdout), the files it keeps, and what it reads from each tool
@@ -47,8 +53,9 @@ def exe(name):
     Claude Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
     local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
     return shutil.which(name) or (str(local) if local.exists() else name)
-TIMEOUT = 5 * 60 * 60                   # one message at most this long (5 hours)
-TOO_LONG = "This job ran for 5 hours, the most one message may take, so it was stopped. Ask for a smaller part of it."
+TIMEOUT = jobs.LIMIT                    # one message at most this long (5 hours; "continue" gives it 5 more)
+UNFINISHED = jobs.Unfinished(DIR)
+CURRENT = {"job": None}
 CONTEXT_LINES = 10                      # chat lines handed to a brain the editor just switched to
 
 
@@ -215,7 +222,40 @@ def model_refused(err):
     return not needs_login(e) and any(w in e for w in MODEL_WORDS)
 
 
-def run_claude(prompt, session, images=(), model="", effort=""):
+def app_alive():
+    """whether PremiereAI's control channel still takes a connection"""
+    try:
+        port = int((DIR / "port").read_text().strip())
+        with socket.create_connection(("127.0.0.1", port), 2): return True
+    except (OSError, ValueError):
+        return False
+
+
+def watch_job(p, job):
+    """cuts the job off when the panel's Stop is pressed (its `stop` file), at the time limit, or when PremiereAI
+    closes (its control channel gone for 15 s)"""
+    gone, last_check = 0, 0.0
+    while p.poll() is None:
+        if (DIR / "stop").exists():
+            (DIR / "stop").unlink(missing_ok=True)
+            job.cut = "stopped"; jobs.kill_tree(p); log("stopped by the editor"); return
+        if job.too_long():
+            job.cut = "too_long"; jobs.kill_tree(p); log("the job reached the time limit"); return
+        if time.time() - last_check > 5:
+            last_check = time.time()
+            gone = 0 if app_alive() else gone + 1
+            if gone >= 3:
+                job.cut = "closed"; jobs.kill_tree(p); log("PremiereAI closed during the job"); return
+        time.sleep(0.3)
+
+
+def quiet_job(brain, session):
+    """a job no one watches (a usage refresh, /compact, a step being fixed): its own progress line is not shown"""
+    return Job(brain, LABEL[brain], "", session)
+
+
+def run_claude(prompt, session, images=(), model="", effort="", job=None):
+    job = job or quiet_job("claude", session)
     vk_cmd, vk_args = videokraf_server()
     mcp = {"mcpServers": {"videokraf": {"command": vk_cmd, "args": vk_args, "env": mcp_env()},
                           "studio": {"command": sys.executable, "args": ["-I", str(HERE / "studio_mcp.py")], "env": mcp_env()}}}
@@ -230,12 +270,13 @@ def run_claude(prompt, session, images=(), model="", effort=""):
     if session: args += ["--resume", session]
     env = {**os.environ, "MCP_TOOL_TIMEOUT": str(TIMEOUT * 1000)}   # a render can take minutes
     p = subprocess.Popen(args, cwd=WORK, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
+    threading.Thread(target=watch_job, args=(p, job), daemon=True).start()
     err = ""
-    text, new_session, t0, usage = None, session, time.time(), {}
+    text, usage = None, {}
     for line in p.stdout:
         try: m = json.loads(line)
         except ValueError: continue
-        new_session = m.get("session_id") or new_session
+        job.seen_session(m.get("session_id"))
         if m.get("type") == "rate_limit_event":
             info = m.get("rate_limit_info") or {}
             win = info.get("unifiedWindows") or {}
@@ -244,7 +285,8 @@ def run_claude(prompt, session, images=(), model="", effort=""):
                                [{"label": info.get("rateLimitType", "limit"), "used": float(info.get("utilization") or 0), "resets": info.get("resetsAt")}]
         if m.get("type") == "assistant":
             for c in (m.get("message") or {}).get("content") or []:
-                if c.get("type") == "tool_use": status(tool_label(c.get("name"), c.get("input")))
+                if c.get("type") == "tool_use": job.step(tool_label(c.get("name"), c.get("input")))
+                elif c.get("type") == "text": job.said(c.get("text"))
         if m.get("type") == "result":
             # an error (an expired login, a bad model) comes as the result text, not on stderr
             if m.get("is_error"): text, err = None, str(m.get("result") or "")
@@ -253,12 +295,11 @@ def run_claude(prompt, session, images=(), model="", effort=""):
             ctx = sum(int(last.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")) + int(last.get("output_tokens") or 0)
             limit = max([int(v.get("contextWindow") or 0) for v in (m.get("modelUsage") or {}).values()] or [0])
             if limit: usage["context"] = {"used": ctx, "limit": limit}
-        if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
-    if time.time() - t0 > TIMEOUT: raise RuntimeError(TOO_LONG)
+    if job.cut: raise Cut(job)
     if text is None:
         raise RuntimeError((err or p.stderr.read() or "Claude Code stopped").strip()[-300:])
-    return text, new_session, usage
+    return text, job.session, usage
 
 
 def codex_usage(thread):
@@ -281,7 +322,8 @@ def codex_usage(thread):
     return usage
 
 
-def run_codex(prompt, thread, images=(), model="", effort=""):
+def run_codex(prompt, thread, images=(), model="", effort="", job=None):
+    job = job or quiet_job("chatgpt", thread)
     out = tempfile.NamedTemporaryFile(prefix="adzim-", suffix=".txt", delete=False).name
     vk_cmd, vk_args = videokraf_server()
     cfg = ["-c", f'mcp_servers.videokraf.command={toml(vk_cmd)}',
@@ -307,20 +349,26 @@ def run_codex(prompt, thread, images=(), model="", effort=""):
             "-C", str(WORK), "-o", out, *cfg, *pics]
     args = base + (["resume", thread, prompt] if thread else [prompt])
     p = subprocess.Popen(args, cwd=WORK, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **UTF8, **NO_WINDOW)
-    new_thread, t0, err = thread, time.time(), ""
+    threading.Thread(target=watch_job, args=(p, job), daemon=True).start()
+    err = ""
     for line in p.stdout:
         try: m = json.loads(line)
         except ValueError: continue
-        new_thread = m.get("thread_id") or new_thread
+        job.seen_session(m.get("thread_id"))
         item = m.get("item") or {}
-        if m.get("type") == "item.started" and "tool" in str(item.get("type", "")):
-            status(tool_label(item.get("tool") or item.get("name") or "", item.get("arguments")))
+        if m.get("type") == "item.started":
+            kind = str(item.get("type", ""))
+            if kind == "command_execution": job.step("Running a command")
+            elif kind == "file_change": job.step("Writing files")
+            elif kind == "web_search": job.step("Searching the web")
+            elif "tool" in kind: job.step(tool_label(item.get("tool") or item.get("name") or "", item.get("arguments")))
+        if m.get("type") == "item.completed" and item.get("type") == "agent_message": job.said(item.get("text"))
         if m.get("type") in ("error", "turn.failed"): err = json.dumps(m, ensure_ascii=False)[:300]
-        if time.time() - t0 > TIMEOUT: p.kill(); break
     p.wait()
     try: text = Path(out).read_text(encoding="utf-8", errors="replace").strip()
     finally: Path(out).unlink(missing_ok=True)
-    if time.time() - t0 > TIMEOUT: raise RuntimeError(TOO_LONG)
+    if job.cut: raise Cut(job)
+    new_thread = job.session
     if p.returncode != 0 and not text:
         raise RuntimeError(err or (p.stderr.read() or "Codex stopped").strip()[-300:])
     try: usage = codex_usage(new_thread)
@@ -594,8 +642,12 @@ def usable_model(brain, model):
     return model
 
 
-def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
+def answer(msgs, brain, sessions, history, last_brain, model="", effort="", job=None, left=None):
     model = usable_model(brain, model)
+    if left:   # "continue": the cut-off job, told what was done and the timeline as it is now
+        prompt = jobs.resume_prompt(left, "PremiereAI", "timeline", extra=f"Current state:\n{state()}")
+        status(f"{NAME} is carrying on ({LABEL[brain]})")
+        return finish_answer(prompt, [], brain, sessions, model, effort, job)
     parts = [f"Current state:\n{state()}"]
     if sessions.get("summary") and not sessions.get(brain):   # a fresh session after /compact: the project's memory
         parts.append(f"(Your memory of this project, compacted at the editor's request:\n{sessions['summary']})")
@@ -612,18 +664,22 @@ def answer(msgs, brain, sessions, history, last_brain, model="", effort=""):
                      "an 'original' path can be imported into the project when needed):\n" + "\n".join(refs))
     prompt = "\n\n".join(parts)
     status(f"{NAME} is thinking ({LABEL[brain]}{' · ' + model if model else ''}{' · ' + effort if effort else ''})")
+    return finish_answer(prompt, images, brain, sessions, model, effort, job)
+
+
+def finish_answer(prompt, images, brain, sessions, model, effort, job):
     run = run_codex if brain == "chatgpt" else run_claude
     try:
-        text, sessions[brain], usage = run(prompt, sessions.get(brain), images, model, effort)
+        text, sessions[brain], usage = run(prompt, job.session if job else sessions.get(brain), images, model, effort, job)
     except RuntimeError as e:
         # a model or effort this account's plan doesn't offer: once more with the account's own defaults
-        if not (model or effort) or not model_refused(e): raise
+        if not (model or effort) or not model_refused(e) or (job and job.steps): raise
         log(f"{brain}: {model or '(default model)'} {effort or ''} refused ({e}); again with this account's defaults")
         if brain == "chatgpt": fresh_catalog(force=True)
         try: call("adzim.settings", {"brain": brain, "model": "", "effort": ""})
         except Exception: pass
         model, effort = "", ""
-        text, sessions[brain], usage = run(prompt, sessions.get(brain), images, model, effort)
+        text, sessions[brain], usage = run(prompt, job.session if job else sessions.get(brain), images, model, effort, job)
     if usage: publish_usage(brain, usage)
     # The fast way (as Aiman in VibeVideo): an answer of `fc:` lines is run here, one step at a time, so the editor
     # sees each change land; a step PremiereAI refuses goes back to the brain to fix (at most twice)
@@ -861,7 +917,11 @@ def main():
     sessions, history = {}, []          # the open project's, loaded once PremiereAI answers
     proj, proj_checked = None, 0.0
     connected, gone_since, last_brain = False, None, settings.get("last_brain")
-    def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them
+    told_left = False
+    def quit_now(*_):   # launchd ends the brain together with the app: the chat goes with them, a running job is kept
+        job = CURRENT.get("job")
+        if job and not job.done:
+            job.cut = "closed"; UNFINISHED.keep(job)
         save_project(proj, history, sessions)
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
@@ -887,6 +947,11 @@ def main():
                 proj = project_path() or ""
                 history, sessions = load_project(proj); show_chat(history); proj_checked = time.time()
                 log(f"project: {proj or '(not saved yet)'}, {len(history)} messages")
+                left = UNFINISHED.get()
+                if left and left.get("reason") == "closed" and not told_left:   # the app closed during a job
+                    told_left = True
+                    try: call("adzim.reply", {"text": jobs.resume_note(left, "PremiereAI")})
+                    except Exception: pass
             cur = call("adzim.settings") or {}
             brain, model, effort = cur.get("brain", DEFAULT_BRAIN), cur.get("model", ""), cur.get("effort", "")
             media_tick(proj or "", cur)
@@ -929,11 +994,25 @@ def main():
         for t in texts: history.append({"who": "editor", "text": t, "brain": brain, "t": time.time()})
         log(f"message ({brain}): {texts[-1][:120]!r}")
         t0, login = time.time(), None
+        left = UNFINISHED.get()
+        going_on = bool(left) and len(msgs) == 1 and not msgs[0].get("files") and jobs.wants_continue(msgs[0]["text"])
+        if left and not going_on: UNFINISHED.drop()   # a new request: the cut-off job is left as it is
+        session = left["session"] if going_on and left.get("brain") == brain and left.get("session") else sessions.get(brain)
+        job = Job(brain, LABEL[brain], left["request"] if going_on else "\n".join(m["text"] for m in msgs), session, status, None,
+                  before=left if going_on else None)
+        def keep_session(sid, brain=brain):
+            sessions[brain] = sid; save_project(proj, history, sessions)
+        job.on_session = keep_session
+        CURRENT["job"] = job; job.start_ticking()
         try:
             if len(msgs) == 1 and msgs[0]["text"].strip().lower() in COMPACT_WORDS:
                 reply = compact(brain, sessions, model, effort)
             else:
-                reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort)
+                reply = answer(msgs, brain, sessions, history[:-len(texts)], last_brain, model, effort, job, left if going_on else None)
+            UNFINISHED.drop()
+        except Cut as cut:
+            rec = UNFINISHED.keep(cut.job)
+            reply = ((cut.job.partial() + "\n\n") if cut.job.partial() else "") + jobs.cut_note(rec, "PremiereAI")
         except Exception as e:
             if needs_login(e):
                 login = brain
@@ -942,9 +1021,15 @@ def main():
                          "Finish there, then send your message again." if brain == "chatgpt" else
                          f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
                          f"a {'command window' if WIN else 'Terminal'} opens, finish the login there, then send your message again.")
+            elif job.steps:
+                # it failed part way (a lost connection): what it did is kept, and "continue" goes on with it
+                job.cut = "error"; rec = UNFINISHED.keep(job)
+                reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}\n\n" + jobs.cut_note(rec, "PremiereAI")
             else:
                 reply = f"Sorry, the {LABEL.get(brain, brain)} brain ran into a problem: {str(e)[:200]}"
             log(f"error: {e}")
+        finally:
+            job.finish(); CURRENT["job"] = None
         last_brain = brain; settings["last_brain"] = brain
         history.append({"who": "adzim", "text": reply, "brain": brain, "t": time.time()})
         write_json(DIR / "sessions.json", sessions); write_json(DIR / "history.json", history); write_json(DIR / "settings.json", settings)

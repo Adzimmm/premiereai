@@ -638,6 +638,20 @@ impl Chat {
         self.activity = all;
     }
 
+    /// Stop pressed while the brain works: a `stop` flag file in the Agent's folder, which the brain watches. Returns
+    /// whether there was a job to stop.
+    fn request_stop(&mut self) -> bool {
+        if !self.busy {
+            return false;
+        }
+        if let Some(d) = adzim_dir() {
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(d.join("stop"), b"1");
+        }
+        self.status = "Stopping…".to_string();
+        true
+    }
+
     /// One control request for the panel (`adzim.*`), or None when the method is not ours.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<Result<Value, String>> {
         let r = match method {
@@ -676,7 +690,7 @@ impl Chat {
                 }
                 if let Some(l) = p.get("line").and_then(Value::as_str) {
                     self.status = l.chars().take(200).collect();
-                    let line = self.status.clone();
+                    let line = history_step(&self.status);
                     self.log(line, "step");
                 }
                 Ok(Value::Null)
@@ -788,6 +802,8 @@ impl Chat {
                 self.lines.extend(waiting);
                 Ok(json!({ "lines": self.lines.len() }))
             }
+            // the same as the Stop button: the brain ends the job it is on and keeps what it did for "continue"
+            "adzim.stop" => Ok(json!({ "stopping": self.request_stop() })),
             "adzim.history" => Ok(json!({
                 "messages": self.lines.iter().map(|l| json!({
                     "id": l.id, "from": if l.from_editor { "editor" } else { "ai" }, "text": l.text, "files": l.files, "t": l.t
@@ -907,6 +923,17 @@ pub fn proxy_tick(app: &mut FilmcraftApp, ctx: &egui::Context) {
 // touched: it always reads the originals at full resolution. Standard puts back the settings Lite replaced.
 
 /// VideoKraf's Adzim folder (`~/Library/Application Support/VideoKraf/adzim`).
+/// The step a progress line names, for History: without the time and count the brain adds after it
+/// ("Placing a clip on the timeline · 12 min · 34 steps done"), so the line's updates while one step runs long are one
+/// entry.
+fn history_step(status: &str) -> String {
+    let mut parts: Vec<&str> = status.split(" · ").collect();
+    while parts.len() > 1 && parts.last().is_some_and(|s| s.ends_with(" done") || s.ends_with(" min") || s.ends_with(" s")) {
+        parts.pop();
+    }
+    parts.join(" · ")
+}
+
 fn adzim_dir() -> Option<std::path::PathBuf> {
     filmcraft_engine::autosave::default_data_dir().map(|d| d.join("adzim"))
 }
@@ -1330,7 +1357,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 10.0))));
     let ui = &mut child;
     let mut want_pick = false;
-    let (mut edit_resp, mut send_resp, mut add_resp) = (None, None, None);
+    let (mut edit_resp, mut send_resp, mut add_resp, mut stop_resp) = (None, None, None, None);
     let chat = &mut app.adzim;
     chat.rect = Some(rect);
     chat.shown_frame = frame_nr;
@@ -2081,6 +2108,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // are checked first: otherwise Shift+Enter would send too
     let plain = ui.input(|i| !i.modifiers.shift && !i.modifiers.alt);
     let mut send = false;
+    let mut stop = false;
     let composer =
         egui::Frame::new().fill(t.field_bg).stroke(Stroke::new(1.0, focus_stroke)).corner_radius(14.0).inner_margin(Margin::symmetric(8, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2198,11 +2226,21 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_send = !chat.draft.trim().is_empty() || !chat.attachments.is_empty();
-                    let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Send (Enter)");
-                    if s.clicked() {
-                        send = true;
+                    if chat.busy && !can_send {
+                        // while it works: Stop (what it did is kept; "continue" goes on from there)
+                        let s = round_button(ui, "adzim-stop", Icon::Square, 30.0, Some(t.accent), Color32::WHITE, &t, true)
+                            .on_hover_text("Stop (what it did is kept: send \"continue\" to carry on)");
+                        if s.clicked() {
+                            stop = true;
+                        }
+                        stop_resp = Some(s);
+                    } else {
+                        let s = round_button(ui, "adzim-send", Icon::ArrowUp, 30.0, Some(t.accent), Color32::WHITE, &t, can_send).on_hover_text("Send (Enter)");
+                        if s.clicked() {
+                            send = true;
+                        }
+                        send_resp = Some(s);
                     }
-                    send_resp = Some(s);
                 });
             });
         });
@@ -2213,6 +2251,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if send {
         chat.send();
+    }
+    if stop {
+        chat.request_stop();
     }
     if login_now {
         chat.start_login();
@@ -2234,6 +2275,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if let Some(r) = &send_resp {
         app.auto.add_response("adzim.send", r, "Send");
+    }
+    if let Some(r) = &stop_resp {
+        app.auto.add_response("adzim.stop", r, "Stop");
     }
     if let Some(r) = &add_resp {
         app.auto.add_response("adzim.attach", r, "Add references");
@@ -2522,4 +2566,19 @@ pub fn release_notes(app: &mut FilmcraftApp, ctx: &egui::Context) {
 /// "2026-12-04" -> "4 Dec 2026"
 fn nice_date(d: &str) -> String {
     chrono::NaiveDate::parse_from_str(d.get(..10).unwrap_or(d), "%Y-%m-%d").map_or_else(|_| d.to_string(), |x| x.format("%-d %b %Y").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history_step;
+
+    #[test]
+    fn history_keeps_one_entry_per_step_while_its_time_and_count_change() {
+        let a = history_step("Placing a clip on the timeline (Claude) · 2 min · 5 steps done");
+        let b = history_step("Placing a clip on the timeline (Claude) · 3 min · 5 steps done");
+        assert_eq!(a, b);
+        assert!(a.starts_with("Placing a clip"));
+        // a status whose own words hold the separator keeps them
+        assert_eq!(history_step("Agent is thinking (Claude · opus)"), "Agent is thinking (Claude · opus)");
+    }
 }
