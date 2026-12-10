@@ -4,23 +4,34 @@
 # (adzim-agent). The repos sit side by side, as on Windows:
 #   ~/Developer/filmcraft-adzim  vektorkraf-adzim  wordkraf-adzim  effectkraf-adzim  adzim-agent
 # A repo that is missing is cloned (from the editor's own GitHub, branch adzim).
-#   adzim/update-mac.sh [--only PremiereAI,EffectAI] [--skip-build]
+#   adzim/update-mac.sh [--only PremiereAI,EffectAI] [--skip-build] [--release ailauncher-0.21.1]
+# --release TAG also zips each app built (<App>-macos-<arch>.zip) and uploads it to that GitHub release of premiereai,
+# beside the Windows setup (needs the GitHub CLI, signed in: brew install gh && gh auth login).
 set -e
 HERE=${0:A:h:h}
 BASE=${HERE:h}
 OWNER=Adzimmm
-ONLY=""; SKIP=()
+ONLY=""; SKIP=(); TAG=""
 while (( $# )); do
-  case $1 in --only) ONLY=$2; shift;; --skip-build) SKIP=(--skip-build);; *) echo "unknown argument: $1"; exit 2;; esac; shift
+  case $1 in
+    --only) ONLY=$2; shift;;
+    --skip-build) SKIP=(--skip-build);;
+    --release) TAG=$2; shift;;
+    *) echo "unknown argument: $1"; exit 2;;
+  esac; shift
 done
-# folder, GitHub repo, app name ("" = no app of its own)
-REPOS=(adzim-agent adzim-agent ""
+if [[ -n $TAG ]]; then
+  command -v gh >/dev/null || { echo "--release needs the GitHub CLI: brew install gh && gh auth login"; exit 1; }
+  gh release view "$TAG" -R $OWNER/premiereai >/dev/null || { echo "no release $TAG in $OWNER/premiereai"; exit 1; }
+fi
+# folder, GitHub repo, app name ("-" = no app of its own; zsh drops empty words, so not "")
+REPOS=(adzim-agent adzim-agent -
        filmcraft-adzim premiereai PremiereAI
        vektorkraf-adzim vectorai VectorAI
        wordkraf-adzim wordai WordAI
        effectkraf-adzim effectai EffectAI)
 
-for dir repo app in $REPOS; do
+for dir repo app in "${REPOS[@]}"; do
   if [[ ! -d $BASE/$dir/.git ]]; then
     echo "==> cloning $repo into $BASE/$dir"
     git clone --branch adzim "https://github.com/$OWNER/$repo.git" "$BASE/$dir"
@@ -30,10 +41,35 @@ for dir repo app in $REPOS; do
   fi
 done
 
-for dir repo app in $REPOS; do
-  [[ -z $app ]] && continue
+BUILT=()
+for dir repo app in "${REPOS[@]}"; do
+  [[ $app == - ]] && continue
   [[ -n $ONLY && ",$ONLY," != *",$app,"* ]] && continue
   echo "==> building $app"
-  zsh "$BASE/$dir/adzim/make_app.sh" $SKIP
+  zsh "$BASE/$dir/adzim/make_app.sh" "${SKIP[@]}"
+  BUILT+=($app)
 done
-echo "All done: the apps are in /Applications"
+echo "Installed in /Applications: ${BUILT[*]}"
+
+if [[ -n $TAG ]]; then
+  ARCH=$(uname -m)   # arm64 on Apple silicon
+  OUT=$(mktemp -d)
+  for app in $BUILT; do
+    zip="$OUT/$app-macos-$ARCH.zip"
+    echo "==> uploading $app-macos-$ARCH.zip to $TAG"
+    ditto -c -k --keepParent "/Applications/$app.app" "$zip"
+    gh release upload "$TAG" "$zip" --clobber -R $OWNER/premiereai
+  done
+  rm -rf "$OUT"
+  # the release notes: how to install the Mac apps, once
+  NOTES=$(gh release view "$TAG" -R $OWNER/premiereai --json body -q .body)
+  if [[ $NOTES != *"Install on a Mac"* ]]; then
+    MAC="**Install on a Mac:** download the \`<App>-macos-$ARCH.zip\` you want, unzip it, move the app to /Applications, then right-click it and choose **Open** the first time (the apps are ad-hoc signed)."
+    print -r -- "${NOTES/\#\# System requirements/$MAC
+
+## System requirements}" > "$OUT.md"
+    gh release edit "$TAG" -R $OWNER/premiereai --notes-file "$OUT.md"; rm -f "$OUT.md"
+  fi
+  gh release edit "$TAG" -R $OWNER/premiereai --title "$(gh release view "$TAG" -R $OWNER/premiereai --json name -q .name | sed 's/ (Windows)$//') (Windows and Mac)"
+  echo "Done: the Mac apps are in release $TAG"
+fi
