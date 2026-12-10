@@ -21,11 +21,25 @@ mod robot_rgba;
 
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, vec2};
 
+/// The logo's red (the robot's tile, the exe's icon).
 const ACCENT: Color32 = Color32::from_rgb(0xe8, 0x44, 0x5f);
-const BG: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1d);
-const CARD: Color32 = Color32::from_rgb(0x26, 0x26, 0x26);
-const DIM: Color32 = Color32::from_rgb(0x9a, 0x9a, 0x9a);
+const BG: Color32 = Color32::from_rgb(0x1b, 0x1a, 0x21);
+const CARD: Color32 = Color32::from_rgb(0x23, 0x22, 0x29);
+const LINE: Color32 = Color32::from_rgb(0x30, 0x2f, 0x38);
+const BTN: Color32 = Color32::from_rgb(0x2d, 0x2c, 0x34);
+const TEXT: Color32 = Color32::from_rgb(0xec, 0xec, 0xf1);
+const DIM: Color32 = Color32::from_rgb(0x8f, 0x8e, 0x99);
 const GREEN: Color32 = Color32::from_rgb(0x3f, 0xd0, 0x8a);
+/// Problems, as text (lighter than ACCENT, for contrast on the cards).
+const ERR: Color32 = Color32::from_rgb(0xff, 0x7a, 0x8c);
+/// The buttons; PURPLE_TEXT is the same colour light enough for text on BG.
+const PURPLE: Color32 = Color32::from_rgb(0x6d, 0x5c, 0xf6);
+const PURPLE_TEXT: Color32 = Color32::from_rgb(0x9d, 0x8c, 0xff);
+/// The header's glow, left and right.
+const HEAD_L: Color32 = Color32::from_rgb(0x26, 0x21, 0x40);
+const HEAD_R: Color32 = Color32::from_rgb(0x3d, 0x20, 0x46);
+const HEAD_H: f32 = 112.0;
+const FOOT_H: f32 = 68.0;
 const CHECK_EVERY: f64 = 30.0 * 60.0;
 
 /// One app installed beside AiClient.
@@ -34,6 +48,8 @@ struct App {
     dir: PathBuf,
     version: String,
     color: Color32,
+    /// Its own logo (`adzim\icon.png`), once loaded; without one, its first letter on `color`.
+    icon: Option<egui::TextureHandle>,
 }
 
 /// What the release repo says.
@@ -78,7 +94,7 @@ impl SignIn {
             Self::In => ("Signed in", GREEN),
             Self::Out => ("Signed out", DIM),
             Self::Missing => ("Not installed", DIM),
-            Self::Unknown => ("Unknown", ACCENT),
+            Self::Unknown => ("Unknown", ERR),
         }
     }
 }
@@ -156,7 +172,7 @@ fn find_apps(root: &Path) -> (Vec<App>, String, bool) {
         } else {
             ACCENT
         };
-        if is_client { &mut client } else { &mut own }.push(App { name, dir, version, color });
+        if is_client { &mut client } else { &mut own }.push(App { name, dir, version, color, icon: None });
     }
     let owner = client.is_empty() && !own.is_empty();
     let mut apps = if owner { own } else { client };
@@ -452,14 +468,282 @@ fn robot_icon(size: u32) -> egui::IconData {
     egui::IconData { rgba: robot_rgba::robot_rgba(size, [ACCENT.r(), ACCENT.g(), ACCENT.b()]), width: size, height: size }
 }
 
-fn button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
-    let mut b = egui::Button::new(RichText::new(text).font(FontId::proportional(14.0)).color(Color32::WHITE))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(vec2(96.0, 34.0));
-    if let Some(f) = fill {
-        b = b.fill(f);
+/// A rectangle shaded from `left` to `right` along its top, fading to `bottom` (the header's glow).
+fn gradient(p: &egui::Painter, r: egui::Rect, left: Color32, right: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), left);
+    m.colored_vertex(r.right_top(), right);
+    m.colored_vertex(r.left_bottom(), bottom);
+    m.colored_vertex(r.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    p.add(egui::Shape::mesh(m));
+}
+
+/// A button: `primary` is the purple one, the rest are quiet.
+fn btn(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
+    let (fill, stroke) = if primary { (PURPLE, egui::Stroke::NONE) } else { (BTN, egui::Stroke::new(1.0, LINE)) };
+    ui.add(
+        egui::Button::new(RichText::new(text).font(FontId::proportional(13.5)).color(TEXT))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(vec2(80.0, 34.0)),
+    )
+}
+
+/// A button drawn as text only.
+fn text_btn(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).font(FontId::proportional(13.5)).color(DIM)).frame(false))
+}
+
+/// A small grey tag (the version).
+fn pill(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::new()
+        .fill(BTN)
+        .stroke(egui::Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| ui.label(RichText::new(text).font(FontId::proportional(11.5)).color(DIM)));
+}
+
+/// The window's ✕ (`close`) or – (minimize): it has no title bar of its own.
+fn window_button(ui: &mut egui::Ui, close: bool) -> egui::Response {
+    let name = if close { "Close" } else { "Minimize" };
+    let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let lit = resp.hovered() || resp.has_focus();
+    if lit {
+        ui.painter().rect_filled(r, CornerRadius::same(7), BTN);
     }
-    ui.add(b)
+    let (k, s) = (r.center(), 5.5);
+    let st = egui::Stroke::new(1.5, if lit { TEXT } else { DIM });
+    if close {
+        ui.painter().line_segment([k + vec2(-s, -s), k + vec2(s, s)], st);
+        ui.painter().line_segment([k + vec2(-s, s), k + vec2(s, -s)], st);
+    } else {
+        ui.painter().line_segment([k + vec2(-s, 0.0), k + vec2(s, 0.0)], st);
+    }
+    resp.on_hover_text(name)
+}
+
+/// The setup's uninstaller beside the hub (Inno Setup's `unins000.exe`), if it was installed with the setup.
+fn uninstaller(root: &Path) -> Option<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            n.starts_with("unins") && n.ends_with(".exe")
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// A section's name, in capitals over its card.
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(18.0);
+    ui.label(RichText::new(text.to_uppercase()).font(FontId::proportional(11.5)).strong().color(DIM));
+    ui.add_space(8.0);
+}
+
+/// A rounded card that holds rows.
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(16, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// The line between two rows of a card, across the whole card.
+fn divider(ui: &mut egui::Ui) {
+    let x = ui.max_rect().x_range();
+    ui.painter().hline(egui::Rangef::new(x.min - 16.0, x.max + 16.0), ui.cursor().top(), egui::Stroke::new(1.0, LINE));
+}
+
+/// One row of a card: a picture if any, a title over a grey line, and the row's controls on the right.
+fn row(ui: &mut egui::Ui, tile: Option<&dyn Fn(&egui::Painter, egui::Rect)>, title: &str, desc: RichText, right: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(12.0);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::left_to_right(Align::Center), |ui| {
+        if let Some(paint) = tile {
+            let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
+            paint(ui.painter(), r);
+            ui.add_space(6.0);
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(RichText::new(title).font(FontId::proportional(14.5)).color(TEXT));
+            ui.label(desc.font(FontId::proportional(12.0)));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
+    ui.add_space(12.0);
+}
+
+/// A short grey note under a card.
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(text).font(FontId::proportional(12.0)).color(DIM));
+}
+
+/// What each app is for, under its name.
+fn app_kind(name: &str) -> &'static str {
+    if name.starts_with("Premiere") {
+        "Video editing"
+    } else if name.starts_with("Vector") {
+        "Vector design"
+    } else if name.starts_with("Word") {
+        "Documents"
+    } else {
+        "App"
+    }
+}
+
+impl Hub {
+    /// Each app's own logo, `adzim\icon.png` in its folder (adzim/build-windows.ps1 puts it there).
+    fn load_icons(&mut self, ctx: &egui::Context) {
+        for a in &mut self.apps {
+            let Some(d) = std::fs::read(a.dir.join("adzim/icon.png")).ok().and_then(|b| eframe::icon_data::from_png_bytes(&b).ok()) else {
+                continue;
+            };
+            let img = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba);
+            a.icon = Some(ctx.load_texture(format!("app-icon-{}", a.name), img, egui::TextureOptions::LINEAR));
+        }
+    }
+
+    fn update_rows(&self, ui: &mut egui::Ui, install_now: &mut Option<Latest>, check_again: &mut bool) {
+        let installed = self.installed();
+        if let Some(st) = &self.install {
+            let (pct, ready, error) = st.lock().map(|s| (s.pct, s.ready, s.error.clone())).unwrap_or((None, false, String::new()));
+            if !error.is_empty() {
+                row(ui, None, "The update did not finish", RichText::new(error).color(ERR), |_| {});
+            } else if ready {
+                row(ui, None, "Installing…", RichText::new("AiClient opens again when it's done.").color(DIM), |_| {});
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                let p = pct.unwrap_or(0.0);
+                row(ui, None, "Downloading the update…", RichText::new(format!("{:.0}%", p * 100.0)).color(DIM), |ui| {
+                    ui.add(egui::Spinner::new().size(16.0));
+                });
+                ui.add(egui::ProgressBar::new(p).fill(PURPLE).desired_height(6.0));
+                ui.add_space(14.0);
+            }
+            return;
+        }
+        match &self.check {
+            None | Some(Check::Checking(_)) => {
+                row(ui, None, "Checking for updates…", RichText::new(format!("Installed: version {installed}")).color(DIM), |ui| {
+                    ui.add(egui::Spinner::new().size(16.0));
+                });
+            }
+            Some(Check::Failed(e)) => {
+                row(ui, None, "Couldn't check for updates", RichText::new(e).color(DIM), |ui| *check_again = btn(ui, "Try again", false).clicked());
+            }
+            Some(Check::Done(l)) if newer(&l.version, &installed) => {
+                let desc = if l.notes.is_empty() { format!("You have version {installed}.") } else { l.notes.clone() };
+                row(ui, None, &format!("AiClient {} is available", l.version), RichText::new(desc).color(DIM), |ui| {
+                    if cfg!(windows) && l.installer.starts_with("https://") {
+                        if btn(ui, "Update now", true).clicked() {
+                            *install_now = Some(l.clone());
+                        }
+                    } else if btn(ui, "Download", true).clicked() {
+                        open_url(&l.page);
+                    }
+                });
+            }
+            Some(Check::Done(_)) => {
+                row(ui, None, "Up to date", RichText::new(format!("• Version {installed}")).color(GREEN), |ui| {
+                    *check_again = btn(ui, "Check again", false).clicked();
+                });
+            }
+        }
+    }
+
+    fn apps_rows(&self, ui: &mut egui::Ui, open: &mut Option<usize>) {
+        if self.apps.is_empty() {
+            row(ui, None, "No apps found", RichText::new(format!("Nothing to open in {}", self.root.display())).color(DIM), |_| {});
+        }
+        let latest = match &self.check {
+            Some(Check::Done(l)) => Some(l.version.clone()),
+            _ => None,
+        };
+        for (i, a) in self.apps.iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            let letter = a.name.chars().next().unwrap_or('?').to_string();
+            let paint = |p: &egui::Painter, r: egui::Rect| match &a.icon {
+                Some(t) => {
+                    p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    p.rect_filled(r, CornerRadius::same(10), a.color);
+                    p.text(r.center(), egui::Align2::CENTER_CENTER, &letter, FontId::proportional(19.0), Color32::WHITE);
+                }
+            };
+            let kind = app_kind(&a.name);
+            let desc = match &latest {
+                Some(v) if newer(v, &a.version) => RichText::new(format!("{kind} · version {} · {v} available", a.version)).color(ERR),
+                Some(_) => RichText::new(format!("{kind} · version {} · up to date", a.version)).color(GREEN),
+                None => RichText::new(format!("{kind} · version {}", a.version)).color(DIM),
+            };
+            row(ui, Some(&paint), &a.name, desc, |ui| {
+                if btn(ui, "Open", true).clicked() {
+                    *open = Some(i);
+                }
+            });
+        }
+    }
+
+    fn accounts_rows(&mut self, ui: &mut egui::Ui, sign_out: &mut bool) {
+        let a = &mut self.accounts;
+        for (i, (name, s)) in [("Claude", a.claude), ("ChatGPT", a.chatgpt)].into_iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            let (text, color) = s.label();
+            row(ui, None, name, RichText::new(format!("• {text}")).color(color), |ui| {
+                if s == SignIn::Checking {
+                    ui.add(egui::Spinner::new().size(14.0));
+                }
+            });
+        }
+        divider(ui);
+        let any_in = matches!(a.claude, SignIn::In | SignIn::Unknown) || matches!(a.chatgpt, SignIn::In | SignIn::Unknown);
+        if a.confirm {
+            row(ui, None, "Sign out of both?", RichText::new("Claude and ChatGPT, for every app on this computer.").color(DIM), |ui| {
+                if btn(ui, "Sign out", true).clicked() {
+                    *sign_out = true;
+                }
+                if btn(ui, "Cancel", false).clicked() {
+                    a.confirm = false;
+                }
+            });
+        } else {
+            let desc = if a.signing_out {
+                "Signing out…"
+            } else if any_in {
+                "Signs out every app on this computer at once."
+            } else {
+                "Nobody is signed in on this computer."
+            };
+            row(ui, None, "Sign out of both", RichText::new(desc).color(DIM), |ui| {
+                if a.signing_out {
+                    ui.add(egui::Spinner::new().size(14.0));
+                } else if any_in && btn(ui, "Sign out…", false).clicked() {
+                    a.confirm = true;
+                }
+            });
+        }
+    }
 }
 
 impl eframe::App for Hub {
@@ -479,203 +763,142 @@ impl eframe::App for Hub {
         let busy = self.install.is_some() || matches!(self.check, Some(Check::Checking(_))) || self.accounts.rx.is_some();
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(if busy { 250 } else { 5000 }));
 
-        egui::Frame::new().fill(BG).inner_margin(Margin::same(22)).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
-            // ---- header
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
-                if self.owner {
-                    robot(ui.painter(), r.center(), 20.0, ACCENT);
-                } else {
-                    ui.painter().circle_filled(r.center(), 20.0, ACCENT);
-                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(22.0), Color32::WHITE);
-                }
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(self.title()).font(FontId::proportional(22.0)).strong().color(Color32::WHITE));
-                    let v = self.installed();
-                    let sub = match (self.apps.len(), self.owner) {
-                        (0, _) => "No apps found".to_string(),
-                        (1, true) => "1 app".to_string(),
-                        (n, true) => format!("{n} apps"),
-                        _ => format!("Version {v}"),
-                    };
-                    ui.label(RichText::new(sub).font(FontId::proportional(13.0)).color(DIM));
-                });
-            });
-            ui.add_space(14.0);
+        let ctx = ui.ctx().clone();
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let full = ui.max_rect();
+        let p = ui.painter().clone();
+        p.rect_filled(full, CornerRadius::ZERO, BG);
+        let head = egui::Rect::from_min_size(full.min, vec2(full.width(), HEAD_H));
+        gradient(&p, head, HEAD_L, HEAD_R, BG);
+        let foot = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - FOOT_H), full.max);
+        p.hline(foot.x_range(), foot.top(), egui::Stroke::new(1.0, LINE));
+        let body = egui::Rect::from_min_max(egui::pos2(full.left(), head.bottom()), egui::pos2(full.right(), foot.top()));
 
-            // ---- update status (client builds only: the editor's own apps are built from source)
-            let installed = self.installed();
-            let mut install_now = None;
-            let mut check_again = false;
-            if !self.owner {
-                egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if let Some(st) = &self.install {
-                        let s = st.lock().map(|s| (s.pct, s.ready, s.error.clone())).unwrap_or((None, false, String::new()));
-                        if !s.2.is_empty() {
-                            ui.label(RichText::new("The update did not finish").strong().color(ACCENT));
-                            ui.label(RichText::new(&s.2).color(DIM));
-                        } else if s.1 {
-                            ui.label(RichText::new("Installing… AiClient opens again when it's done.").strong().color(Color32::WHITE));
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                        } else {
-                            ui.label(RichText::new("Downloading the update…").strong().color(Color32::WHITE));
-                            ui.add(egui::ProgressBar::new(s.0.unwrap_or(0.0)).show_percentage().fill(ACCENT));
-                        }
-                        return;
-                    }
-                    match &self.check {
-                        None | Some(Check::Checking(_)) => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::Spinner::new().size(14.0));
-                                ui.label(RichText::new("Checking for updates…").color(DIM));
-                            });
-                        }
-                        Some(Check::Failed(e)) => {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("Couldn't check for updates. {e}")).color(DIM));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Try again", None).clicked());
-                            });
-                        }
-                        Some(Check::Done(l)) if newer(&l.version, &installed) => {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("AiClient {} is available", l.version))
-                                            .font(FontId::proportional(15.0))
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                    if !l.notes.is_empty() {
-                                        ui.label(RichText::new(&l.notes).color(DIM));
-                                    }
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if cfg!(windows) && l.installer.starts_with("https://") {
-                                        if button(ui, "Update now", Some(ACCENT)).clicked() {
-                                            install_now = Some(l.clone());
-                                        }
-                                    } else if button(ui, "Download", Some(ACCENT)).clicked() {
-                                        open_url(&l.page);
-                                    }
-                                });
-                            });
-                        }
-                        Some(Check::Done(_)) => {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("●").color(GREEN));
-                                ui.label(RichText::new("Up to date").color(Color32::WHITE));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| check_again = button(ui, "Check again", None).clicked());
-                            });
-                        }
-                    }
-                });
-                ui.add_space(14.0);
-            }
-            if let Some(l) = install_now {
-                self.install = Some(start_install(l));
-            }
-            if check_again {
-                self.start_check();
-            }
+        // the window has no title bar: its header moves it
+        if ui.interact(head, ui.scope_id().with("move"), egui::Sense::drag()).drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
 
-            // ---- sign-ins: one for every app on this computer
-            let mut sign_out = false;
-            egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let a = &mut self.accounts;
-                ui.label(RichText::new("Sign-ins on this computer (all apps)").font(FontId::proportional(13.0)).color(DIM));
+        // ---- header: logo, name and version, what it is for, ✕
+        ui.scope_builder(egui::UiBuilder::new().max_rect(head.shrink2(vec2(24.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(58.0, 58.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, CornerRadius::same(15), ACCENT);
+            if self.owner {
+                robot(ui.painter(), r.center(), 24.0, ACCENT);
+            } else {
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, "A", FontId::proportional(28.0), Color32::WHITE);
+            }
+            ui.add_space(8.0);
+            // the name and the line under it, as tall as the logo and level with it (– and ✕ keep 76 px)
+            ui.allocate_ui_with_layout(vec2(ui.available_width() - 76.0, 58.0), Layout::top_down(Align::Min), |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    for (name, s) in [("Claude", a.claude), ("ChatGPT", a.chatgpt)] {
-                        let (text, color) = s.label();
-                        ui.label(RichText::new(name).strong().color(Color32::WHITE));
-                        ui.label(RichText::new(format!("● {text}")).color(color));
-                        ui.add_space(14.0);
+                    ui.label(RichText::new(self.title()).font(FontId::proportional(22.0)).strong().color(TEXT));
+                    let v = if self.owner { env!("CARGO_PKG_VERSION").to_string() } else { self.installed() };
+                    if !v.is_empty() {
+                        pill(ui, &format!("v{v}"));
                     }
-                    let any_in = a.claude == SignIn::In || a.chatgpt == SignIn::In || a.claude == SignIn::Unknown || a.chatgpt == SignIn::Unknown;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if a.signing_out {
-                            ui.add(egui::Spinner::new().size(14.0));
-                        } else if !a.confirm && any_in && button(ui, "Sign out of both", None).clicked() {
-                            a.confirm = true;
-                        }
-                    });
                 });
-                if a.confirm {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Sign out of Claude and ChatGPT for every app here?").color(Color32::WHITE));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, "Cancel", None).clicked() {
-                                a.confirm = false;
-                            }
-                            if button(ui, "Sign out", Some(ACCENT)).clicked() {
-                                sign_out = true;
-                            }
-                        });
-                    });
-                }
-                if !a.note.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&a.note).font(FontId::proportional(12.0)).color(DIM));
-                }
+                let sub = if self.owner {
+                    "Your apps in one place: open one, or sign out of Claude and ChatGPT."
+                } else {
+                    "Your apps in one place, kept up to date."
+                };
+                ui.label(RichText::new(sub).font(FontId::proportional(13.0)).color(DIM));
             });
-            if sign_out {
-                self.sign_out();
-            }
-            ui.add_space(14.0);
-
-            // ---- the apps
-            let latest = match &self.check {
-                Some(Check::Done(l)) => Some(l.version.clone()),
-                _ => None,
-            };
-            let mut open = None;
-            for (i, a) in self.apps.iter().enumerate() {
-                egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, CornerRadius::same(10), a.color);
-                        let letter = a.name.chars().next().unwrap_or('?').to_string();
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letter, FontId::proportional(22.0), Color32::WHITE);
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&a.name).font(FontId::proportional(16.0)).strong().color(Color32::WHITE));
-                            let state = match &latest {
-                                Some(v) if newer(v, &a.version) => RichText::new(format!("Version {} · {v} available", a.version)).color(ACCENT),
-                                Some(_) => RichText::new(format!("Version {} · up to date", a.version)).color(GREEN),
-                                None => RichText::new(format!("Version {}", a.version)).color(DIM),
-                            };
-                            ui.label(state.font(FontId::proportional(13.0)));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if button(ui, "Open", Some(a.color)).clicked() {
-                                open = Some(i);
-                            }
-                        });
-                    });
-                });
-                ui.add_space(10.0);
-            }
-            if let Some(i) = open {
-                self.open(i);
-            }
-            if self.apps.is_empty() {
-                ui.label(RichText::new(format!("No apps in {}", self.root.display())).color(DIM));
-            }
-            if !self.note.is_empty() {
-                ui.label(RichText::new(&self.note).font(FontId::proportional(12.0)).color(DIM));
-            }
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                let foot =
-                    if self.owner { "Every app uses this computer's Claude and ChatGPT sign-ins." } else { "Each app signs in to your own ChatGPT account." };
-                ui.label(RichText::new(foot).font(FontId::proportional(11.5)).color(DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if window_button(ui, true).clicked() {
+                    close = true;
+                }
+                if window_button(ui, false).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
             });
         });
+
+        // ---- the cards
+        let (mut open, mut sign_out, mut install_now, mut check_again) = (None, false, None, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 0, bottom: 18 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if !self.owner {
+                        section(ui, "Updates");
+                        card(ui, |ui| self.update_rows(ui, &mut install_now, &mut check_again));
+                    }
+                    section(ui, "Apps");
+                    card(ui, |ui| self.apps_rows(ui, &mut open));
+                    if !self.note.is_empty() {
+                        note(ui, &self.note);
+                    }
+                    section(ui, "Claude and ChatGPT");
+                    card(ui, |ui| self.accounts_rows(ui, &mut sign_out));
+                    if !self.accounts.note.is_empty() {
+                        note(ui, &self.accounts.note);
+                    }
+                });
+            });
+        });
+
+        // ---- footer
+        let (mut open_folder, mut uninstall) = (false, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(foot.shrink2(vec2(24.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+            if self.owner {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("Developed by").font(FontId::proportional(13.0)).color(DIM));
+                ui.label(RichText::new("Adzim").font(FontId::proportional(13.0)).color(PURPLE_TEXT));
+            } else {
+                ui.label(RichText::new("Each app signs in to your own ChatGPT account.").font(FontId::proportional(12.0)).color(DIM));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if btn(ui, "Done", true).clicked() {
+                    close = true;
+                }
+                if text_btn(ui, "Open folder…").clicked() {
+                    open_folder = true;
+                }
+                if text_btn(ui, "Uninstall…").clicked() {
+                    uninstall = true;
+                }
+            });
+        });
+
+        // the setup's own uninstaller asks first and takes everything away (this window closes, so its files can go)
+        if uninstall {
+            match uninstaller(&self.root) {
+                Some(exe) => match std::process::Command::new(&exe).current_dir(&self.root).spawn() {
+                    Ok(_) => close = true,
+                    Err(e) => self.note = format!("Could not start the uninstaller: {e}"),
+                },
+                None => {
+                    self.note = format!(
+                        "This copy was not installed with the setup, so there is no uninstaller. To remove it, close {} and delete its folder.",
+                        self.title()
+                    );
+                }
+            }
+        }
+
+        if let Some(l) = install_now {
+            self.install = Some(start_install(l));
+        }
+        if check_again {
+            self.start_check();
+        }
+        if sign_out {
+            self.sign_out();
+        }
+        if let Some(i) = open {
+            self.open(i);
+        }
+        if open_folder {
+            open_url(&self.root.to_string_lossy());
+        }
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -688,14 +911,23 @@ fn main() -> eframe::Result {
     };
     let title = hub.title();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(title).with_inner_size([600.0, 560.0]).with_min_inner_size([500.0, 460.0]).with_icon(icon),
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([600.0, 720.0])
+            .with_min_inner_size([520.0, 560.0])
+            .with_decorations(false)
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
         title,
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            // the header moves the window, so its text is not for selecting
+            cc.egui_ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
+            let mut hub = hub;
+            hub.load_icons(&cc.egui_ctx);
             Ok(Box::new(hub))
         }),
     )

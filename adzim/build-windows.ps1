@@ -137,6 +137,28 @@ function Save-Zip([string] $Name, [string] $From = (Join-Path $Suite $Name)) {
   Write-Output "Done: $zip"
 }
 
+# The app's own logo from its Mac .icns (the 256 px PNG, type ic08): adzim\icon.png for AILauncher's list, and
+# adzim\icon.ico (the same PNG in an .ico) for the setup's Start menu shortcuts
+function Save-AppLogo([string] $Icns, [string] $Adz) {
+  if (-not (Test-Path -LiteralPath $Icns)) { Write-Warning "no logo at $Icns"; return }
+  $b = [IO.File]::ReadAllBytes($Icns); $i = 8; $png = $null
+  while ($i + 8 -le $b.Length) {
+    $type = [Text.Encoding]::ASCII.GetString($b, $i, 4)
+    $len = ([int]$b[$i + 4] -shl 24) -bor ([int]$b[$i + 5] -shl 16) -bor ([int]$b[$i + 6] -shl 8) -bor $b[$i + 7]
+    if ($len -le 8) { break }
+    if ($type -eq 'ic08') { $png = $b[($i + 8)..($i + $len - 1)]; break }
+    $i += $len
+  }
+  if (-not $png) { Write-Warning "no 256 px image in $Icns"; return }
+  [IO.File]::WriteAllBytes((Join-Path $Adz 'icon.png'), [byte[]] $png)
+  $ico = [IO.MemoryStream]::new(); $w = [IO.BinaryWriter]::new($ico)
+  $w.Write([uint16] 0); $w.Write([uint16] 1); $w.Write([uint16] 1)              # an icon with one image
+  $w.Write([byte] 0); $w.Write([byte] 0); $w.Write([byte] 0); $w.Write([byte] 0)  # 256 x 256 (0 means 256)
+  $w.Write([uint16] 1); $w.Write([uint16] 32); $w.Write([uint32] $png.Length); $w.Write([uint32] 22)
+  $w.Write([byte[]] $png); $w.Flush()
+  [IO.File]::WriteAllBytes((Join-Path $Adz 'icon.ico'), $ico.ToArray())
+}
+
 # No Claude or ChatGPT sign-in in what goes to another PC (they belong in that PC's own user profile)
 function Assert-NoSignIn([string] $Dir) {
   $bad = Get-ChildItem -LiteralPath $Dir -Recurse -Force -File | Where-Object {
@@ -166,6 +188,7 @@ if ($Apps -contains 'PremiereAI') {
     if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText((Join-Path $adz 'release-notes.json'), ($notes -join "`n"), [Text.UTF8Encoding]::new($false)) }
   } finally { Pop-Location }
   Copy-Licences $Root $app
+  Save-AppLogo (Join-Path $Root 'adzim\brand\PremiereAI.icns') $adz
   Write-Build $Root $adz 'PremiereAI' 9877 'filmcraft.exe'
   Save-Zip 'PremiereAI'
 }
@@ -185,6 +208,7 @@ if ($Apps -contains 'VectorAI') {
   Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
   foreach ($f in 'kraf_otak.py', 'VEKTORKRAF.md') { Copy-Item -LiteralPath (Join-Path $repo "adzim\$f") -Destination $adz }
   Copy-Licences $repo $app
+  Save-AppLogo (Join-Path $repo 'adzim\brand\VectorAI.icns') $adz
   Write-Build $repo $adz 'VectorAI' 7994 'vectorcraft.exe'
   Save-Zip 'VectorAI'
 }
@@ -201,6 +225,7 @@ if ($Apps -contains 'WordAI') {
   Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
   foreach ($f in 'kraf_otak.py', 'WORDAI.md') { Copy-Item -LiteralPath (Join-Path $repo "adzim\$f") -Destination $adz }
   Copy-Licences $repo $app
+  Save-AppLogo (Join-Path $repo 'adzim\brand\WordAI.icns') $adz
   Write-Build $repo $adz 'WordAI' 0 'wordcraft.exe'
   Save-Zip 'WordAI'
 }
@@ -221,18 +246,62 @@ $files = (@("Source: ""$Suite\AILauncher.exe""; DestDir: ""{app}""; Flags: ignor
   ($present | ForEach-Object { "Source: ""$Suite\$_\*""; DestDir: ""{app}\$_""; Components: $($_.ToLower()); Flags: recursesubdirs ignoreversion" })) -join "`r`n"
 $icons = (@("Name: ""{autoprograms}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""",
     "Name: ""{autodesktop}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""; Tasks: desktopicon") +
-  ($present | ForEach-Object { "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""; Components: $($_.ToLower())" })) -join "`r`n"
+  ($present | ForEach-Object {
+      $logo = if (Test-Path -LiteralPath (Join-Path $Suite "$_\adzim\icon.ico")) { "; IconFilename: ""{app}\$_\adzim\icon.ico""" } else { '' }
+      "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$logo; Components: $($_.ToLower())"
+    })) -join "`r`n"
 # an app unticked on a later install (a change of mind) is taken away, so AILauncher no longer lists it
 $removes = ($present | ForEach-Object { "Type: filesandordirs; Name: ""{app}\$_""; Check: not WizardIsComponentSelected('$($_.ToLower())')" }) -join "`r`n"
 # the robot icon build.rs drew for AILauncher.exe, for the setup's own exe
 $ico = Get-ChildItem -LiteralPath (Join-Path $Root "target\$Target\release\build") -Recurse -Filter 'ailauncher.ico' -ErrorAction SilentlyContinue |
   Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
 $setupIcon = if ($ico) { "SetupIconFile=$ico" } else { '' }
+# the wizard's pictures: the robot on the launcher's dark purple (the welcome page) and on white (the top of each page),
+# each at 100% and 250% so it is sharp on any display scale
+$wizardImages = ''
+if ($ico) {
+  Add-Type -AssemblyName System.Drawing
+  $robot = [Drawing.Icon]::new($ico, 256, 256).ToBitmap()
+  function Save-WizardImage([string] $Path, [int] $W, [int] $H, [bool] $Big) {
+    $bmp = [Drawing.Bitmap]::new($W, $H, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'; $g.InterpolationMode = 'HighQualityBicubic'; $g.TextRenderingHint = 'AntiAliasGridFit'
+    if ($Big) {
+      $top = [Drawing.Drawing2D.LinearGradientBrush]::new([Drawing.Point]::new(0, 0), [Drawing.Point]::new($W, $H),
+        [Drawing.Color]::FromArgb(0x3d, 0x20, 0x46), [Drawing.Color]::FromArgb(0x1b, 0x1a, 0x21))
+      $g.FillRectangle($top, 0, 0, $W, $H)
+      $s = [int]($W * 0.52); $g.DrawImage($robot, [int](($W - $s) / 2), [int]($H * 0.30), $s, $s)
+      $font = [Drawing.Font]::new('Segoe UI Semibold', [float]($W * 0.105), [Drawing.GraphicsUnit]::Pixel)
+      $fmt = [Drawing.StringFormat]::new(); $fmt.Alignment = 'Center'
+      $g.DrawString('AILauncher', $font, [Drawing.Brushes]::White, [Drawing.RectangleF]::new(0, [float]($H * 0.30 + $s + $W * 0.06), $W, $W * 0.2), $fmt)
+    } else {
+      $g.Clear([Drawing.Color]::White)
+      $g.DrawImage($robot, 0, 0, $W, $H)
+    }
+    $g.Dispose(); $bmp.Save($Path, [Drawing.Imaging.ImageFormat]::Bmp); $bmp.Dispose()
+  }
+  $big = @(@(164, 314), @(410, 785)) | ForEach-Object { $p = Join-Path $Out "wizard-$($_[0]).bmp"; Save-WizardImage $p $_[0] $_[1] $true; $p }
+  $small = @(55, 138) | ForEach-Object { $p = Join-Path $Out "wizard-small-$_.bmp"; Save-WizardImage $p $_ $_ $false; $p }
+  $wizardImages = "WizardImageFile=$($big -join ',')`r`nWizardSmallImageFile=$($small -join ',')"
+}
+$year = (Get-Date).Year
 $iss = @"
 [Setup]
 AppId={{B7D4E2A9-3C61-4F8E-A0D5-1E9C7F42A6B3}
 AppName=AILauncher
 AppVersion=$version
+AppVerName=AILauncher $version
+AppPublisher=Adzim
+AppCopyright=Copyright (C) $year Adzim
+VersionInfoVersion=$version
+VersionInfoCompany=Adzim
+VersionInfoDescription=AILauncher Setup
+VersionInfoProductName=AILauncher
+VersionInfoProductVersion=$version
+VersionInfoCopyright=Copyright (C) $year Adzim
+WizardStyle=modern
+DisableWelcomePage=no
+$wizardImages
 DefaultDirName={localappdata}\Programs\AILauncher
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
