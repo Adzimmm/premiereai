@@ -8,7 +8,7 @@
 | Processor | 64-bit (x64), 4 cores | 8 cores or more for video and effects |
 | Memory | 8 GB | 16 GB or more (PremiereAI and EffectAI with 4K footage) |
 | Graphics | A graphics card or chip that supports DirectX 12 or Vulkan | A separate graphics card with 4 GB of its own memory |
-| Disk space | 1 GB for the download, and up to 3.7 GB for all four apps (PremiereAI 0.9 GB, EffectAI 1.0 GB, VectorAI 1.0 GB, WordAI 0.75 GB) | 10 GB free for projects, media and renders |
+| Disk space | 1 GB for the download, and up to 3.7 GB for PremiereAI 0.9 GB, EffectAI 1.0 GB, VectorAI 1.0 GB and WordAI 0.75 GB, plus GridAI (not measured on Windows yet) | 10 GB free for projects, media and renders |
 | Screen | 1366 × 768 | 1920 × 1080 or larger |
 
 - **No administrator rights needed:** the setup installs for your Windows account only (in `%LOCALAPPDATA%\Programs\AILauncher`).

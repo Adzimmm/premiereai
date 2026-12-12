@@ -1,4 +1,4 @@
-//! AILauncher: one window that opens the editor's own apps installed beside it (PremiereAI, VectorAI, WordAI, EffectAI:
+//! AILauncher: one window that opens the editor's own apps installed beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI:
 //! every folder with an `adzim\build.json`), through their own launchers. Installed as `AILauncher.exe` at the top of
 //! the install folder (adzim/build-windows.ps1). `AICLIENT_ROOT` points it at another folder (to try it on a Mac).
 //!
@@ -204,6 +204,8 @@ fn find_apps(root: &Path) -> Vec<App> {
             Color32::from_rgb(0x8b, 0x5c, 0xf6)
         } else if name.starts_with("Effect") {
             Color32::from_rgb(0xa8, 0x55, 0xf7)
+        } else if name.starts_with("Grid") {
+            Color32::from_rgb(0x22, 0xb5, 0x73)
         } else {
             ACCENT
         };
@@ -759,6 +761,8 @@ fn app_kind(name: &str) -> &'static str {
         "Documents"
     } else if name.starts_with("Effect") {
         "Motion graphics"
+    } else if name.starts_with("Grid") {
+        "Spreadsheets"
     } else {
         "App"
     }

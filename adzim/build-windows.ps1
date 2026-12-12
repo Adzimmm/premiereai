@@ -2,17 +2,18 @@
 <#
 .SYNOPSIS
   Build the editor's own Windows apps: PremiereAI (this repo), VectorAI
-  (vektorkraf-adzim), WordAI (wordkraf-adzim) and EffectAI (effectkraf-adzim), each a folder and a zip to copy to a PC.
+  (vektorkraf-adzim), WordAI (wordkraf-adzim), EffectAI (effectkraf-adzim) and GridAI (gridkraf-adzim), each a folder
+  and a zip to copy to a PC.
 
 .DESCRIPTION
   Produces in dist\windows\:
     AILauncher\                         one folder to copy: open AILauncher.exe, then Open any app
       AILauncher.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
-      PremiereAI\  VectorAI\  WordAI\  EffectAI\   each still runs on its own too: <Name>.exe in its folder
+      PremiereAI\  VectorAI\  WordAI\  EffectAI\  GridAI\   each still runs on its own too: <Name>.exe in its folder
     AILauncher-windows.zip              all of it
     AILauncher-Setup-<version>.exe      the installer for another PC: tick the apps to install (Inno Setup 6:
                                         winget install JRSoftware.InnoSetup; without it, only the zips)
-    PremiereAI-windows.zip  VectorAI-windows.zip  WordAI-windows.zip  EffectAI-windows.zip
+    PremiereAI-windows.zip  VectorAI-windows.zip  WordAI-windows.zip  EffectAI-windows.zip  GridAI-windows.zip
 
   No sign-in goes into the zips: Claude's and ChatGPT's sign-ins live in the PC's user profile, so each PC starts
   signed out, and the script stops if a sign-in file got into the folder.
@@ -23,18 +24,20 @@
   Data: %APPDATA%\<Name>. Finished files: %USERPROFILE%\Adzim\<Name>.
 
   Needs: Rust (rustup, MSVC toolchain: Visual Studio Build Tools with "Desktop development with C++"), git, and the
-  five repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
-  Developer\effectkraf-adzim, and Developer\adzim-agent: the Agent panel and brain VectorAI, WordAI and EffectAI share).
+  six repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
+  Developer\effectkraf-adzim, Developer\gridkraf-adzim, and Developer\adzim-agent: the Agent panel and brain VectorAI,
+  WordAI, EffectAI and GridAI share).
 
 .EXAMPLE
   pwsh adzim\build-windows.ps1
   pwsh adzim\build-windows.ps1 -Apps WordAI -SkipBuild
 #>
 param(
-  [string[]] $Apps = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI'),
+  [string[]] $Apps = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI'),
   [string] $VectorRepo = (Join-Path $PSScriptRoot '..\..\vektorkraf-adzim'),
   [string] $WordRepo = (Join-Path $PSScriptRoot '..\..\wordkraf-adzim'),
   [string] $EffectRepo = (Join-Path $PSScriptRoot '..\..\effectkraf-adzim'),
+  [string] $GridRepo = (Join-Path $PSScriptRoot '..\..\gridkraf-adzim'),
   [string] $AgentRepo = (Join-Path $PSScriptRoot '..\..\adzim-agent'),
   [switch] $SkipBuild,
   [switch] $SkipTools
@@ -278,6 +281,24 @@ if ($Apps -contains 'EffectAI') {
   Save-Zip 'EffectAI'
 }
 
+# ---- GridAI: no control port (gridcraft-cli mcp finds the window); the panel starts the brain
+if ($Apps -contains 'GridAI') {
+  $repo = (Resolve-Path $GridRepo).Path
+  if (-not $SkipBuild) { Invoke-Build $repo 'GridAI' @('-p', 'gridcraft', '-p', 'gridcraft-cli') }
+  $bin = Join-Path $repo "target\$Target\release"
+  $app = New-AppDir 'GridAI'; $adz = Join-Path $app 'adzim'
+  Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\gridai-launcher.exe") -Destination (Join-Path $app 'GridAI.exe')
+  Copy-Item -LiteralPath (Join-Path $bin 'gridcraft.exe') -Destination $app
+  Copy-Item -LiteralPath (Join-Path $bin 'gridcraft-cli.exe') -Destination $adz
+  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\GRIDAI.md') -Destination $adz
+  Copy-Licences $repo $app
+  Save-AppLogo (Join-Path $repo 'adzim\brand\GridAI.icns') $adz
+  Write-Build $repo $adz 'GridAI' 0 'gridcraft.exe'
+  Save-Zip 'GridAI'
+}
+
 # ---- AILauncher: one window that opens any of the apps beside it (apps\aiclient-hub)
 if (-not $SkipBuild) { Invoke-Build $Root 'AILauncher' @('-p', 'aiclient-hub') -NoLauncher }
 Copy-Item -LiteralPath (Join-Path $Root "target\$Target\release\aiclient-hub.exe") -Destination (Join-Path $Suite 'AILauncher.exe') -Force
@@ -287,10 +308,10 @@ Save-Zip 'AILauncher' $Suite
 
 # ---- AILauncher-Setup-<version>.exe: per user (no admin), a tick box for each app; AILauncher itself always goes in
 $version = (Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version\s*=\s*"(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$present = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI') | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\$_.exe") }
+$present = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI') | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\$_.exe") }
 $components = ($present | ForEach-Object { "Name: ""$($_.ToLower())""; Description: ""$_""; Types: full custom" }) -join "`r`n"
 $files = (@("Source: ""$Suite\AILauncher.exe""; DestDir: ""{app}""; Flags: ignoreversion",
-    "Source: ""$Suite\*""; Excludes: ""\PremiereAI,\VectorAI,\WordAI,\EffectAI,AILauncher.exe""; DestDir: ""{app}""; Flags: recursesubdirs ignoreversion") +
+    "Source: ""$Suite\*""; Excludes: ""\PremiereAI,\VectorAI,\WordAI,\EffectAI,\GridAI,AILauncher.exe""; DestDir: ""{app}""; Flags: recursesubdirs ignoreversion") +
   ($present | ForEach-Object { "Source: ""$Suite\$_\*""; DestDir: ""{app}\$_""; Components: $($_.ToLower()); Flags: recursesubdirs ignoreversion" })) -join "`r`n"
 $icons = (@("Name: ""{autoprograms}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""",
     "Name: ""{autodesktop}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""; Tasks: desktopicon") +

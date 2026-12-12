@@ -1,6 +1,6 @@
 [package]
 name = "aiclient-hub"
-description = "AILauncher: opens the apps beside it (PremiereAI, VectorAI, WordAI, EffectAI) and signs in to and out of Claude and ChatGPT (Windows)"
+description = "AILauncher: opens the apps beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI) and signs in to and out of Claude and ChatGPT (Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
