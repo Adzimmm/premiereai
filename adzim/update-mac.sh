@@ -4,7 +4,7 @@
 # (adzim-agent). The repos sit side by side, as on Windows:
 #   ~/Developer/filmcraft-adzim  vektorkraf-adzim  wordkraf-adzim  effectkraf-adzim  gridkraf-adzim  adzim-agent
 # A repo that is missing is cloned (from the editor's own GitHub, branch adzim).
-#   adzim/update-mac.sh [--only PremiereAI,EffectAI] [--skip-build] [--release ailauncher-0.21.1]
+#   adzim/update-mac.sh [--only PremiereAI,EffectAI] [--skip-build] [--release TAG]
 # --release TAG also zips each app built (<App>-macos-<arch>.zip) and uploads it to that GitHub release of premiereai,
 # beside the Windows setup (needs the GitHub CLI, signed in: brew install gh && gh auth login).
 set -e

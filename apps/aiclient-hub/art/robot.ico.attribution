@@ -1,0 +1,7 @@
+asset:        robot.ico
+title:        AI Suite logo: a 3D robot on a rounded tile
+author:       Adzim's AI Suite project (drawn by code)
+source:       original work: apps/aiclient-hub/examples/robot3d.rs renders it from distance functions; no model, picture or generator
+license:      MIT OR Apache-2.0
+added:        2026-12-22 by Claude (agent) for Adzim
+notes:        Run `cargo run --release -p aiclient-hub --example robot3d` after a change to the robot.

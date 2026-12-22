@@ -174,16 +174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aiclient-hub"
-version = "0.21.1"
-dependencies = [
- "eframe",
- "egui",
- "serde_json",
- "winresource",
-]
-
-[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -64,6 +64,8 @@ iconography, images or other Adobe assets; open licences only; every asset attri
 | `assets/app-icon/hicolor/512x512/apps/ai.storyteller.filmcraft.png` | Brandon Thomas (FilmCraft owner) | Original work: FilmCraft app icon (owl with ear tufts), drawn by the owner in ArtCraft and vectorised; Linux hicolor theme 512 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `assets/app-icon/hicolor/scalable/apps/ai.storyteller.filmcraft.svg` | Brandon Thomas (FilmCraft owner) | Original work: FilmCraft app icon (owl with ear tufts), drawn by the owner in ArtCraft and vectorised; Linux hicolor theme scalable | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
 | `apps/filmcraft-web/web/favicon.png` | Brandon Thomas (FilmCraft owner) | Original work: FilmCraft app icon (owl with ear tufts), drawn by the owner in ArtCraft and vectorised; 128 px | MIT OR Apache-2.0 (`assets/app-icon/LICENSE.txt`) |
+| `apps/aiclient-hub/art/robot.png` | Adzim's AI Suite project (drawn by code) | Original work: AI Suite's logo, a 3D robot rendered by `apps/aiclient-hub/examples/robot3d.rs`; 512 px | MIT OR Apache-2.0 |
+| `apps/aiclient-hub/art/robot.ico` | Adzim's AI Suite project (drawn by code) | Original work: AI Suite's logo, a 3D robot rendered by `apps/aiclient-hub/examples/robot3d.rs`; 16 to 256 px | MIT OR Apache-2.0 |
 
 ## Golden test images
 

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
+# AI Suite draws with OpenGL: eframe's glow, which built beside the editor would change the editor's eframe
+exclude = ["apps/aiclient-hub"]
 default-members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]

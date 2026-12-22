@@ -2,51 +2,58 @@
 <#
 .SYNOPSIS
   Build the editor's own Windows apps: PremiereAI (this repo), VectorAI
-  (vektorkraf-adzim), WordAI (wordkraf-adzim), EffectAI (effectkraf-adzim) and GridAI (gridkraf-adzim), each a folder
-  and a zip to copy to a PC.
+  (vektorkraf-adzim), WordAI (wordkraf-adzim), EffectAI (effectkraf-adzim), GridAI (gridkraf-adzim) and, once their
+  repos have adzim\launcher, PhotoAI (fotokraf-adzim) and AudioAI (suarakraf-adzim), each a folder and a zip to copy to
+  a PC.
 
 .DESCRIPTION
   Produces in dist\windows\:
-    AILauncher\                         one folder to copy: open AILauncher.exe, then Open any app
-      AILauncher.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
-      PremiereAI\  VectorAI\  WordAI\  EffectAI\  GridAI\   each still runs on its own too: <Name>.exe in its folder
-    AILauncher-windows.zip              all of it
-    AILauncher-Setup-<version>.exe      the installer for another PC: tick the apps to install (Inno Setup 6:
+    AI Suite\                         one folder to copy: open AI Suite.exe, then Open any app
+      AI Suite.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
+      tools\                        uv, Codex and ffmpeg, once for all the apps
+      PremiereAI\  VectorAI\  WordAI\  EffectAI\  GridAI\  PhotoAI\  AudioAI\   <Name>.exe in each opens it too
+    AI-Suite-windows.zip              all of it
+    AI-Suite-Setup-<version>.exe      the installer for another PC: tick the apps to install (Inno Setup 6:
                                         winget install JRSoftware.InnoSetup; without it, only the zips)
-    PremiereAI-windows.zip  VectorAI-windows.zip  WordAI-windows.zip  EffectAI-windows.zip  GridAI-windows.zip
+    <Name>-windows.zip                one app on its own, with its own tools\ inside
 
   No sign-in goes into the zips: Claude's and ChatGPT's sign-ins live in the PC's user profile, so each PC starts
   signed out, and the script stops if a sign-in file got into the folder.
 
-  Each app has the Agent panel with both brains (Claude and ChatGPT), as on the Mac. Its tools\ has uv.exe (Python
-  comes on the first start), codex.exe and (PremiereAI, EffectAI) ffmpeg.exe; Claude Code is installed on the PC itself:
+  Each app has the Agent panel with both brains (Claude and ChatGPT), as on the Mac. tools\ has uv.exe (Python
+  comes on the first start), codex.exe and ffmpeg.exe: an app uses its own tools\ when its folder has one, else the
+  suite's, beside its folder. Claude Code is installed on the PC itself:
     irm https://claude.ai/install.ps1 | iex
   Data: %APPDATA%\<Name>. Finished files: %USERPROFILE%\Adzim\<Name>.
 
   Needs: Rust (rustup, MSVC toolchain: Visual Studio Build Tools with "Desktop development with C++"), git, and the
-  six repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
-  Developer\effectkraf-adzim, Developer\gridkraf-adzim, and Developer\adzim-agent: the Agent panel and brain VectorAI,
-  WordAI, EffectAI and GridAI share).
+  repos side by side (Developer\filmcraft-adzim, Developer\vektorkraf-adzim, Developer\wordkraf-adzim,
+  Developer\effectkraf-adzim, Developer\gridkraf-adzim, Developer\fotokraf-adzim, Developer\suarakraf-adzim, and
+  Developer\adzim-agent: the Agent panel and brain every app but PremiereAI shares).
 
 .EXAMPLE
   pwsh adzim\build-windows.ps1
   pwsh adzim\build-windows.ps1 -Apps WordAI -SkipBuild
 #>
 param(
-  [string[]] $Apps = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI'),
+  [string[]] $Apps = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI', 'PhotoAI', 'AudioAI'),
   [string] $VectorRepo = (Join-Path $PSScriptRoot '..\..\vektorkraf-adzim'),
   [string] $WordRepo = (Join-Path $PSScriptRoot '..\..\wordkraf-adzim'),
   [string] $EffectRepo = (Join-Path $PSScriptRoot '..\..\effectkraf-adzim'),
   [string] $GridRepo = (Join-Path $PSScriptRoot '..\..\gridkraf-adzim'),
+  [string] $PhotoRepo = (Join-Path $PSScriptRoot '..\..\fotokraf-adzim'),
+  [string] $AudioRepo = (Join-Path $PSScriptRoot '..\..\suarakraf-adzim'),
   [string] $AgentRepo = (Join-Path $PSScriptRoot '..\..\adzim-agent'),
   [switch] $SkipBuild,
-  [switch] $SkipTools
+  [switch] $SkipTools,
+  [switch] $SkipZips   # only the folder and the setup (the zips take minutes)
 )
 $ErrorActionPreference = 'Stop'
+$AllApps = 'PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI', 'PhotoAI', 'AudioAI'   # the setup's order
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $Target = 'x86_64-pc-windows-msvc'
 $Out = Join-Path $Root 'dist\windows'
-$Suite = Join-Path $Out 'AILauncher'   # AILauncher.exe and the app folders
+$Suite = Join-Path $Out 'AI Suite'   # AI Suite.exe and the app folders
 $Cache = Join-Path $Root 'dist\aiclient\cache'   # the tools, downloaded once (the folder keeps its old name)
 $Tools = Join-Path $Cache 'tools'
 
@@ -56,7 +63,7 @@ function Invoke-Native([string] $What, [scriptblock] $Block) {
   if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
 }
 
-# ---- the tools the apps carry (downloaded once into the cache)
+# ---- the tools the apps share (downloaded once into the cache)
 function Get-ReleaseAsset([string] $Repo, [string] $Pattern, [string] $Into) {
   $headers = @{ 'User-Agent' = 'adzim-build' }
   if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
@@ -113,6 +120,10 @@ if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex-co
   Expand-Exe $ff 'ffprobe.exe' $Tools
 }
 New-Item -ItemType Directory -Force -Path $Out, $Suite | Out-Null
+$SuiteTools = Join-Path $Suite 'tools'   # one copy for every app
+if (Test-Path -LiteralPath $SuiteTools) { Remove-Item -LiteralPath $SuiteTools -Recurse -Force }
+Copy-Item -LiteralPath $Tools -Destination $SuiteTools -Recurse
+& (Join-Path $PSScriptRoot 'publish-apps.ps1') -Suite $Suite -StampTools   # tools\build.json: AI Suite updates the tools too
 
 # Builds `cargo build` for this target with a static CRT (no VC++ redistributable needed on the PC)
 function Invoke-Build([string] $Repo, [string] $What, [string[]] $Pkgs, [switch] $NoLauncher) {
@@ -131,11 +142,11 @@ function Invoke-Build([string] $Repo, [string] $What, [string[]] $Pkgs, [switch]
   } finally { Pop-Location }
 }
 
-# A fresh <Suite>\<Name>\ with adzim\ and tools\
+# A fresh <Suite>\<Name>\ with adzim\ (the tools are the suite's own, beside it)
 function New-AppDir([string] $Name) {
   $app = Join-Path $Suite $Name
   if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
-  New-Item -ItemType Directory -Force -Path (Join-Path $app 'adzim'), (Join-Path $app 'tools') | Out-Null
+  New-Item -ItemType Directory -Force -Path (Join-Path $app 'adzim') | Out-Null
   return $app
 }
 
@@ -158,14 +169,38 @@ function Copy-Licences([string] $Repo, [string] $App) {
   $l = Join-Path $Repo 'licenses'; if (Test-Path -LiteralPath $l) { Copy-Item -LiteralPath $l -Destination $App -Recurse }
 }
 
-function Save-Zip([string] $Name, [string] $From = (Join-Path $Suite $Name)) {
+function Save-Zip([string] $Name, [string] $From) {
+  if ($SkipZips) { return }
   $zip = Join-Path $Out "$Name-windows.zip"
   if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
   Compress-Archive -Path $From -DestinationPath $zip
   Write-Output "Done: $zip"
 }
 
-# The app's own logo from its Mac .icns (the 256 px PNG, type ic08): adzim\icon.png for AILauncher's list, and
+# One app's zip works on its own, so it has a tools\ inside: put together in a temporary folder, not in the suite
+function Save-AppZip([string] $Name, [switch] $NoFfmpeg) {
+  if ($SkipZips) { return }
+  $stage = Join-Path ([IO.Path]::GetTempPath()) "ai-suite-zip-$PID"
+  $app = Join-Path $stage $Name
+  try {
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Suite $Name) -Destination $app -Recurse
+    New-Item -ItemType Directory -Force -Path (Join-Path $app 'tools') | Out-Null
+    $not = if ($NoFfmpeg) { 'ff*' } else { @() }
+    Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude $not
+    Assert-NoSignIn $app
+    Save-Zip $Name $app
+  } finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force } }
+}
+
+# Whether an app that is new on Windows can be built here: its repo and its launcher are there
+function Test-Launcher([string] $Name, [string] $Repo) {
+  if (Test-Path -LiteralPath (Join-Path $Repo 'adzim\launcher\Cargo.toml')) { return $true }
+  Write-Warning "$Name left out: no adzim\launcher in $Repo"
+  return $false
+}
+
+# The app's own logo from its Mac .icns (the 256 px PNG, type ic08): adzim\icon.png for AI Suite's list, and
 # adzim\icon.ico (the same PNG in an .ico) for the setup's Start menu shortcuts
 function Save-AppLogo([string] $Icns, [string] $Adz) {
   if (-not (Test-Path -LiteralPath $Icns)) { Write-Warning "no logo at $Icns"; return }
@@ -204,7 +239,6 @@ if ($Apps -contains 'PremiereAI') {
   Copy-Item -LiteralPath (Join-Path $Root "adzim\launcher\target\$Target\release\aiclient-launcher.exe") -Destination (Join-Path $app 'PremiereAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'filmcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'filmcraft-cli.exe') -Destination $adz
-  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools')
   foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'ADZIM.md', 'STUDIO.md') {
     Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $adz
   }
@@ -219,7 +253,7 @@ if ($Apps -contains 'PremiereAI') {
   Copy-Licences $Root $app
   Save-AppLogo (Join-Path $Root 'adzim\brand\PremiereAI.icns') $adz
   Write-Build $Root $adz 'PremiereAI' 9877 'filmcraft.exe'
-  Save-Zip 'PremiereAI'
+  Save-AppZip 'PremiereAI'
 }
 
 # ---- VectorAI: the launcher opens the control channel (port 7994); the panel starts the brain
@@ -234,13 +268,12 @@ if ($Apps -contains 'VectorAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\aiclient-launcher.exe") -Destination (Join-Path $app 'VectorAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft-cli.exe') -Destination $adz
-  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
   foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\VEKTORKRAF.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\VectorAI.icns') $adz
   Write-Build $repo $adz 'VectorAI' 7994 'vectorcraft.exe'
-  Save-Zip 'VectorAI'
+  Save-AppZip 'VectorAI' -NoFfmpeg
 }
 
 # ---- WordAI: no control port (wordcraft-cli mcp finds the window); the panel starts the brain
@@ -252,13 +285,12 @@ if ($Apps -contains 'WordAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\wordai-launcher.exe") -Destination (Join-Path $app 'WordAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft-cli.exe') -Destination $adz
-  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
   foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\WORDAI.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\WordAI.icns') $adz
   Write-Build $repo $adz 'WordAI' 0 'wordcraft.exe'
-  Save-Zip 'WordAI'
+  Save-AppZip 'WordAI' -NoFfmpeg
 }
 
 # ---- EffectAI: no control port (effectcraft-cli mcp finds the window); the panel starts the brain
@@ -270,7 +302,6 @@ if ($Apps -contains 'EffectAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\effectai-launcher.exe") -Destination (Join-Path $app 'EffectAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft-cli.exe') -Destination $adz
-  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools')
   foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\EFFECTAI.md') -Destination $adz
   Copy-Licences $repo $app
@@ -278,7 +309,7 @@ if ($Apps -contains 'EffectAI') {
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\brand\EffectAI-256.png') -Destination (Join-Path $adz 'icon.png')
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\brand\EffectAI.ico') -Destination (Join-Path $adz 'icon.ico')
   Write-Build $repo $adz 'EffectAI' 0 'effectcraft.exe'
-  Save-Zip 'EffectAI'
+  Save-AppZip 'EffectAI'
 }
 
 # ---- GridAI: no control port (gridcraft-cli mcp finds the window); the panel starts the brain
@@ -290,42 +321,82 @@ if ($Apps -contains 'GridAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\gridai-launcher.exe") -Destination (Join-Path $app 'GridAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'gridcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'gridcraft-cli.exe') -Destination $adz
-  Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude 'ff*'
   foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\GRIDAI.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\GridAI.icns') $adz
   Write-Build $repo $adz 'GridAI' 0 'gridcraft.exe'
-  Save-Zip 'GridAI'
+  Save-AppZip 'GridAI' -NoFfmpeg
 }
 
-# ---- AILauncher: one window that opens any of the apps beside it (apps\aiclient-hub)
-if (-not $SkipBuild) { Invoke-Build $Root 'AILauncher' @('-p', 'aiclient-hub') -NoLauncher }
-Copy-Item -LiteralPath (Join-Path $Root "target\$Target\release\aiclient-hub.exe") -Destination (Join-Path $Suite 'AILauncher.exe') -Force
+# ---- PhotoAI: the launcher opens the control channel (port 9888, or a free one); the panel starts the brain. HEIC as on the Mac
+if ($Apps -contains 'PhotoAI' -and (Test-Launcher 'PhotoAI' $PhotoRepo)) {
+  $repo = (Resolve-Path $PhotoRepo).Path
+  if (-not $SkipBuild) { Invoke-Build $repo 'PhotoAI' @('-p', 'photocraft', '-p', 'photocraft-cli', '--features', 'heif') }
+  $bin = Join-Path $repo "target\$Target\release"
+  $app = New-AppDir 'PhotoAI'; $adz = Join-Path $app 'adzim'
+  Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\photoai-launcher.exe") -Destination (Join-Path $app 'PhotoAI.exe')
+  Copy-Item -LiteralPath (Join-Path $bin 'photocraft.exe') -Destination $app
+  Copy-Item -LiteralPath (Join-Path $bin 'photocraft-cli.exe') -Destination $adz
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\FOTOKRAF.md') -Destination $adz
+  Copy-Licences $repo $app
+  Save-AppLogo (Join-Path $repo 'adzim\brand\PhotoAI.icns') $adz
+  Write-Build $repo $adz 'PhotoAI' 9888 'photocraft.exe'
+  Save-AppZip 'PhotoAI' -NoFfmpeg
+}
+
+# ---- AudioAI: the launcher opens the control channel (port 7995, or a free one); the panel starts the brain
+if ($Apps -contains 'AudioAI' -and (Test-Launcher 'AudioAI' $AudioRepo)) {
+  $repo = (Resolve-Path $AudioRepo).Path
+  if (-not $SkipBuild) { Invoke-Build $repo 'AudioAI' @('-p', 'soundcraft', '-p', 'soundcraft-cli') }
+  $bin = Join-Path $repo "target\$Target\release"
+  $app = New-AppDir 'AudioAI'; $adz = Join-Path $app 'adzim'
+  Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\audioai-launcher.exe") -Destination (Join-Path $app 'AudioAI.exe')
+  Copy-Item -LiteralPath (Join-Path $bin 'soundcraft.exe') -Destination $app
+  Copy-Item -LiteralPath (Join-Path $bin 'soundcraft-cli.exe') -Destination $adz
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  Copy-Item -LiteralPath (Join-Path $repo 'adzim\SUARAKRAF.md') -Destination $adz
+  Copy-Licences $repo $app
+  Save-AppLogo (Join-Path $repo 'adzim\brand\AudioAI.icns') $adz
+  Write-Build $repo $adz 'AudioAI' 7995 'soundcraft.exe'
+  Save-AppZip 'AudioAI' -NoFfmpeg
+}
+
+# ---- AI Suite: one window that opens any of the apps beside it (apps\aiclient-hub)
+if (-not $SkipBuild) { Invoke-Build (Join-Path $Root 'apps\aiclient-hub') 'AI Suite' @('-p', 'aiclient-hub') -NoLauncher }
+Copy-Item -LiteralPath (Join-Path $Root "apps\aiclient-hub\target\$Target\release\aiclient-hub.exe") -Destination (Join-Path $Suite 'AI Suite.exe') -Force
 Copy-Licences $Root $Suite
 Assert-NoSignIn $Suite
-Save-Zip 'AILauncher' $Suite
+Save-Zip 'AI-Suite' $Suite
 
-# ---- AILauncher-Setup-<version>.exe: per user (no admin), a tick box for each app; AILauncher itself always goes in
-$version = (Select-String -Path (Join-Path $Root 'Cargo.toml') -Pattern '^version\s*=\s*"(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$present = @('PremiereAI', 'VectorAI', 'WordAI', 'EffectAI', 'GridAI') | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\$_.exe") }
+# ---- AI-Suite-Setup-<version>.exe: per user (no admin), a tick box for each app; AI Suite itself always goes in
+$version = (Select-String -Path (Join-Path $Root 'apps\aiclient-hub\Cargo.toml') -Pattern '^version\s*=\s*"(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+$present = @($AllApps | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\$_.exe") })
+# an app folder from before the shared tools (not built this time) still works, but makes the setup bigger
+$present | Where-Object { Test-Path -LiteralPath (Join-Path $Suite "$_\tools") } | ForEach-Object { Write-Warning "$_ in $Suite still has its own tools: build it again" }
+$notHere = (@($AllApps) + 'tools' | ForEach-Object { "\$_" }) -join ','   # these have lines of their own in [Files]
 $components = ($present | ForEach-Object { "Name: ""$($_.ToLower())""; Description: ""$_""; Types: full custom" }) -join "`r`n"
-$files = (@("Source: ""$Suite\AILauncher.exe""; DestDir: ""{app}""; Flags: ignoreversion",
-    "Source: ""$Suite\*""; Excludes: ""\PremiereAI,\VectorAI,\WordAI,\EffectAI,\GridAI,AILauncher.exe""; DestDir: ""{app}""; Flags: recursesubdirs ignoreversion") +
+$files = (@("Source: ""$Suite\AI Suite.exe""; DestDir: ""{app}""; Flags: ignoreversion",
+    "Source: ""$Suite\*""; Excludes: ""$notHere,AI Suite.exe""; DestDir: ""{app}""; Flags: recursesubdirs ignoreversion",
+    "Source: ""$SuiteTools\*""; DestDir: ""{app}\tools""; Flags: recursesubdirs ignoreversion") +
   ($present | ForEach-Object { "Source: ""$Suite\$_\*""; DestDir: ""{app}\$_""; Components: $($_.ToLower()); Flags: recursesubdirs ignoreversion" })) -join "`r`n"
-$icons = (@("Name: ""{autoprograms}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""",
-    "Name: ""{autodesktop}\AILauncher""; Filename: ""{app}\AILauncher.exe""; WorkingDir: ""{app}""; Tasks: desktopicon") +
+$icons = (@("Name: ""{autoprograms}\AI Suite""; Filename: ""{app}\AI Suite.exe""; WorkingDir: ""{app}""",
+    "Name: ""{autodesktop}\AI Suite""; Filename: ""{app}\AI Suite.exe""; WorkingDir: ""{app}""; Tasks: desktopicon") +
   ($present | ForEach-Object {
       $logo = if (Test-Path -LiteralPath (Join-Path $Suite "$_\adzim\icon.ico")) { "; IconFilename: ""{app}\$_\adzim\icon.ico""" } else { '' }
       "Name: ""{autoprograms}\$_""; Filename: ""{app}\$_\$_.exe""; WorkingDir: ""{app}\$_""$logo; Components: $($_.ToLower())"
     })) -join "`r`n"
-# an app unticked on a later install (a change of mind) is taken away, so AILauncher no longer lists it
+# an app unticked on a later install (a change of mind) is taken away, so AI Suite no longer lists it
 $removes = ($present | ForEach-Object { "Type: filesandordirs; Name: ""{app}\$_""; Check: not WizardIsComponentSelected('$($_.ToLower())')" }) -join "`r`n"
-# the robot icon build.rs drew for AILauncher.exe, for the setup's own exe
-$ico = Get-ChildItem -LiteralPath (Join-Path $Root "target\$Target\release\build") -Recurse -Filter 'ailauncher.ico' -ErrorAction SilentlyContinue |
-  Sort-Object LastWriteTime | Select-Object -Last 1 -ExpandProperty FullName
-$setupIcon = if ($ico) { "SetupIconFile=$ico" } else { '' }
-# the wizard's pictures: the robot on the launcher's dark purple (the welcome page) and on white (the top of each page),
+# earlier setups gave each app its own tools: an update takes them away (before the files go in), the apps share {app}\tools now
+$oldTools = ($present | ForEach-Object { "Type: filesandordirs; Name: ""{app}\$_\tools""" }) -join "`r`n"
+# what AI Suite's own updates added, which the uninstaller does not know: the app and tools folders go whole, never {app}
+$uninstalls = (@('.updates', 'tools') + $AllApps | ForEach-Object { "Type: filesandordirs; Name: ""{app}\$_""" }) -join "`r`n"
+# the 3D robot (AI Suite.exe's own icon), for the setup's exe
+$ico = (Resolve-Path (Join-Path $Root 'apps\aiclient-hub\art\robot.ico')).Path
+$setupIcon = "SetupIconFile=$ico"
+# the wizard's pictures: the robot on the launcher's near-black (the welcome page) and on white (the top of each page),
 # each at 100% and 250% so it is sharp on any display scale
 $wizardImages = ''
 if ($ico) {
@@ -337,12 +408,12 @@ if ($ico) {
     $g.SmoothingMode = 'AntiAlias'; $g.InterpolationMode = 'HighQualityBicubic'; $g.TextRenderingHint = 'AntiAliasGridFit'
     if ($Big) {
       $top = [Drawing.Drawing2D.LinearGradientBrush]::new([Drawing.Point]::new(0, 0), [Drawing.Point]::new($W, $H),
-        [Drawing.Color]::FromArgb(0x3d, 0x20, 0x46), [Drawing.Color]::FromArgb(0x1b, 0x1a, 0x21))
+        [Drawing.Color]::FromArgb(0x2f, 0x2a, 0x4c), [Drawing.Color]::FromArgb(0x0c, 0x0c, 0x10))
       $g.FillRectangle($top, 0, 0, $W, $H)
       $s = [int]($W * 0.52); $g.DrawImage($robot, [int](($W - $s) / 2), [int]($H * 0.30), $s, $s)
       $font = [Drawing.Font]::new('Segoe UI Semibold', [float]($W * 0.105), [Drawing.GraphicsUnit]::Pixel)
       $fmt = [Drawing.StringFormat]::new(); $fmt.Alignment = 'Center'
-      $g.DrawString('AILauncher', $font, [Drawing.Brushes]::White, [Drawing.RectangleF]::new(0, [float]($H * 0.30 + $s + $W * 0.06), $W, $W * 0.2), $fmt)
+      $g.DrawString('AI Suite', $font, [Drawing.Brushes]::White, [Drawing.RectangleF]::new(0, [float]($H * 0.30 + $s + $W * 0.06), $W, $W * 0.2), $fmt)
     } else {
       $g.Clear([Drawing.Color]::White)
       $g.DrawImage($robot, 0, 0, $W, $H)
@@ -367,13 +438,13 @@ $appLines = foreach ($a in $present) {
   "- **$a**$(if ($v) { " $v" })"
 }
 $notes = @"
-# AILauncher $version
+# AI Suite $version
 
-One installer for the editor's apps: tick the ones you want, then open AILauncher.
+One installer for the editor's apps: tick the ones you want, then open AI Suite.
 
 $($appLines -join "`n")
 
-**Install:** download ``AILauncher-Setup-$version.exe`` below and run it. Windows may warn that the publisher is unknown: choose
+**Install:** download ``AI-Suite-Setup-$version.exe`` below and run it. Windows may warn that the publisher is unknown: choose
 **More info**, then **Run anyway**.
 
 $reqMd
@@ -384,28 +455,28 @@ $year = (Get-Date).Year
 $iss = @"
 [Setup]
 AppId={{B7D4E2A9-3C61-4F8E-A0D5-1E9C7F42A6B3}
-AppName=AILauncher
+AppName=AI Suite
 AppVersion=$version
-AppVerName=AILauncher $version
+AppVerName=AI Suite $version
 AppPublisher=Adzim
 AppCopyright=Copyright (C) $year Adzim
 VersionInfoVersion=$version
 VersionInfoCompany=Adzim
-VersionInfoDescription=AILauncher Setup
-VersionInfoProductName=AILauncher
+VersionInfoDescription=AI Suite Setup
+VersionInfoProductName=AI Suite
 VersionInfoProductVersion=$version
 VersionInfoCopyright=Copyright (C) $year Adzim
 WizardStyle=modern
 DisableWelcomePage=no
 $wizardImages
-DefaultDirName={localappdata}\Programs\AILauncher
+DefaultDirName={localappdata}\Programs\AI Suite
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=$Out
-OutputBaseFilename=AILauncher-Setup-$version
+OutputBaseFilename=AI-Suite-Setup-$version
 $setupIcon
-UninstallDisplayIcon={app}\AILauncher.exe
-UninstallDisplayName=AILauncher
+UninstallDisplayIcon={app}\AI Suite.exe
+UninstallDisplayName=AI Suite
 Compression=lzma2
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
@@ -426,26 +497,35 @@ $components
 $files
 
 [InstallDelete]
+; the suite's old name (AILauncher, up to 0.21.1): an update leaves one program and one set of shortcuts
+Type: files; Name: "{app}\AILauncher.exe"
+Type: files; Name: "{autoprograms}\AILauncher.lnk"
+Type: files; Name: "{autodesktop}\AILauncher.lnk"
 $removes
+; each app's own copy of the tools, from before they shared one
+$oldTools
+
+[UninstallDelete]
+$uninstalls
 
 [Tasks]
-Name: "desktopicon"; Description: "AILauncher on the desktop"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "AI Suite on the desktop"; GroupDescription: "Shortcuts:"
 
 [Icons]
 $icons
 
 [Run]
 ; through Explorer, not started by Setup itself: what Setup starts keeps Setup's RedirectionGuard (on this Windows, despite
-; Inno's help), and an app opened from that AILauncher can't start its assistant (uv can't follow its own Python link)
-Filename: "{win}\explorer.exe"; Parameters: """{app}\AILauncher.exe"""; Description: "Open AILauncher"; Flags: nowait postinstall skipifsilent
+; Inno's help), and an app opened from that AI Suite can't start its assistant (uv can't follow its own Python link)
+Filename: "{win}\explorer.exe"; Parameters: """{app}\AI Suite.exe"""; Description: "Open AI Suite"; Flags: nowait postinstall skipifsilent
 "@
-$issFile = Join-Path $Out 'AILauncher.iss'
+$issFile = Join-Path $Out 'AI-Suite.iss'
 [IO.File]::WriteAllText($issFile, $iss, [Text.UTF8Encoding]::new($true))
 $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) {
   Invoke-Native 'installer (Inno Setup)' { & $iscc /Q $issFile }
-  Write-Output "Done: $(Join-Path $Out "AILauncher-Setup-$version.exe")"
+  Write-Output "Done: $(Join-Path $Out "AI-Suite-Setup-$version.exe")"
 } else {
   Write-Warning 'Inno Setup 6 not found: no setup, only the zips (winget install JRSoftware.InnoSetup)'
 }
-Write-Output "All done: $Suite (open AILauncher.exe)"
+Write-Output "All done: $Suite (open AI Suite.exe)"
