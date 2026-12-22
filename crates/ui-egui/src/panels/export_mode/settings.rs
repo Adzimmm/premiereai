@@ -137,6 +137,29 @@ pub(super) fn check(ui: &mut egui::Ui, reg: &mut Reg, id: &str, v: &mut bool, la
     r.changed()
 }
 
+/// [`check`] with a hover explanation.
+fn check_hint(ui: &mut egui::Ui, reg: &mut Reg, id: &str, v: &mut bool, label: &str, hint: &str) -> bool {
+    let r = ui.checkbox(v, label).on_hover_text(hint);
+    reg.add(id, r.rect, label);
+    r.changed()
+}
+
+/// Hover help of Export ▸ Hardware Encoding: on by default on Windows, off elsewhere
+/// (`HardwareEncoding::default`).
+const HARDWARE_ENCODING_HINT: &str = if cfg!(target_os = "windows") {
+    "On by default on Windows: H.264 is encoded by your GPU's hardware encoder (NVENC on NVIDIA; AMD and Intel where supported). The built-in encoder runs wherever the hardware one cannot. Turn off for byte-identical files."
+} else {
+    "Off by default: hardware encoders make slightly different files on different machines. When on, the built-in encoder still runs wherever the hardware one cannot."
+};
+
+/// Hover help of Export ▸ GPU Rendering: on by default on Windows, off elsewhere
+/// (`GpuRendering::default`).
+const GPU_RENDERING_HINT: &str = if cfg!(target_os = "windows") {
+    "On by default on Windows: the picture is composited on your GPU, and on the CPU wherever the GPU cannot render a frame. Turn off for byte-identical files."
+} else {
+    "Off by default: the CPU renderer makes byte-identical files on every machine. When on, the picture is composited on the GPU, and on the CPU wherever the GPU cannot render a frame."
+};
+
 fn text(ui: &mut egui::Ui, reg: &mut Reg, id: &str, v: &mut String, hint: &str) {
     let r = crate::widgets::accessible_name(ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(f32::INFINITY)), hint);
     reg.add(id, r.rect, hint);
@@ -598,12 +621,12 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
             });
             // The system's hardware encoder where there is one (VideoToolbox on macOS, NVENC on NVIDIA
             // GPUs on Windows, VA-API on Linux); everything it does not take (two-pass, HDR, MXF) and
-            // every machine without one keeps the built-in encoder.
+            // every machine without one keeps the built-in encoder. On by default on Windows.
             // H.265 and AV1 have only hardware encoders: choosing the format is the opt-in.
             if !hevc {
                 row(ui, t, "Hardware Encoding", |ui| {
                     let mut on = s.hardware_encoding == HardwareEncoding::Auto;
-                    if check(ui, reg, "export.video.hardwareEncoding", &mut on, "Use the hardware encoder when available") {
+                    if check_hint(ui, reg, "export.video.hardwareEncoding", &mut on, "Use the hardware encoder when available", HARDWARE_ENCODING_HINT) {
                         s.hardware_encoding = if on { HardwareEncoding::Auto } else { HardwareEncoding::Off };
                     }
                 });
@@ -665,10 +688,10 @@ fn video_section(ui: &mut egui::Ui, reg: &mut Reg, s: &mut ExportSettings, t: &T
         _ => {}
     }
     // Composite the picture on the GPU (filmcraft-gpu) instead of the CPU reference renderer;
-    // Auto falls back to the CPU wherever the GPU cannot render the frame.
+    // Auto falls back to the CPU wherever the GPU cannot render the frame. On by default on Windows.
     row(ui, t, tl!("GPU Rendering"), |ui| {
         let mut on = s.gpu_rendering == GpuRendering::Auto;
-        if check(ui, reg, "export.gpuRendering", &mut on, tl!("Composite on the GPU when available")) {
+        if check_hint(ui, reg, "export.gpuRendering", &mut on, tl!("Composite on the GPU when available"), GPU_RENDERING_HINT) {
             s.gpu_rendering = if on { GpuRendering::Auto } else { GpuRendering::Off };
         }
     });

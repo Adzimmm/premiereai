@@ -17,10 +17,11 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoInterlace_Progressive,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_NV12, MFVideoFormat_P010,
+    MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -114,7 +115,7 @@ impl MfApi {
         Ok(manager)
     }
 
-    fn media_type(&self) -> Result<IMFMediaType, String> {
+    pub(super) fn media_type(&self) -> Result<IMFMediaType, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: the out-pointer refers to a live local.
         let hr = unsafe { (self.create_media_type)(&mut raw) };
@@ -122,7 +123,7 @@ impl MfApi {
     }
 
     /// An input sample holding a copy of `data`, timestamped `time`.
-    fn sample_of(&self, data: &[u8], time: i64) -> Result<IMFSample, String> {
+    pub(super) fn sample_of(&self, data: &[u8], time: i64) -> Result<IMFSample, String> {
         let len = u32::try_from(data.len()).map_err(|_| "sample is too large".to_string())?;
         let mut raw = std::ptr::null_mut();
         // SAFETY: the out-pointer refers to a live local.
@@ -150,13 +151,50 @@ impl MfApi {
         Ok(sample)
     }
 
+    /// An empty sample with a system-memory buffer of `len` bytes (for an MFT that does not provide
+    /// its own output samples).
+    pub(super) fn empty_sample(&self, len: u32) -> Result<IMFSample, String> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the out-pointer refers to a live local.
+        let hr = unsafe { (self.create_memory_buffer)(len.max(1), &mut raw) };
+        let buffer: IMFMediaBuffer = made(hr, raw, "MFCreateMemoryBuffer")?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the out-pointer refers to a live local.
+        let hr = unsafe { (self.create_sample)(&mut raw) };
+        let sample: IMFSample = made(hr, raw, "MFCreateSample")?;
+        // SAFETY: plain COM call on live interfaces.
+        unsafe { sample.AddBuffer(&buffer) }.map_err(|e| format!("cannot add the output buffer: {e}"))?;
+        Ok(sample)
+    }
+
     /// The decoder MFTs taking input of `subtype`, hardware ones first, as activation objects.
     fn decoders(&self, subtype: GUID) -> Result<Vec<IMFActivate>, String> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
         let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+        self.enumerate(MFT_CATEGORY_VIDEO_DECODER, flags, Some(&input), None)
+    }
+
+    /// The hardware encoder MFTs writing `subtype` (`MFVideoFormat_H264` / `_HEVC`), in the order
+    /// Media Foundation ranks them (`MFT_ENUM_FLAG_SORTANDFILTER`), as activation objects.
+    pub(super) fn hardware_encoders(&self, subtype: GUID) -> Result<Vec<IMFActivate>, String> {
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+        let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+        self.enumerate(MFT_CATEGORY_VIDEO_ENCODER, flags, None, Some(&output))
+    }
+
+    fn enumerate(
+        &self,
+        category: GUID,
+        flags: MFT_ENUM_FLAG,
+        input: Option<&MFT_REGISTER_TYPE_INFO>,
+        output: Option<&MFT_REGISTER_TYPE_INFO>,
+    ) -> Result<Vec<IMFActivate>, String> {
         let (mut list, mut count) = (std::ptr::null_mut::<*mut c_void>(), 0u32);
-        // SAFETY: the type info and the out-pointers refer to live locals.
-        let hr = unsafe { (self.enum_transforms)(MFT_CATEGORY_VIDEO_DECODER, flags.0 as u32, &input, std::ptr::null(), &mut list, &mut count) };
+        let input = input.map_or(std::ptr::null(), |i| i as *const MFT_REGISTER_TYPE_INFO);
+        let output = output.map_or(std::ptr::null(), |o| o as *const MFT_REGISTER_TYPE_INFO);
+        // SAFETY: the type infos are null or refer to values the caller keeps alive for the call,
+        // and the out-pointers refer to live locals.
+        let hr = unsafe { (self.enum_transforms)(category, flags.0 as u32, input, output, &mut list, &mut count) };
         if hr.is_err() {
             return Err(format!("MFTEnumEx failed ({hr:?})"));
         }
@@ -413,13 +451,22 @@ pub fn describe(api: &MfApi, subtype: GUID) -> Vec<String> {
         .collect()
 }
 
-fn friendly_name(a: &IMFActivate) -> Option<String> {
+pub(super) fn friendly_name(a: &IMFActivate) -> Option<String> {
+    string_attribute(a, &MFT_FRIENDLY_NAME_Attribute)
+}
+
+/// The hardware vendor of a hardware MFT (`MFT_ENUM_HARDWARE_VENDOR_ID_Attribute`, `VEN_1002` style).
+pub(super) fn vendor_id(a: &IMFActivate) -> Option<String> {
+    string_attribute(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
+}
+
+fn string_attribute(a: &IMFActivate, key: &GUID) -> Option<String> {
     // SAFETY: a plain COM call; `GetAllocatedString` returns a CoTaskMem string that the
     // returned `PWSTR` wrapper does not free, so it is freed here after copying.
     unsafe {
         let mut s = windows::core::PWSTR::null();
         let mut len = 0u32;
-        a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut s, &mut len).ok()?;
+        a.GetAllocatedString(key, &mut s, &mut len).ok()?;
         let name = s.to_string().ok();
         CoTaskMemFree(Some(s.0 as *const c_void));
         name

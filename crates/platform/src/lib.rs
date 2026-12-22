@@ -8,8 +8,9 @@
 //! Linux with neither) registration does nothing and reports [`Availability::Unavailable`]. It also registers a
 //! hardware H.264 encoder factory (`filmcraft_export::register_encoder`) that only acts when an
 //! export asks for it (`ExportSettings::hardware_encoding` = `Auto`), see [`hardware_encode`]; on
-//! macOS and on Windows (NVENC, [`nvenc`]) it also makes the H.265 export format available, and on Windows
-//! (Main 10) lets HDR sequences export as HDR H.265.
+//! macOS and on Windows (NVENC, [`nvenc`], or a GPU vendor's Media Foundation encoder MFT for AMD / Intel,
+//! `media_foundation::export`) it also makes the H.265 export format available, and on Windows
+//! (NVENC Main 10) lets HDR sequences export as HDR H.265.
 //!
 //! Hardware decoding never makes a file undecodable:
 //!
@@ -40,6 +41,10 @@ pub mod hardware_encode;
 pub mod hybrid;
 #[cfg(target_os = "windows")]
 pub mod media_foundation;
+// The Windows Media Foundation encoder's settings, naming and bitstream handling; compiled
+// everywhere so its tests run on every system.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod mf_encode;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub mod nvdec;
 #[cfg(any(target_os = "windows", all(target_os = "linux", target_pointer_width = "64")))]
@@ -96,17 +101,26 @@ pub fn register() -> Availability {
     #[cfg(target_os = "windows")]
     {
         filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, nvenc::hevc_available);
+        // AMD / Intel (and any other GPU with a hardware HEVC encoder MFT): Media Foundation
+        filmcraft_export::register_format_probe(filmcraft_export::Format::Hevc, media_foundation::export::hevc_available);
         // HDR sequences export as HEVC Main 10 (PQ / HLG) only where NVENC has a 10-bit encoder; elsewhere
         // (and on macOS, whose VideoToolbox path is 8-bit) they are tone-mapped to SDR, as before
         filmcraft_export::register_hdr_probe(filmcraft_export::Format::Hevc, nvenc::hevc_hdr_available);
         nvenc::warm_hevc_probe();
+        media_foundation::export::warm_hevc_probe();
     }
     #[cfg(target_os = "windows")]
     {
         static ENCODERS: std::sync::Once = std::sync::Once::new();
-        // Export ▸ Hardware encoding (NVENC H.264): in front of the software encoder, taking an
-        // export only when asked for and when NVENC can do it
-        ENCODERS.call_once(|| filmcraft_export::register_encoder(nvenc::export::factory));
+        // Export ▸ Hardware encoding (H.264) and H.265: in front of the software encoder, taking an
+        // export only when asked for and when the hardware can do it. Each registration goes in
+        // front of the earlier ones, so NVENC (registered last) is tried first and an NVIDIA GPU
+        // keeps it; the Media Foundation encoder MFTs (AMD AMF, Intel Quick Sync...) take what
+        // NVENC does not, before the software encoder.
+        ENCODERS.call_once(|| {
+            filmcraft_export::register_encoder(media_foundation::export::factory);
+            filmcraft_export::register_encoder(nvenc::export::factory);
+        });
         filmcraft_codecs::register_video_decoder(media_foundation_factory);
         filmcraft_codecs::hw::set_hw_backend("Media Foundation");
         Availability::Available("Media Foundation")

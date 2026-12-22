@@ -808,11 +808,14 @@ fn jobs_and_queue_items_report_the_time_they_have_left() {
 }
 
 #[test]
-fn hardware_encoding_is_off_unless_asked_for() {
+fn hardware_encoding_is_the_os_default_unless_asked_for() {
     use filmcraft_export::HardwareEncoding::{Auto, Off};
+    // Auto by default on Windows (PremiereAI encodes on the user's GPU), Off elsewhere
+    let default = if cfg!(target_os = "windows") { Auto } else { Off };
     let s = demo();
     let setting = |p: Value| crate::export_tools::settings_from_params(&s, &p, "file.exportMedia").map(|(_, st)| st.hardware_encoding);
-    assert_eq!(setting(json!({"path": "x.mp4"})).unwrap(), Off);
+    assert_eq!(setting(json!({"path": "x.mp4"})).unwrap(), default);
+    assert_eq!(setting(json!({"path": "x.mp4", "preset": "Match Source – Adaptive High Bitrate"})).unwrap(), default);
     assert_eq!(setting(json!({"path": "x.mp4", "hardwareEncoding": "auto"})).unwrap(), Auto);
     assert_eq!(setting(json!({"path": "x.mp4", "hardwareEncoding": "off"})).unwrap(), Off);
     // a boolean is understood too: true is auto
@@ -824,7 +827,7 @@ fn hardware_encoding_is_off_unless_asked_for() {
     // and it travels in the settings object, with the default filling in when it is missing
     assert_eq!(setting(json!({"path": "x.mp4", "settings": {"hardwareEncoding": "auto"}})).unwrap(), Auto);
     let old: filmcraft_export::ExportSettings = serde_json::from_value(json!({"format": "h264"})).unwrap();
-    assert_eq!(old.hardware_encoding, Off);
+    assert_eq!(old.hardware_encoding, default);
 }
 
 /// A `bitrateKbps` in `settings` is the bitrate, as the flat `bitrateKbps` is, also over a preset

@@ -1543,14 +1543,31 @@ fn tiff_size_estimate_tracks_alpha_and_real_output() {
     }
 }
 
+/// GPU rendering and hardware encoding are Auto by default on Windows (PremiereAI exports on the
+/// user's own GPU) and Off on macOS and Linux, where exports stay byte-reproducible.
 #[test]
-fn gpu_rendering_is_off_by_default() {
-    assert_eq!(ExportSettings::default().gpu_rendering, crate::GpuRendering::Off);
-    // settings saved before the field existed get the default too
+fn gpu_export_defaults_are_per_os() {
+    use crate::{GpuRendering, HardwareEncoding};
+    #[cfg(target_os = "windows")]
+    let (gpu, hw) = (GpuRendering::Auto, HardwareEncoding::Auto);
+    #[cfg(not(target_os = "windows"))]
+    let (gpu, hw) = (GpuRendering::Off, HardwareEncoding::Off);
+    assert_eq!(GpuRendering::default(), gpu);
+    assert_eq!(HardwareEncoding::default(), hw);
+    assert_eq!(ExportSettings::default().gpu_rendering, gpu);
+    assert_eq!(ExportSettings::default().hardware_encoding, hw);
+    // settings saved without the fields get the OS default too
     let s: ExportSettings = serde_json::from_value(serde_json::json!({"format": "h264"})).unwrap();
-    assert_eq!(s.gpu_rendering, crate::GpuRendering::Off);
-    let auto: ExportSettings = serde_json::from_value(serde_json::json!({"format": "h264", "gpuRendering": "auto"})).unwrap();
-    assert_eq!(auto.gpu_rendering, crate::GpuRendering::Auto);
+    assert_eq!((s.gpu_rendering, s.hardware_encoding), (gpu, hw));
+    // the built-in presets follow the default
+    for p in crate::builtin_presets() {
+        assert_eq!((p.settings.gpu_rendering, p.settings.hardware_encoding), (gpu, hw), "{}", p.name);
+    }
+    // a value that was saved is kept, on every OS
+    let auto: ExportSettings = serde_json::from_value(serde_json::json!({"format": "h264", "gpuRendering": "auto", "hardwareEncoding": "auto"})).unwrap();
+    assert_eq!((auto.gpu_rendering, auto.hardware_encoding), (GpuRendering::Auto, HardwareEncoding::Auto));
+    let off: ExportSettings = serde_json::from_value(serde_json::json!({"format": "h264", "gpuRendering": "off", "hardwareEncoding": "off"})).unwrap();
+    assert_eq!((off.gpu_rendering, off.hardware_encoding), (GpuRendering::Off, HardwareEncoding::Off));
 }
 
 /// Brief large peaks over a quiet bed exercise loudness lost during limiter release.

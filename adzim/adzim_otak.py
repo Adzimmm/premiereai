@@ -121,7 +121,7 @@ def status(line, busy=True):
 
 # ---------------------------------------------------------------- the two brains
 CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]                  # claude --effort
-CLAUDE_MODELS = [("fable", "Fable 5.2"), ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("haiku", "Haiku 5.5")]   # claude --model aliases
+CLAUDE_MODELS = [("fable", "Fable 5.2"), ("opus", "Opus 5.6"), ("sonnet", "Sonnet 5.6"), ("haiku", "Haiku 5.5")]   # claude --model aliases
 
 
 def catalog():
