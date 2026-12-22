@@ -213,7 +213,8 @@ pub(crate) fn hdr_output(working_hdr: bool, sdr: bool, format: Format, hdr_avail
 }
 
 fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Result<(Box<dyn VideoEncoder>, Option<String>)> {
-    pick_encoder(&video_factories().read().unwrap_or_else(|e| e.into_inner()).clone(), settings.video_format(), w, h, rate, settings)
+    let factories = video_factories().read().unwrap_or_else(|e| e.into_inner()).clone();
+    crate::stats::one_hw_encode_request(|| pick_encoder(&factories, settings.video_format(), w, h, rate, settings))
 }
 
 /// What the report says when FilmCraft's own encoder runs where a hardware one was asked for (H.264

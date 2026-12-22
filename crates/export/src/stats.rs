@@ -32,14 +32,20 @@ pub fn note_hw_encode_session() {
     HW_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A hardware encoder declined a request (the software encoder takes it).
+/// A hardware encoder declined a request (the next encoder takes it). An export asks each hardware encoder in turn, and
+/// counts once however many of them decline it.
 pub fn note_hw_encode_declined() {
+    if HW_ASKING.replace(HW_ASKING.get().map(|_| true)) == Some(true) {
+        return;
+    }
     HW_DECLINED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {
     /// Why a hardware encoder last declined a request on this thread ([`note_hw_encode_declined_by`]).
     static HW_DECLINE: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    /// While an export picks its encoder on this thread: whether a hardware one declined it already.
+    static HW_ASKING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A hardware encoder (`encoder`: "NVENC", "VideoToolbox") declined a request, and why: counted as
@@ -48,6 +54,14 @@ thread_local! {
 pub fn note_hw_encode_declined_by(encoder: &str, why: &str) {
     note_hw_encode_declined();
     HW_DECLINE.set(Some(format!("{encoder}: {why}")));
+}
+
+/// Run `pick`, which asks the encoders for one export: their declines count as one.
+pub(crate) fn one_hw_encode_request<T>(pick: impl FnOnce() -> T) -> T {
+    HW_ASKING.set(Some(false));
+    let picked = pick();
+    HW_ASKING.set(None);
+    picked
 }
 
 /// Take the reason [`note_hw_encode_declined_by`] kept on this thread.

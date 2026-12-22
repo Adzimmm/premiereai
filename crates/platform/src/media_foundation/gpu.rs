@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_STAGING, D3D11_VIDEO_DECODER_DESC, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIBuffer, IMFDXGIDeviceManager, IMFSample};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::core::{GUID, Interface};
@@ -185,6 +185,44 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// A device manager on the first adapter of PCI vendor `vendor`, for that vendor's encoder MFT; `None` when no
+/// such adapter gives a video device. Left without one, an encoder MFT uses the default adapter, and in a PC with
+/// two GPUs that can be the other vendor's: AMD's then refuses every type (`MF_E_UNSUPPORTED_D3D_TYPE`).
+pub(super) fn vendor_manager(api: &MfApi, vendor: u32) -> Option<IMFDXGIDeviceManager> {
+    // SAFETY: plain COM calls on live interfaces; enumeration ends at the first error (no more adapters).
+    let adapter = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..).map_while(|i| factory.EnumAdapters(i).ok()).find(|a| a.GetDesc().is_ok_and(|d| d.VendorId == vendor))?
+    };
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut device = None;
+    // SAFETY: the out-pointer refers to a live local and the feature level slice outlives the call; an
+    // explicit adapter goes with the driver type UNKNOWN.
+    let made = unsafe {
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    };
+    if let Err(e) = made {
+        log::info!("no Direct3D 11 video device for the encoder's GPU (vendor {vendor:04x}): {e}");
+        return None;
+    }
+    let device = device?;
+    // the MFT's own threads use the device beside the export's
+    let mt: ID3D11Multithread = device.cast().ok()?;
+    // SAFETY: a plain COM call on a live interface (it returns the previous setting).
+    let _ = unsafe { mt.SetMultithreadProtected(true) };
+    api.create_device_manager(&device).ok()
 }
 
 fn adapter_name(device: &ID3D11Device) -> Option<String> {

@@ -17,21 +17,22 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
-    IMFSample, IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MFMediaType_Video, MFNominalRange_16_235, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFMediaType_Video, MFNominalRange_16_235, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface};
 
-use super::gpu::ensure_com;
+use super::gpu::{ensure_com, vendor_manager};
 use super::mft::{self, MfApi};
 use crate::mf_encode::{self, EncodeConfig, MfCodec};
 
@@ -54,6 +55,8 @@ pub struct Session {
     api: &'static MfApi,
     activate: IMFActivate,
     transform: IMFTransform,
+    /// The Direct3D device the MFT was given: it must outlive the MFT's use of it.
+    _manager: Option<IMFDXGIDeviceManager>,
     events: IMFMediaEventGenerator,
     input_id: u32,
     output_id: u32,
@@ -139,24 +142,41 @@ impl Session {
         let mut reasons = Vec::new();
         for a in candidates {
             let name = mft::friendly_name(&a).unwrap_or_else(|| "an encoder MFT".into());
-            let label = mf_encode::encoder_label(mft::vendor_id(&a).as_deref(), &name);
-            match Self::configure(api, &a, cfg, &name) {
-                Ok(mut s) => {
-                    log::info!("hardware {} encoding: {name} ({label})", cfg.codec.label());
-                    s.label = label;
-                    return Ok(s);
-                }
-                Err(e) => {
-                    // SAFETY: plain COM call on a live interface; releases what `ActivateObject` made.
-                    let _ = unsafe { a.ShutdownObject() };
-                    reasons.push(format!("{name}: {e}"));
+            let vendor = mft::vendor_id(&a);
+            // NVIDIA's own MFT opens NVENC with another version of its API, and the driver then refuses ours (error 15)
+            // for as long as the program runs. What our NVENC encoder declines, this one is not to try
+            if vendor.as_deref().and_then(mf_encode::pci_vendor) == Some(0x10DE) && crate::nvenc::driver() {
+                reasons.push(format!("{name}: left to the NVENC encoder"));
+                continue;
+            }
+            let label = mf_encode::encoder_label(vendor.as_deref(), &name);
+            // on its own vendor's GPU first, then on whichever it picks itself
+            let manager = vendor.as_deref().and_then(mf_encode::pci_vendor).and_then(|v| vendor_manager(api, v));
+            for m in manager.map(Some).into_iter().chain([None]) {
+                match Self::configure(api, &a, cfg, &name, m) {
+                    Ok(mut s) => {
+                        log::info!("hardware {} encoding: {name} ({label})", cfg.codec.label());
+                        s.label = label;
+                        return Ok(s);
+                    }
+                    Err(e) => {
+                        // SAFETY: plain COM call on a live interface; releases what `ActivateObject` made.
+                        let _ = unsafe { a.ShutdownObject() };
+                        reasons.push(format!("{name}: {e}"));
+                    }
                 }
             }
         }
         Err(reasons.join("; "))
     }
 
-    fn configure(api: &'static MfApi, activate: &IMFActivate, cfg: &EncodeConfig, name: &str) -> Result<Session, String> {
+    fn configure(
+        api: &'static MfApi,
+        activate: &IMFActivate,
+        cfg: &EncodeConfig,
+        name: &str,
+        manager: Option<IMFDXGIDeviceManager>,
+    ) -> Result<Session, String> {
         // SAFETY: plain COM calls on live interfaces.
         let transform: IMFTransform = unsafe { activate.ActivateObject() }.map_err(|e| format!("cannot be created: {e}"))?;
         // SAFETY: plain COM calls on live interfaces.
@@ -166,6 +186,12 @@ impl Session {
                 return Err("synchronous hardware encoder MFTs are not supported".into());
             }
             attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1).map_err(|e| format!("cannot be unlocked: {e}"))?;
+            if let Some(m) = &manager {
+                if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
+                    return Err("does not take a Direct3D 11 device".into());
+                }
+                transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize).map_err(|e| format!("refused its GPU's device: {e}"))?;
+            }
         }
         let events: IMFMediaEventGenerator = transform.cast().map_err(|e| format!("has no event generator: {e}"))?;
         let (mut input_ids, mut output_ids) = ([0u32], [0u32]);
@@ -180,6 +206,7 @@ impl Session {
             api,
             activate: activate.clone(),
             transform,
+            _manager: manager,
             events,
             input_id,
             output_id,
@@ -524,8 +551,8 @@ fn set_codec_api(transform: &IMFTransform, cfg: &EncodeConfig, name: &str) -> u3
     if cfg.rate_control == mf_encode::RateControl::PeakConstrainedVbr {
         set(&CODECAPI_AVEncCommonMaxBitRate, variant_u32(cfg.max_bitrate_bps()), "the peak bitrate");
     }
-    // a one-second buffer at the peak rate, as the NVENC path uses
-    set(&CODECAPI_AVEncCommonBufferSize, variant_u32(cfg.max_bitrate_bps()), "the buffer size");
+    // a one-second buffer at the peak rate, as the NVENC path uses; this property counts bytes, not bits
+    set(&CODECAPI_AVEncCommonBufferSize, variant_u32(cfg.max_bitrate_bps() / 8), "the buffer size");
     set(&CODECAPI_AVEncMPVGOPSize, variant_u32(cfg.keyint), "the GOP size");
     set(&CODECAPI_AVLowLatencyMode, variant_bool(false), "normal latency");
     let asked = set(&CODECAPI_AVEncMPVDefaultBPictureCount, variant_u32(cfg.bframes), "the B-frame count");

@@ -196,6 +196,12 @@ pub fn encoder_label(vendor_id: Option<&str>, friendly: &str) -> &'static str {
     }
 }
 
+/// The PCI vendor number in a hardware vendor ID (`VEN_1002` is 0x1002): whose adapter the encoder runs on.
+pub fn pci_vendor(vendor_id: &str) -> Option<u32> {
+    let id = vendor_id.trim().to_ascii_uppercase();
+    u32::from_str_radix(id.strip_prefix("VEN_").unwrap_or(&id), 16).ok()
+}
+
 /// Bytes of an NV12 picture of `w` x `h` (even) pixels: the luma plane, then half-height
 /// interleaved Cb / Cr.
 pub fn nv12_len(w: usize, h: usize) -> usize {

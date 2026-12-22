@@ -38,6 +38,11 @@ unsafe impl Send for Api {}
 // SAFETY: see above.
 unsafe impl Sync for Api {}
 
+/// Whether this computer has an NVIDIA encoder driver this backend can use.
+pub(crate) fn driver() -> bool {
+    api().is_ok()
+}
+
 fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
     API.get_or_init(load).as_ref().map_err(Clone::clone)

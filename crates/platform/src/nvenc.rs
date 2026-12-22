@@ -44,6 +44,7 @@ use std::collections::VecDeque;
 
 use filmcraft_isobmff::HevcConfig;
 
+pub(crate) use self::session::driver;
 pub use self::session::{Caps, Codec, Params, Sei, Signal};
 use self::session::{Locked, Session, Submitted};
 
