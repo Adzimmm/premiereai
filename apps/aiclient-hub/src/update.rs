@@ -77,6 +77,8 @@ pub struct Update {
     /// AI Suite itself only: the page to open. It can't replace its own running program, so `start` refuses it.
     pub page: Option<String>,
     package: Package,
+    /// Also when this very version is there.
+    again: bool,
     /// The packages it needs that this computer has not (the shared tools, with the first app), first to install first.
     needs: Vec<Package>,
 }
@@ -289,41 +291,52 @@ pub fn repair(root: &Path) {
 
 /// What the listed packages have for this computer: the apps it has not, and newer versions of what it has.
 pub fn offers(root: &Path, suite_version: &str, packages: &[Package]) -> Vec<Update> {
-    let any_app = || packages.iter().any(|p| p.kind == Kind::App && installed(root, &p.name).is_some());
     let mut offers = Vec::new();
     for p in packages {
         let fresh = match (p.kind, whole(root, &p.name)) {
             (Kind::Suite, _) if version_parts(&p.version) > version_parts(suite_version) => false,
             (Kind::App | Kind::Tools, Some((commit, built))) if is_newer(p, &commit, &built) => false,
             (Kind::App, None) => true,
-            // apps without their tools: something took them away
-            (Kind::Tools, None) if p.name == TOOLS && !present(root, TOOLS) && any_app() => true,
+            // not with an app yet (they hold Codex, for ChatGPT), or something took them away
+            (Kind::Tools, None) if p.name == TOOLS && !present(root, TOOLS) => true,
             _ => continue,
         };
-        let mut needs = Vec::new();
-        if p.kind == Kind::App {
-            add_needs(root, packages, p, &mut needs);
-            needs.retain(|n| n.name != p.name);
-        }
-        let all: Vec<&Package> = needs.iter().chain([p]).collect();
-        if !all.iter().all(|p| p.runs_here) {
-            continue;
-        }
-        let (size, unpacked) = (all.iter().map(|p| p.size).sum(), all.iter().map(|p| p.unpacked).sum());
-        let old_suite = all.iter().any(|p| version_parts(&p.min_suite) > version_parts(suite_version));
-        offers.push(Update {
-            name: p.name.clone(),
-            version: p.version.clone(),
-            size,
-            unpacked,
-            fresh,
-            old_suite,
-            page: (p.kind == Kind::Suite).then(|| PAGE.to_string()),
-            package: p.clone(),
-            needs,
-        });
+        offers.extend(offer(root, suite_version, packages, p, fresh));
     }
     offers
+}
+
+/// The shared tools once more, over what is there of them: something took a part of them away.
+pub fn tools_again(root: &Path, suite_version: &str, packages: &[Package]) -> Option<Update> {
+    let p = packages.iter().find(|p| p.name == TOOLS)?;
+    Some(Update { again: true, ..offer(root, suite_version, packages, p, true)? })
+}
+
+/// One package to get, with what it needs; None when this computer can't run it.
+fn offer(root: &Path, suite_version: &str, packages: &[Package], p: &Package, fresh: bool) -> Option<Update> {
+    let mut needs = Vec::new();
+    if p.kind == Kind::App {
+        add_needs(root, packages, p, &mut needs);
+        needs.retain(|n| n.name != p.name);
+    }
+    let all: Vec<&Package> = needs.iter().chain([p]).collect();
+    if !all.iter().all(|p| p.runs_here) {
+        return None;
+    }
+    let (size, unpacked) = (all.iter().map(|p| p.size).sum(), all.iter().map(|p| p.unpacked).sum());
+    let old_suite = all.iter().any(|p| version_parts(&p.min_suite) > version_parts(suite_version));
+    Some(Update {
+        name: p.name.clone(),
+        version: p.version.clone(),
+        size,
+        unpacked,
+        fresh,
+        old_suite,
+        page: (p.kind == Kind::Suite).then(|| PAGE.to_string()),
+        package: p.clone(),
+        again: false,
+        needs,
+    })
 }
 
 /// Adds what `p` needs and `root` has not to `out`, each once, what those need before them.
@@ -607,7 +620,7 @@ fn install(sh: &Shared, root: &Path, u: &Update, src: &Source) -> Result<(), Str
     tidy(root);
     let dir = updates_dir(root);
     // looked at again: another app may have brought them since, or another window this very app, or a later version of it
-    let had = whole(root, &u.name).is_some_and(|(commit, built)| !is_newer(&u.package, &commit, &built));
+    let had = !u.again && whole(root, &u.name).is_some_and(|(commit, built)| !is_newer(&u.package, &commit, &built));
     let packages: Vec<&Package> = u.needs.iter().filter(|p| !present(root, &p.name)).chain((!had).then_some(&u.package)).collect();
     let end = install_packages(sh, root, &dir, &packages, src);
     // a cancelled or failed one keeps what it downloaded, to go on from there, but not what it unpacked: the disk may be full
@@ -1854,6 +1867,24 @@ mod tests {
         drop(other);
         assert_eq!(finish(&job), Progress::Done);
         assert!(zips(&log).is_empty(), "a second curl wrote into the same file");
+    }
+
+    #[test]
+    fn the_tools_are_to_be_had_without_an_app_and_again_when_a_part_is_gone() {
+        let mut b = Bench::new();
+        for name in ["WordAI", TOOLS] {
+            fs::remove_dir_all(b.root.join(name)).unwrap();
+        }
+        b.publish_new(TOOLS);
+        let src = serve(&b.web, 0);
+        assert_eq!(finish(&start_from(b.root.clone(), offer(&b, &src, TOOLS), src.clone())), Progress::Done);
+        assert!(present(&b.root, TOOLS));
+        // the same version, but Codex was taken away
+        fs::write(b.root.join(TOOLS).join("uv.exe"), "only a part").unwrap();
+        let list = look(&b, &src).0.unwrap();
+        assert!(list.offers(&b.root, "1.0").is_empty());
+        assert_eq!(finish(&start_from(b.root.clone(), list.tools_again(&b.root, "1.0").unwrap(), src)), Progress::Done);
+        assert_eq!(fs::read_to_string(b.root.join(TOOLS).join("uv.exe")).unwrap(), "new");
     }
 
     #[test]

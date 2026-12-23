@@ -38,6 +38,13 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// The shared tools, to be installed over what is there of them.
+    pub fn tools_again(&self, root: &Path, suite_version: &str) -> Option<Update> {
+        update::tools_again(root, suite_version, &self.packages)
+    }
+}
+
 /// What a check finds, in this order.
 pub enum News {
     /// The list from last time, before GitHub is asked.

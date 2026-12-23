@@ -143,12 +143,13 @@ rough. Use it for: cut out a person, remove / replace / blur / darken the backgr
 
 ## Pictures you make (always through ChatGPT's image generation)
 - Any picture to be MADE (a background, a product shot, an illustration, a thumbnail, a still for B-roll), with
-  either brain: the `studio` tool `generate_image`. Never draw it in code and never say it can't be done. Write the
-  prompt in English, fully (subject, style, light, framing), with the sequence's shape as `aspect` (9:16 for
+  either brain, when the editor asks for it: the way "Pictures you generate" says, at the end of this guide. Never draw
+  it in code. Describe it in English, fully (subject, style, light, framing), in the sequence's shape (9:16 for
   1080x1920, 16:9 for 1920x1080). It is saved in the project's media folder (`Images/`).
-- It returns the saved file: import it, and place it on the timeline when they asked for it in the edit (playhead
-  first, as every change). It takes 30-90 s: say nothing while it works.
-- A picture you generated yourself some other way (ChatGPT's own image tool): `keep_image` with its path, then the same.
+- It returns the saved file: import it yourself (`file.import`), check that it is in the project, and place it on the
+  timeline when they asked for it in the edit (playhead first, as every change). It takes 1 to 3 minutes: say nothing
+  while it works.
+- When it says ChatGPT is not signed in, tell the editor that in one sentence. There is no picture then.
 
 ## Motion graphics (three.js)
 - For titles, callouts, animated text, lower thirds, intros, 3D or any motion graphics, first read `STUDIO.md` (in this

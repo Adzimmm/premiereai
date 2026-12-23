@@ -36,7 +36,7 @@ The zip holds the app's folder with its files at the top: `<name>.exe`, the engi
 ## 2. The brain
 
 `adzim-agent/brain/` holds everything: `agent_boot.py` (what the apps start), `brain.json`, `kraf_otak.py`, PremiereAI's
-`adzim_otak.py`, the shared modules, `agent_alert.py` and `sounds/`. Every app's build copies all of `brain/` except
+`adzim_otak.py`, the shared modules, `agent_alert.py`, `agent_tray.py` and `sounds/`. Every app's build copies all of `brain/` except
 `tests/` and `__pycache__/` into its `adzim\`: that copy is the fallback.
 
 - `brain.json`: `{"version": "1.0.0", "protocol": 1, "needs_protocol": 1}`. `protocol` is the app side (panel, launcher,
@@ -90,6 +90,16 @@ in AI Suite removes it.
 app's `agent_boot.py`. It is run as `agent_alert.py <done|failed|question> --app <title> --pid <app's pid> [--sound] [--notify]
 [--text <line>]`: `--sound` when the sound is on and AudioAI is not recording, `--notify` when the app's window is not in
 front. Nothing runs for `stopped`. A click on the notification brings that window to the front.
+
+`agent_tray.py`, beside `agent_alert.py`, is the Agent's icon in the notification area (Windows; nothing on the Mac).
+`alert.rs` starts one for each run the editor asked for, as `agent_tray.py --app <title> --pid <app's pid> --secs <so far>`,
+and keeps its input open. While the Agent works the icon shows the time (`24s`, `3m`, `2h`; the tooltip `WordAI: working
+1:24`). At the end one line is written to it, `{"end": "done" | "failed" | "question", "text": "Done in 1:24"}`, and the icon
+becomes a tick, an exclamation mark or a question mark, until the app is in front or the icon is clicked (a click also
+brings the app to the front); 5 seconds when the app is in front already. Its input closing takes the icon away: Stop, the
+next run, or the app gone in any way. Each app has at most one. The sound choice does not change it.
+
+The three sounds are the owner's own files; their `.attribution` files say what is still to be confirmed.
 
 ## 4. The Mac
 

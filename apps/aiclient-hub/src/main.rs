@@ -13,6 +13,7 @@
 //! (update.rs) and uninstalls (remove.rs) each app on its own. cli.rs does the same without the window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod brains;
 mod catalog;
 mod cli;
 mod keep;
@@ -23,6 +24,7 @@ mod remove;
 mod running;
 mod shortcut;
 mod update;
+mod watch;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,10 @@ use egui::{Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, vec2}
 const TITLE: &str = "AI Suite";
 /// The logo's coral and violet.
 const ACCENT: Color32 = Color32::from_rgb(0xff, 0x5c, 0x7a);
+const ACCENT_LIT: Color32 = Color32::from_rgb(0xff, 0x82, 0x99);
+/// The Open button and its edge, which has to stand out from the card.
+const BLACK: Color32 = Color32::BLACK;
+const OPEN_EDGE: Color32 = Color32::from_rgb(0x9a, 0x9a, 0xa6);
 const VIOLET: Color32 = Color32::from_rgb(0x9d, 0x8c, 0xff);
 const BG: Color32 = Color32::from_rgb(0x0c, 0x0c, 0x10);
 const CARD: Color32 = Color32::from_rgb(0x12, 0x12, 0x18);
@@ -181,9 +187,12 @@ struct Accounts {
     who: [String; 2],
     /// A check or a sign-out under way: its answer (Claude, ChatGPT).
     rx: Option<Receiver<[(SignIn, String); 2]>>,
-    signing_out: bool,
-    confirm: bool,
+    signing_out: Option<Brain>,
+    /// The one asked about: "Sign out of ChatGPT?"
+    confirm: Option<Brain>,
     checked_at: f64,
+    /// Something changed since the last check.
+    stale: bool,
     note: String,
     /// A sign-in under way (one at a time).
     login: Option<Login>,
@@ -209,7 +218,10 @@ impl Accounts {
     }
 }
 
-const ACCOUNTS_EVERY: f64 = 2.0 * 60.0;
+/// A brain that could not be checked is asked again after this long.
+const UNKNOWN_AGAIN: f64 = 2.0 * 60.0;
+/// The least time between two checks because the window came to the front.
+const CAME_BACK: f64 = 10.0;
 const UPDATES_EVERY: f64 = 6.0 * 3600.0;
 /// Without the internet, the app list is asked for again this often.
 const OFFLINE_EVERY: f64 = 60.0;
@@ -260,6 +272,8 @@ struct Hub {
     apps: Vec<App>,
     cards: Vec<Card>,
     accounts: Accounts,
+    /// Sees a sign-in or a tool come and go, also when an app did it.
+    watch: Option<watch::Watcher>,
     note: String,
     updates: Updates,
     /// The app to uninstall once that is confirmed, and whether that was asked in this very frame.
@@ -364,21 +378,26 @@ fn places(apps: &[App]) -> Vec<(String, PathBuf)> {
 /// stays), then Claude Code's installer's `~/.local/bin`, then the PATH (as the brains' `exe()` finds it). On the Mac where
 /// the Mac apps look for it: they bring no tools.
 fn tool_path(root: Option<&Path>, apps: &[App], name: &str) -> PathBuf {
-    let file = platform::exe(name);
-    if MAC {
-        let path = platform::home().and_then(|h| mac::path(&h, std::env::var_os("PATH")));
-        let found = path.and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|p| p.is_file()));
-        return found.unwrap_or_else(|| PathBuf::from(name));
-    }
-    let own = apps.iter().map(|a| a.dir.join("tools"));
-    let shared = root.map(|r| r.join("tools"));
-    if let Some(p) = own.chain(shared).map(|d| d.join(&file)).find(|p| p.is_file()) {
-        return p;
-    }
-    if let Some(p) = platform::home().map(|h| h.join(".local").join("bin").join(&file)).filter(|p| p.is_file()) {
-        return p;
-    }
-    PathBuf::from(name)
+    find_tool(&tool_dirs(root, apps), name).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// The apps' own folders for tools, and the shared one.
+fn tool_dirs(root: Option<&Path>, apps: &[App]) -> Vec<PathBuf> {
+    if MAC { Vec::new() } else { apps.iter().map(|a| a.dir.join("tools")).chain(root.map(|r| r.join("tools"))).collect() }
+}
+
+/// [`tool_path`], when it is there.
+fn find_tool(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let (file, home, path) = (platform::exe(name), platform::home(), std::env::var_os("PATH"));
+    let (own, path) = if MAC { (None, home.and_then(|h| mac::path(&h, path))) } else { (home.map(|h| h.join(".local").join("bin")), path) };
+    let on_path = path.iter().flat_map(std::env::split_paths);
+    dirs.iter().cloned().chain(own).chain(on_path).map(|d| d.join(&file)).find(|p| p.is_file())
+}
+
+/// What changes when a brain is signed in to or out of, installed or removed: its sign-in file and its program.
+fn brain_marks(dirs: &[PathBuf]) -> [watch::Mark; 4] {
+    let (file, tool) = (|b| sign_in_file(b).and_then(|f| watch::mark(&f)), |name| find_tool(dirs, name).and_then(|f| watch::mark(&f)));
+    [file(Brain::Claude), file(Brain::ChatGpt), tool("claude"), tool("codex")]
 }
 
 /// A sign-in tool that says nothing for this long is ended.
@@ -474,8 +493,7 @@ fn base64url(s: &str) -> Option<Vec<u8>> {
 /// ChatGPT's account, from Codex's own sign-in file (`CODEX_HOME` or ~/.codex, `auth.json`): the email and plan in its
 /// ID token. Only those two are read; nothing is sent anywhere.
 fn chatgpt_account() -> String {
-    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| platform::home().map(|h| h.join(".codex")));
-    let Some(auth) = home.and_then(|h| std::fs::read_to_string(h.join("auth.json")).ok()) else { return String::new() };
+    let Some(auth) = sign_in_file(Brain::ChatGpt).and_then(|f| std::fs::read_to_string(f).ok()) else { return String::new() };
     let j = serde_json::from_str::<serde_json::Value>(&auth).unwrap_or_default();
     let claims = j["tokens"]["id_token"]
         .as_str()
@@ -486,19 +504,20 @@ fn chatgpt_account() -> String {
     account_line(claims["email"].as_str().unwrap_or_default(), claims["https://api.openai.com/auth"]["chatgpt_plan_type"].as_str().unwrap_or_default())
 }
 
-/// Signs out of both when `sign_out`, then reads both sign-ins and their accounts, in a thread: [Claude, ChatGPT].
-fn accounts_job(root: &Path, apps: &[App], sign_out: bool) -> Option<Receiver<[(SignIn, String); 2]>> {
+/// Signs out of `sign_out`, then reads both sign-ins and their accounts, in a thread: [Claude, ChatGPT].
+fn accounts_job(root: &Path, apps: &[App], sign_out: Option<Brain>) -> Option<Receiver<[(SignIn, String); 2]>> {
     let claude = tool_path(Some(root), apps, "claude");
     let codex = tool_path(Some(root), apps, "codex");
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("hub-accounts".into())
         .spawn(move || {
-            if sign_out {
-                // an answer other than 0 (already signed out, not installed) is fine: the status below is what counts
-                let _ = sign_in(&claude, &["auth", "logout"], STATUS_MAX);
-                let _ = sign_in(&codex, &["logout"], STATUS_MAX);
-            }
+            // an answer other than 0 (already signed out, not installed) is fine: the status below is what counts
+            let _ = match sign_out {
+                Some(Brain::Claude) => sign_in(&claude, &["auth", "logout"], STATUS_MAX),
+                Some(Brain::ChatGpt) => sign_in(&codex, &["logout"], STATUS_MAX),
+                None => SignIn::Checking,
+            };
             let c = claude_account(&claude);
             let g = sign_in(&codex, &["login", "status"], STATUS_MAX);
             let g = (g, if g == SignIn::In { chatgpt_account() } else { String::new() });
@@ -667,15 +686,18 @@ fn sign_in_ended(why: &str) -> bool {
         .any(|k| w.contains(k))
 }
 
-/// When a brain's sign-in file was last written (none on a Mac for Claude, whose sign-in is in the Keychain).
+/// Where a brain keeps its sign-in (Claude's on a Mac may be in the Keychain instead).
+fn sign_in_file(brain: Brain) -> Option<PathBuf> {
+    let dir = |var: &str, name: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| Some(platform::home()?.join(name)));
+    Some(match brain {
+        Brain::Claude => dir("CLAUDE_CONFIG_DIR", ".claude")?.join(".credentials.json"),
+        Brain::ChatGpt => dir("CODEX_HOME", ".codex")?.join("auth.json"),
+    })
+}
+
+/// When it was last written.
 fn signed_at(brain: Brain) -> Option<std::time::SystemTime> {
-    let home = platform::home()?;
-    let dir = |var: &str, name: &str| std::env::var_os(var).map_or_else(|| home.join(name), PathBuf::from);
-    let file = match brain {
-        Brain::Claude => dir("CLAUDE_CONFIG_DIR", ".claude").join(".credentials.json"),
-        Brain::ChatGpt => dir("CODEX_HOME", ".codex").join("auth.json"),
-    };
-    std::fs::metadata(file).and_then(|m| m.modified()).ok()
+    std::fs::metadata(sign_in_file(brain)?).and_then(|m| m.modified()).ok()
 }
 
 /// One sign-in, start to end: (the brain's sign-in after it, what went wrong). Claude Code is installed first when this
@@ -758,10 +780,11 @@ impl Hub {
         let accounts = Accounts {
             claude: SignIn::Checking,
             chatgpt: SignIn::Checking,
-            rx: accounts_job(&root, &apps, false),
-            signing_out: false,
-            confirm: false,
+            rx: accounts_job(&root, &apps, None),
+            signing_out: None,
+            confirm: None,
             checked_at: now(),
+            stale: false,
             note: String::new(),
             login: None,
             failed: None,
@@ -776,6 +799,7 @@ impl Hub {
             apps,
             cards: Vec::new(),
             accounts,
+            watch: None,
             updates,
             confirm_remove: None,
             removing: None,
@@ -790,8 +814,9 @@ impl Hub {
     }
 
     /// Takes what the threads found: updates, recent projects, open apps, and a window brought to the front.
-    fn poll_apps(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.focused);
+    fn poll_apps(&mut self, ctx: &egui::Context, hidden: bool) {
+        // (minimised, the input is that of the last frame that was shown)
+        let focused = !hidden && ctx.input(|i| i.focused);
         if focused && !self.focused {
             // back from an app: its last project and whether it still runs may have changed
             self.running.soon();
@@ -826,6 +851,9 @@ impl Hub {
         if places(&self.apps) != before {
             self.running = running::Running::new(places(&self.apps));
             self.recent_rx = recent::start(places(&self.apps), 8);
+        }
+        if let Some(w) = &self.watch {
+            w.dirs(tool_dirs(Some(&self.root), &self.apps));
         }
         self.updates.found = self.updates.list.as_ref().map(|l| l.offers(&self.root, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
         self.cards = make_cards(&self.apps, self.updates.list.as_ref());
@@ -891,7 +919,11 @@ impl Hub {
                     self.refresh(ctx);
                     // Codex, for ChatGPT, comes with the tools
                     if (u.brings_tools() || u.name == update::TOOLS) && self.accounts.rx.is_none() && self.accounts.login.is_none() {
-                        self.accounts.rx = accounts_job(&self.root, &self.apps, false);
+                        if let Some(w) = &self.watch {
+                            w.known();
+                        }
+                        self.accounts.stale = false;
+                        self.accounts.rx = accounts_job(&self.root, &self.apps, None);
                         self.accounts.checked_at = now();
                     }
                 }
@@ -923,8 +955,9 @@ impl Hub {
 
     /// Installs or updates an app, after the one that is being done; for AI Suite itself, opens its page.
     fn install(&mut self, name: &str) {
+        let offer = if name == update::TOOLS { self.tools_offer() } else { self.updates.of(name).cloned() };
+        let Some(u) = offer else { return };
         let up = &mut self.updates;
-        let Some(u) = up.of(name).cloned() else { return };
         if u.page.is_some() || u.old_suite {
             open_url(update::PAGE);
         } else if up.job.is_none() {
@@ -970,7 +1003,14 @@ impl Hub {
     }
 
     /// Takes a finished check, sign-out or sign-in; checks again now and then (a sign-in made in an app shows here too).
-    fn poll_accounts(&mut self) {
+    fn poll_accounts(&mut self, ctx: &egui::Context, hidden: bool) {
+        let watch = self.watch.get_or_insert_with(|| {
+            let wake = ctx.clone();
+            watch::Watcher::start(tool_dirs(Some(&self.root), &self.apps), brain_marks, move || wake.request_repaint())
+        });
+        watch.awake(!hidden);
+        self.accounts.stale |= watch.changed();
+        let came = !hidden && !self.focused && ctx.input(|i| i.focused);
         let a = &mut self.accounts;
         let ended = a.login.as_ref().and_then(|l| l.state.lock().ok().and_then(|mut s| s.done.take()).map(|d| (l.brain, d)));
         if let Some((brain, (status, why))) = ended {
@@ -990,7 +1030,9 @@ impl Hub {
                 (brain, why)
             });
             // both again, fresh (a check started before the sign-in ended would show it signed out)
-            a.rx = accounts_job(&self.root, &self.apps, false);
+            watch.known();
+            a.stale = false;
+            a.rx = accounts_job(&self.root, &self.apps, None);
             a.checked_at = now();
         } else if let Some(l) = &a.login
             && match l.state.lock().ok().and_then(|s| s.page_at) {
@@ -1004,27 +1046,42 @@ impl Hub {
             && let Ok([(c, cw), (g, gw)]) = rx.try_recv()
         {
             a.who = [cw, gw];
+            let asked = a.signing_out.take();
             for (b, s) in [(Brain::Claude, c), (Brain::ChatGpt, g)] {
                 // a sign-in the service refused still looks fine to the tool itself
                 let refused = s == SignIn::In && a.refused[b as usize].is_some_and(|at| signed_at(b) == Some(at));
-                a.set_status(b, if refused { SignIn::Out } else { s });
+                let (was, is) = (a.status(b), if refused { SignIn::Out } else { s });
+                a.set_status(b, is);
+                if was != is && was != SignIn::Checking && asked.is_none() {
+                    // an app signed in or out: what was said here before is no longer so
+                    a.note.clear();
+                    a.failed.take_if(|(f, _)| *f == b);
+                }
+                a.confirm.take_if(|c| *c == b && is != SignIn::In);
             }
             a.rx = None;
             a.checked_at = now();
-            if a.signing_out {
-                a.signing_out = false;
-                let still: Vec<&str> =
-                    [("Claude", c), ("ChatGPT", g)].into_iter().filter(|(_, s)| matches!(s, SignIn::In | SignIn::Unknown)).map(|(n, _)| n).collect();
-                a.note = if still.is_empty() {
-                    "Signed out of Claude and ChatGPT for every app on this computer.".into()
+            if let Some(b) = asked {
+                // the sign-in file that went is this
+                watch.known();
+                a.stale = false;
+                let n = b.name();
+                a.note = if matches!(if b == Brain::Claude { c } else { g }, SignIn::In | SignIn::Unknown) {
+                    format!("Could not sign out of {n}. Try again, or sign out in an app's Agent panel.")
                 } else {
-                    format!("Could not sign out of {}. Try again, or sign out in that app's Agent panel.", still.join(" and "))
+                    format!("Signed out of {n} for every app on this computer.")
                 };
             }
         }
+        let last = now() - a.checked_at;
+        // nothing to watch: a sign-in in the Mac's Keychain, or one a tool keeps elsewhere
+        let unwatched = [Brain::Claude, Brain::ChatGpt].into_iter().any(|b| MAC || (a.status(b) == SignIn::In && signed_at(b).is_none()));
+        let unknown = [a.claude, a.chatgpt].contains(&SignIn::Unknown) && last > UNKNOWN_AGAIN;
+        let due = a.stale || unknown || (came && unwatched && last > CAME_BACK);
         // (not during an update: a check runs Codex, and the shared tools could not be replaced)
-        if a.rx.is_none() && a.login.is_none() && self.updates.job.is_none() && now() - a.checked_at > ACCOUNTS_EVERY {
-            a.rx = accounts_job(&self.root, &self.apps, false);
+        if due && !hidden && a.rx.is_none() && a.login.is_none() && self.updates.job.is_none() {
+            a.stale = false;
+            a.rx = accounts_job(&self.root, &self.apps, None);
             a.checked_at = now();
         }
     }
@@ -1032,26 +1089,26 @@ impl Hub {
     /// Signs in to a brain, or (`test`) asks the one that is signed in for a word.
     fn sign_in_to(&mut self, brain: Brain, test: bool) {
         let a = &mut self.accounts;
-        if a.login.is_some() || a.signing_out {
+        if a.login.is_some() || a.signing_out.is_some() {
             return;
         }
-        a.confirm = false;
+        a.confirm = None;
         a.note.clear();
         a.failed = None;
         a.login = Some(start_login(&self.root, &self.apps, brain, test));
     }
 
-    fn sign_out(&mut self) {
+    /// Signs out of one brain; the other stays as it is.
+    fn sign_out(&mut self, brain: Brain) {
         let a = &mut self.accounts;
-        a.confirm = false;
+        a.confirm = None;
         a.note.clear();
-        a.failed = None;
-        a.rx = accounts_job(&self.root, &self.apps, true);
-        a.signing_out = a.rx.is_some();
-        if a.signing_out {
-            a.claude = SignIn::Checking;
-            a.chatgpt = SignIn::Checking;
-            a.who = Default::default();
+        a.failed.take_if(|(f, _)| *f == brain);
+        a.rx = accounts_job(&self.root, &self.apps, Some(brain));
+        if a.rx.is_some() {
+            a.signing_out = Some(brain);
+            a.set_status(brain, SignIn::Checking);
+            a.who[brain as usize].clear();
         } else {
             a.note = "Could not start the sign-out.".into();
         }
@@ -1167,11 +1224,11 @@ fn caps(text: &str, color: Color32) -> RichText {
     RichText::new(text.to_uppercase()).font(FontId::monospace(10.5)).extra_letter_spacing(1.2).color(color)
 }
 
-/// A name in two tones: "Premiere" in white, "AI" in the app's colour.
-fn two_tone(name: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
+/// A name in two tones: "Premiere" in `front`, "AI" in the app's colour.
+fn two_tone(name: &str, size: f32, front: Color32, color: Color32) -> egui::text::LayoutJob {
     let split = name.strip_suffix("AI").map_or(name.len(), str::len);
     let mut job = egui::text::LayoutJob::default();
-    for (part, c) in [(&name[..split], TEXT), (&name[split..], color)] {
+    for (part, c) in [(&name[..split], front), (&name[split..], color)] {
         job.append(part, 0.0, egui::TextFormat::simple(title_font(size), c));
     }
     job
@@ -1189,32 +1246,54 @@ fn gradient(p: &egui::Painter, r: egui::Rect, corners: [Color32; 4]) {
 }
 
 fn image(p: &egui::Painter, t: &egui::TextureHandle, r: egui::Rect) {
-    p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    tinted(p, t, r, Color32::WHITE);
 }
 
-/// A button in spaced capitals: `primary` is the white one, the rest an outline. `name` is what screen readers say (it
+fn tinted(p: &egui::Painter, t: &egui::TextureHandle, r: egui::Rect, tint: Color32) {
+    p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+}
+
+/// What a button is for, told by its looks: what is not on this computer yet is bright, what is there to open is black.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Install,
+    Open,
+    /// In the app's own colour.
+    Update(Color32),
+    /// The one to choose in a question.
+    White,
+    Line,
+}
+
+impl Look {
+    /// Its fill, edge and text; `lit` when the mouse or the keyboard is on it.
+    fn colors(self, lit: bool) -> (Color32, Color32, Color32) {
+        match (self, lit) {
+            (Self::Install, false) => (ACCENT, ACCENT, BG),
+            (Self::Install, true) => (ACCENT_LIT, ACCENT_LIT, BG),
+            (Self::Open, false) => (BLACK, OPEN_EDGE, Color32::WHITE),
+            (Self::Open, true) => (LIT, Color32::WHITE, Color32::WHITE),
+            (Self::Update(c), lit) => (if lit { c.gamma_multiply(0.22) } else { Color32::TRANSPARENT }, c, c),
+            (Self::White, false) => (TEXT, TEXT, BG),
+            (Self::White, true) => (Color32::WHITE, Color32::WHITE, BG),
+            (Self::Line, false) => (Color32::TRANSPARENT, EDGE, TEXT),
+            (Self::Line, true) => (LIT, DIM, TEXT),
+        }
+    }
+}
+
+/// A button in spaced capitals. `name` is what screen readers say (it
 /// says what the button acts on: "Open WordAI"), and starts with the label.
-fn btn(ui: &mut egui::Ui, text: &str, primary: bool, width: f32, name: &str) -> egui::Response {
+fn btn(ui: &mut egui::Ui, text: &str, look: Look, width: f32, name: &str) -> egui::Response {
     let h = if width > 120.0 { 36.0 } else { 28.0 };
-    let label = caps(text, if primary { BG } else { TEXT });
-    let galley = egui::WidgetText::from(if primary { label.strong() } else { label }).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
+    let resting = look.colors(false);
+    let galley =
+        egui::WidgetText::from(caps(text, resting.2).strong()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
     let (r, resp) = ui.allocate_exact_size(vec2(width.max(galley.size().x + 22.0), h), egui::Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
-    let lit = resp.hovered() || resp.has_focus();
-    let (fill, line) = match (primary, lit) {
-        (true, false) => (TEXT, TEXT),
-        (true, true) => (Color32::WHITE, Color32::WHITE),
-        (false, false) => (Color32::TRANSPARENT, EDGE),
-        (false, true) => (LIT, DIM),
-    };
+    let (fill, line, tint) = look.colors(resp.hovered() || resp.has_focus());
     let p = ui.painter();
     p.rect(r, CornerRadius::same(3), fill, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
-    let tint = if primary { BG } else { TEXT };
     p.galley(egui::Align2::CENTER_CENTER.align_size_within_rect(galley.size(), r).min, galley, tint);
     focus_ring(ui, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1335,7 +1414,9 @@ struct Clicks {
     /// A brain to sign in to, or (true) to test.
     sign_in: Option<(Brain, bool)>,
     cancel_sign_in: bool,
-    sign_out: bool,
+    sign_out: Option<Brain>,
+    /// Asks first.
+    ask_sign_out: Option<Brain>,
     folder: bool,
     uninstall: bool,
     close: bool,
@@ -1460,6 +1541,8 @@ impl Hub {
                     ui.label(caps("Not installed", DIM));
                 } else if offer.is_some() && !busy {
                     ui.label(caps("Update ready", c.color));
+                } else if !busy {
+                    ui.label(caps("Installed", SOFT));
                 }
             });
         });
@@ -1470,18 +1553,20 @@ impl Hub {
             }
             ui.horizontal(|ui| {
                 let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+                // what is not here yet is only a shadow
+                let shade = if c.installed { Color32::WHITE } else { Color32::from_white_alpha(80) };
                 if let Some(t) = &c.icon {
-                    image(ui.painter(), t, tile.expand(4.0)); // the logos carry a margin
+                    tinted(ui.painter(), t, tile.expand(4.0), shade); // the logos carry a margin
                 } else {
                     let letter = c.title.chars().next().unwrap_or('?');
-                    ui.painter().rect_filled(tile, CornerRadius::same(11), c.color);
-                    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, letter, title_font(22.0), Color32::WHITE);
+                    ui.painter().rect_filled(tile, CornerRadius::same(11), if c.installed { c.color } else { LINE });
+                    ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, letter, title_font(22.0), if c.installed { Color32::WHITE } else { DIM });
                 }
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.add_space(3.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add(egui::Label::new(two_tone(&c.title, 19.0, c.color)).truncate());
+                    ui.add(egui::Label::new(if c.installed { two_tone(&c.title, 19.0, TEXT, c.color) } else { two_tone(&c.title, 19.0, DIM, DIM) }).truncate());
                     ui.add(egui::Label::new(RichText::new(&c.kind).font(FontId::proportional(12.5)).color(DIM)).truncate());
                 });
             });
@@ -1509,7 +1594,7 @@ impl Hub {
         let removing = self.removing.as_ref().is_some_and(|(n, _)| *n == c.name);
         if removing || self.updates.has(&c.name) {
             ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-                if !removing && btn(ui, "Cancel", false, 0.0, &format!("Cancel installing {}", c.title)).clicked() {
+                if !removing && btn(ui, "Cancel", Look::Line, 0.0, &format!("Cancel installing {}", c.title)).clicked() {
                     clicks.cancel_waiting = Some(c.name.clone());
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -1522,7 +1607,7 @@ impl Hub {
         if !c.installed {
             let Some(u) = offer else {
                 if !c.runs_here {
-                    ui.add_enabled_ui(false, |ui| btn(ui, update::NOT_THIS_MAC, false, full, &format!("{}: {}", update::NOT_THIS_MAC, c.title)));
+                    ui.add_enabled_ui(false, |ui| btn(ui, update::NOT_THIS_MAC, Look::Line, full, &format!("{}: {}", update::NOT_THIS_MAC, c.title)));
                     ui.add(
                         egui::Label::new(RichText::new("It needs a Mac with Apple silicon (M1 or newer).").font(FontId::proportional(12.0)).color(DIM))
                             .truncate(),
@@ -1540,7 +1625,7 @@ impl Hub {
             };
             let name =
                 if u.old_suite { format!("{label}, to install {}", c.title) } else { format!("{label}: {}, {} to download", c.title, megabytes(u.size)) };
-            if btn(ui, label, true, full, &name).on_hover_text(sizes(u)).clicked() {
+            if btn(ui, label, if u.old_suite { Look::White } else { Look::Install }, full, &name).on_hover_text(sizes(u)).clicked() {
                 clicks.update = Some(c.name.clone());
             }
             if !failed {
@@ -1563,11 +1648,11 @@ impl Hub {
         let w = if update.is_some() { (full - 8.0) / 2.0 } else { full };
         ui.allocate_ui_with_layout(vec2(full, 36.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.add_enabled_ui(!opening, |ui| btn(ui, label, true, w, &format!("{label} {}", c.title))).inner.clicked() {
+            if ui.add_enabled_ui(!opening, |ui| btn(ui, label, Look::Open, w, &format!("{label} {}", c.title))).inner.clicked() {
                 clicks.open = Some(c.name.clone());
             }
             if let Some(u) = update
-                && btn(ui, "Update", false, w, &format!("Update {} to version {}", c.title, u.version)).on_hover_text(sizes(u)).clicked()
+                && btn(ui, "Update", Look::Update(c.color), w, &format!("Update {} to version {}", c.title, u.version)).on_hover_text(sizes(u)).clicked()
             {
                 clicks.update = Some(c.name.clone());
             }
@@ -1587,50 +1672,6 @@ impl Hub {
         });
     }
 
-    /// Claude's and ChatGPT's sign-ins, as one more card: every app on this computer uses them.
-    fn accounts_card(&mut self, ui: &mut egui::Ui, r: egui::Rect, clicks: &mut Clicks) {
-        let (head, body) = card_frame(ui.painter(), r, None);
-        let a = &mut self.accounts;
-        let idle = a.login.is_none() && !a.signing_out;
-        let any_in = [a.claude, a.chatgpt].iter().any(|s| matches!(s, SignIn::In | SignIn::Unknown));
-        across(ui, head, "accounts-head", |ui| {
-            ui.label(caps("Accounts", DIM));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if any_in
-                    && idle
-                    && !a.confirm
-                    && text_btn(ui, "Sign out").on_hover_text("Sign out of Claude and ChatGPT, for every app on this computer").clicked()
-                {
-                    a.confirm = true;
-                }
-            });
-        });
-        ui.scope_builder(egui::UiBuilder::new().id_salt("accounts").max_rect(body), |ui| {
-            if a.confirm {
-                ui.label(RichText::new("Sign out of both?").font(title_font(17.0)).color(TEXT));
-                ui.label(RichText::new("Claude and ChatGPT, for every app on this computer.").font(FontId::proportional(13.0)).color(SOFT));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    clicks.sign_out |= btn(ui, "Sign out", true, 0.0, "Sign out of Claude and ChatGPT").clicked();
-                    if btn(ui, "Cancel", false, 0.0, "Cancel signing out").clicked() {
-                        a.confirm = false;
-                    }
-                });
-                return;
-            }
-            let h = body.height() / 2.0;
-            for (i, b) in [Brain::Claude, Brain::ChatGpt].into_iter().enumerate() {
-                let line = egui::Rect::from_min_size(body.min + vec2(0.0, h * i as f32), vec2(body.width(), h));
-                if i > 0 {
-                    ui.painter().hline(line.x_range(), line.top(), egui::Stroke::new(1.0, LINE));
-                }
-                ui.scope_builder(egui::UiBuilder::new().id_salt(("brain", i)).max_rect(line.shrink2(vec2(0.0, 6.0))), |ui| {
-                    account_row(ui, a, b, i, idle, clicks)
-                });
-            }
-        });
-    }
-
     /// The last projects, each a click from being open in its app.
     fn recent_row(&self, ui: &mut egui::Ui, clicks: &mut Clicks) {
         if self.recent.is_empty() {
@@ -1639,7 +1680,7 @@ impl Hub {
         ui.add_space(8.0);
         ui.label(caps("Recent projects", DIM));
         ui.add_space(6.0);
-        let (cols, w) = columns(ui.available_width() - 1.0, self.cards.len() + 1);
+        let (cols, w) = columns(ui.available_width() - 1.0, self.cards.len());
         let shown = self.recent.len().min(if cols == 1 { 3 } else { cols });
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), RECENT_H * shown.div_ceil(cols) as f32 + 1.0), egui::Sense::hover());
         for (i, f) in self.recent.iter().take(shown).enumerate() {
@@ -1680,6 +1721,10 @@ impl Hub {
     /// Updates with no card of their own: AI Suite itself, and the tools all apps share.
     fn suite_updates(&self, ui: &mut egui::Ui, clicks: &mut Clicks) {
         for u in self.updates.found.iter().filter(|u| !self.cards.iter().any(|c| c.name == u.name)) {
+            // Codex, which is in the tools, has its own Install in the strip at the top
+            if u.name == update::TOOLS && u.fresh && (self.apps.is_empty() || self.accounts.chatgpt == SignIn::Missing) {
+                continue;
+            }
             let (what, verb) = if u.page.is_some() {
                 (format!("AI Suite {} is out.", u.version), "Get it")
             } else if u.old_suite {
@@ -1696,7 +1741,7 @@ impl Hub {
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{what} {} to download.", megabytes(u.size))).font(FontId::proportional(13.0)).color(SOFT));
-                if !self.updates.has(&u.name) && btn(ui, verb, false, 0.0, &format!("{verb}: {what}")).clicked() {
+                if !self.updates.has(&u.name) && btn(ui, verb, Look::Line, 0.0, &format!("{verb}: {what}")).clicked() {
                     clicks.update = Some(u.name.clone());
                 }
             });
@@ -1719,23 +1764,25 @@ impl Hub {
             ui.ctx().accesskit_node_builder(resp.id, |n| n.set_live(egui::accesskit::Live::Polite));
             if checking {
                 ui.add(egui::Spinner::new().size(14.0).color(DIM));
-            } else if btn(ui, "Retry", false, 0.0, "Retry loading the app list").clicked() {
+            } else if btn(ui, "Retry", Look::Line, 0.0, "Retry loading the app list").clicked() {
                 clicks.check_updates = true;
             }
         });
         ui.add_space(8.0);
     }
 
-    /// The apps' cards and the accounts' card, as many across as fit.
+    /// The apps' cards, as many across as fit.
     fn cards(&mut self, ui: &mut egui::Ui, clicks: &mut Clicks) {
-        let n = self.cards.len() + 1;
+        let n = self.cards.len();
+        if n == 0 {
+            return;
+        }
         let (cols, w) = columns(ui.available_width() - 1.0, n);
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), CARD_H * n.div_ceil(cols) as f32 + 1.0), egui::Sense::hover());
         let place = |i: usize| egui::Rect::from_min_size(all.min + vec2((i % cols) as f32 * w + 0.5, (i / cols) as f32 * CARD_H + 0.5), vec2(w, CARD_H));
         for (i, c) in self.cards.iter().enumerate() {
             self.app_card(ui, place(i), c, clicks);
         }
-        self.accounts_card(ui, place(n - 1), clicks);
         // the cards' own contents left the cursor inside the last one: what follows goes under them all
         ui.advance_cursor_after_rect(all);
     }
@@ -1780,8 +1827,11 @@ impl Hub {
                 }
             }
         }
-        if clicks.sign_out {
-            self.sign_out();
+        if clicks.ask_sign_out.is_some() {
+            self.accounts.confirm = clicks.ask_sign_out;
+        }
+        if let Some(b) = clicks.sign_out {
+            self.sign_out(b);
         }
         if let Some((b, test)) = clicks.sign_in {
             self.sign_in_to(b, test);
@@ -1858,10 +1908,10 @@ fn confirm_remove(ui: &mut egui::Ui, c: &Card, first: bool, clicks: &mut Clicks)
     );
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if btn(ui, "Uninstall", true, 0.0, &format!("Uninstall {}", c.title)).clicked() {
+        if btn(ui, "Uninstall", Look::White, 0.0, &format!("Uninstall {}", c.title)).clicked() {
             clicks.remove = Some(c.name.clone());
         }
-        let cancel = btn(ui, "Cancel", false, 0.0, &format!("Cancel uninstalling {}", c.title));
+        let cancel = btn(ui, "Cancel", Look::Line, 0.0, &format!("Cancel uninstalling {}", c.title));
         if first {
             cancel.request_focus();
         }
@@ -1871,20 +1921,10 @@ fn confirm_remove(ui: &mut egui::Ui, c: &Card, first: bool, clicks: &mut Clicks)
 
 /// An update under way: what it is doing, how far it is, and Cancel (true when clicked).
 fn update_row(ui: &mut egui::Ui, p: &update::Progress, color: Color32, name: &str) -> bool {
-    use update::Progress as P;
-    let (text, part) = match p {
-        P::Downloading { done, total } => {
-            let part = *done as f32 / (*total).max(1) as f32;
-            (format!("{:.0}%: {} of {}", part * 100.0, done / 1_000_000, megabytes(*total)), part)
-        }
-        P::Waiting { done, total } => ("Waiting for the internet…".into(), *done as f32 / (*total).max(1) as f32),
-        P::Verifying => ("Checking the download…".into(), 1.0),
-        P::Installing => ("Installing…".into(), 1.0),
-        P::Done | P::Failed(_) => (String::new(), 1.0),
-    };
+    let (text, part) = brains::progress_text(p);
     let mut cancel = false;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-        cancel = btn(ui, "Cancel", false, 0.0, &format!("Cancel installing {name}")).clicked();
+        cancel = btn(ui, "Cancel", Look::Line, 0.0, &format!("Cancel installing {name}")).clicked();
         ui.add_space(4.0);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{name}: {text}")));
@@ -1903,52 +1943,6 @@ fn two_tone_front(first: &str, rest: &str, size: f32) -> egui::text::LayoutJob {
     job.append(first, 0.0, egui::TextFormat::simple(title_font(size), ACCENT));
     job.append(rest, 0.0, egui::TextFormat::simple(title_font(size), TEXT));
     job
-}
-
-/// One brain's row in the accounts' card: its name, who is signed in, and the button that fits.
-fn account_row(ui: &mut egui::Ui, a: &Accounts, b: Brain, i: usize, idle: bool, clicks: &mut Clicks) {
-    let s = a.status(b);
-    let login = a.login.as_ref().filter(|l| l.brain == b);
-    let (step, url) = login.and_then(|l| l.state.lock().ok()).map(|s| (s.step.clone(), s.url.clone())).unwrap_or_default();
-    let (text, color) = s.label();
-    ui.horizontal(|ui| {
-        ui.set_height(28.0);
-        ui.label(RichText::new(b.name()).font(title_font(15.0)).color(TEXT));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Claude Code comes with its first sign-in; Codex is in the apps' tools
-            let can_sign_in = s == SignIn::Out || (b == Brain::Claude && s == SignIn::Missing);
-            if login.is_some() {
-                clicks.cancel_sign_in |= btn(ui, "Cancel", false, 0.0, &format!("Cancel signing in to {}", b.name())).clicked();
-                if !url.is_empty() && btn(ui, "Open page", false, 0.0, &format!("Open page to sign in to {}", b.name())).clicked() {
-                    open_url(&url);
-                }
-            } else if s == SignIn::Checking {
-                ui.add(egui::Spinner::new().size(14.0).color(DIM));
-            } else if idle && can_sign_in {
-                if btn(ui, "Sign in", true, 0.0, &format!("Sign in to {}", b.name())).clicked() {
-                    clicks.sign_in = Some((b, false));
-                }
-            } else {
-                ui.label(caps(text, color));
-                let tip = format!("Ask {} for one word, to see that it works in the apps", b.name());
-                if idle && s == SignIn::In && text_btn(ui, "Test").on_hover_text(tip).clicked() {
-                    clicks.sign_in = Some((b, true));
-                }
-            }
-        });
-    });
-    let who = &a.who[i];
-    let line = match &a.failed {
-        _ if login.is_some() => step,
-        Some((f, _)) if *f == b && s != SignIn::In => "The sign-in did not finish (see below).".into(),
-        _ if s == SignIn::In && !who.is_empty() => who.clone(),
-        _ if b == Brain::Claude && s == SignIn::Missing => "Not on this computer yet: signing in installs it.".into(),
-        _ if s == SignIn::Missing => if MAC { NO_CODEX } else { "Ready after you install your first app." }.into(),
-        _ if s == SignIn::Out => "Signed out".into(),
-        _ if s == SignIn::Unknown => "Could not be checked. It is tried again by itself.".into(),
-        _ => String::new(),
-    };
-    ui.add(egui::Label::new(RichText::new(&line).font(FontId::proportional(12.5)).color(DIM)).truncate());
 }
 
 /// The window has no frame of Windows' own, so its edges are ours: which way a press at `at` resizes it, if any.
@@ -2007,27 +2001,31 @@ fn notice(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 impl eframe::App for Hub {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.poll_accounts();
-        self.poll_apps(&ctx);
+    /// Also called while the window is minimised: an install goes on, and the next one in the row begins.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hidden = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.poll_accounts(ctx, hidden);
+        self.poll_apps(ctx, hidden);
         let busy = self.accounts.rx.is_some() || self.accounts.login.is_some() || self.recent_rx.is_some() || self.updates.rx.is_some();
         let wait = if self.updates.job.is_some() || self.focusing.is_some() || self.removing.is_some() {
             std::time::Duration::from_millis(150)
         } else if busy {
             std::time::Duration::from_millis(250)
-        } else if self.focused || self.opening.is_some() {
+        } else if !hidden && (self.focused || self.opening.is_some()) {
             running::EVERY
         } else {
             std::time::Duration::from_secs(60)
         };
         ctx.request_repaint_after(wait);
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         // Esc backs out of what is open first, and closes the window only when nothing is
         let mut clicks = Clicks::default();
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.accounts.confirm {
-                self.accounts.confirm = false;
+            if self.accounts.confirm.is_some() {
+                self.accounts.confirm = None;
             } else if self.confirm_remove.is_some() {
                 clicks.keep = true;
             } else if self.accounts.login.is_some() {
@@ -2053,26 +2051,29 @@ impl eframe::App for Hub {
         p.rect_filled(full, CornerRadius::ZERO, BG);
         let bar = egui::Rect::from_min_size(full.min, vec2(full.width(), BAR_H));
         let foot = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - FOOT_H), full.max);
-        let body = egui::Rect::from_min_max(bar.left_bottom(), foot.right_top());
+        let strip = egui::Rect::from_min_size(bar.left_bottom(), vec2(full.width(), self.brains_height(full.width())));
+        let body = egui::Rect::from_min_max(strip.left_bottom(), foot.right_top());
         // the logo's violet and coral, as a glow behind the robot
         let glow = egui::Rect::from_min_size(body.min, vec2(full.width(), 190.0));
         gradient(&p, glow, [VIOLET.gamma_multiply(0.26), ACCENT.gamma_multiply(0.10), Color32::TRANSPARENT, Color32::TRANSPARENT]);
 
         self.top_bar(ui, bar, &mut clicks);
+        self.brains(ui, strip, &mut clicks);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 0, bottom: 18 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.hero(ui);
+                    // about the strip above, so near it
+                    notice(ui, &self.accounts.note, SOFT);
+                    if let Some((_, why)) = &self.accounts.failed {
+                        notice(ui, why, ERR);
+                    }
                     self.recent_row(ui, &mut clicks);
                     self.list_line(ui, &mut clicks);
                     self.cards(ui, &mut clicks);
                     self.suite_updates(ui, &mut clicks);
                     notice(ui, &self.note, SOFT);
-                    notice(ui, &self.accounts.note, SOFT);
-                    if let Some((_, why)) = &self.accounts.failed {
-                        notice(ui, why, ERR);
-                    }
                 });
             });
         });
