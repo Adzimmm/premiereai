@@ -13,8 +13,8 @@
 
 - **No administrator rights needed:** the setup installs for your Windows account only (in `%LOCALAPPDATA%\Programs\AI Suite`).
 - **The download:** the setup is a few MB and installs only AI Suite. You install each app from AI Suite, with its **Install** button, and an update downloads only the app that changed.
-- **Internet:** needed to install and update the apps, and for the Agent. The apps themselves open without it. The setup checks whether this PC has Claude Code and offers to install it (about 330 MB); without it, your first Claude sign-in does. Codex (for ChatGPT) and Python come with the first app you install.
-- **The Agent:** you need your own Claude account (the Agent uses Claude Code) or ChatGPT account (the Agent uses Codex). Your plan must include Claude Code or Codex. You sign in from the Agent panel; no API key is needed.
+- **Internet:** needed to install and update the apps, and for the Agent. The apps themselves open without it. The setup checks whether this PC has Claude Code and offers to install it (about 330 MB); without it, your first Claude sign-in does. Codex (for ChatGPT) and Python come with the first app you install, or with the **Install** button beside ChatGPT in AI Suite.
+- **The Agent:** you need your own Claude account (the Agent uses Claude Code) or ChatGPT account (the Agent uses Codex). Your plan must include Claude Code or Codex. You sign in from AI Suite or the Agent panel; no API key is needed.
 - **Windows on Arm:** the apps are built for x64. Windows 11 on Arm runs them through its x64 emulation, but this has not been tested.
 
 ### macOS (the `.app` builds)
