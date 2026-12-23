@@ -20,6 +20,8 @@ function Put([string] $Path, [string] $Text = 'x') {
 function RunGit { git.exe @args 2>&1 | Out-Null; if ($LASTEXITCODE) { throw "git $args" } }
 function Get-List { Get-Content -Raw "$hub\suite\suite.json" | ConvertFrom-Json -AsHashtable -DateKind String }
 function Get-Entry([string] $Name) { (Get-List).packages | Where-Object { $_.name -eq $Name } }
+# where the list says an app's zip is
+function Get-Zip([string] $Name) { $e = Get-Entry $Name; "$hub\repos\$($e.repo)\$($e.tag)\$($e.file)" }
 function Get-Log { if (Test-Path "$hub\log.txt") { Get-Content "$hub\log.txt" } }
 
 # one more commit in an app's repo, and a build of it
@@ -61,9 +63,9 @@ try {
   Add-Type -AssemblyName System.Drawing
   $png = "$Work\icon.png"; $bmp = [Drawing.Bitmap]::new(256, 256); $bmp.Save($png, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
   Put $catalog (@{ public_repos = @('AI-Suite'); apps = @(
-        @{ name = 'PhotoAI'; title = 'Photo AI'; tagline = 'Photos'; description = 'For photos.'; order = 10; repo = 'photoai-repo' }
-        @{ name = 'WordAI'; title = 'WordAI'; tagline = 'Texts'; description = 'For texts.'; order = 20; repo = 'wordai-repo' }
-        @{ name = 'ChartAI'; title = 'ChartAI'; tagline = 'Charts'; description = 'For charts.'; order = 30; repo = 'chartai-repo'; needs = @() }) } | ConvertTo-Json -Depth 5)
+        @{ name = 'PhotoAI'; title = 'Photo AI'; tagline = 'Photos'; description = 'For photos.'; order = 10; repo = 'photoai-repo'; github = 'photoai' }
+        @{ name = 'WordAI'; title = 'WordAI'; tagline = 'Texts'; description = 'For texts.'; order = 20; repo = 'wordai-repo'; github = 'wordai' }
+        @{ name = 'ChartAI'; title = 'ChartAI'; tagline = 'Charts'; description = 'For charts.'; order = 30; repo = 'chartai-repo'; github = 'chartai'; needs = @() }) } | ConvertTo-Json -Depth 5)
   New-Item -ItemType Directory "$repos\adzim-agent" | Out-Null; RunGit -C "$repos\adzim-agent" init -q
   Build PhotoAI; Build WordAI
   Put "$suite\tools\uv.exe"; Put "$suite\tools\codex.exe"
@@ -72,7 +74,7 @@ try {
   New-Item -ItemType Directory "$hub\v0.23.3" | Out-Null; Set-Content "$hub\latest" 'v0.23.3' -NoNewline
   $oldPackages = foreach ($n in 'WordAI', 'tools') {
     Put "$hub\v0.23.3\$n-00000000.zip" "$n zip"
-    [ordered]@{ name = $n; version = '0.9'; commit = '0' * 40; built = '2026-11-01T00:00:00Z'; file = "$n-00000000.zip"; size = 9; unpacked = 9; sha256 = (Get-FileHash "$hub\v0.23.3\$n-00000000.zip").Hash.ToLower() }
+    [ordered]@{ name = $n; version = '0.9'; commit = '0' * 40; built = '2026-11-01T00:00:00Z'; file = "$n-00000000.zip"; size = "$n zip".Length; unpacked = 9; sha256 = (Get-FileHash "$hub\v0.23.3\$n-00000000.zip").Hash.ToLower() }
   }
   Put "$hub\v0.23.3\suite.json" (@{ schema = 1; packages = @($oldPackages) } | ConvertTo-Json -Depth 5)
   Check 'without the rolling release, it says -FirstTime' ((Publish @{ Apps = 'PhotoAI' }) -match '-FirstTime')
@@ -99,8 +101,9 @@ try {
   Check 'one app changed, the other entries are the same' ($why -eq '' -and $same.Count -eq 2 -and $same -notcontains $false -and (Get-Entry PhotoAI).version -eq '1.0.3') $why
   Check 'the revision went up by one, and unknown fields stay' ($after.revision -eq 2 -and $after.other -eq 'x')
   $log = @(Get-Log)[$n..99]
-  Check 'the zip first, the list last, and the icon not again' (($log -replace '-[0-9a-f]{8}', '') -join ',' -eq 'upload PhotoAI.zip,upload suite-next.json,rename suite.json suite-1.json,rename suite-next.json suite.json,notes') ($log -join ',')
-  Check 'the old zip stays, and is named as unused' ((Get-ChildItem "$hub\suite\PhotoAI-*.zip").Count -eq 2 -and $said -match 'delete-asset suite PhotoAI-[0-9a-f]{8}\.zip')
+  Check 'the app''s files into a release of its own repo first, the list last' (($log -replace '-[0-9a-f]{8}', '') -join ',' -eq 'draft Adzimmm/photoai,upload PhotoAI.zip,upload PhotoAI-icon.png,show Adzimmm/photoai,upload suite-next.json,rename suite.json suite-1.json,rename suite-next.json suite.json,notes') ($log -join ',')
+  Check 'the zip is where the list says, the release before it stays, and the suite''s release has none' ((Get-FileHash (Get-Zip PhotoAI)).Hash -eq (Get-Entry PhotoAI).sha256 -and (Get-ChildItem "$hub\repos\photoai" -Directory).Count -eq 2 -and -not (Test-Path "$hub\suite\PhotoAI-*"))
+  Check 'an AI Suite that can''t get it from there is told to update first' ((Get-Entry PhotoAI).min_suite -eq '0.24.1')
 
   # ---- a new app, and only a text
   Build ChartAI
@@ -111,7 +114,19 @@ try {
   $why = Publish @{ Apps = 'WordAI'; TextOnly = $true; Publish = $true }
   Check 'a new text is no new version' ($why -eq '' -and (Get-Entry WordAI).tagline -eq 'Letters' -and (Get-Entry WordAI).sha256 -eq $was.sha256) $why
 
+  # ---- an app that is still in the suite's release moves to its own repo, the same build
+  $was = Get-Entry WordAI; $n = @(Get-Log).Count
+  Put "$hub\no-download"; $why = Publish @{ Apps = 'WordAI'; Move = $true; Publish = $true }
+  Check 'a zip nobody can download is not put into the list' ($why -match 'can''t be had' -and -not (Get-Entry WordAI).repo) $why
+  Remove-Item "$hub\no-download"
+  $why = Publish @{ Apps = 'WordAI'; Move = $true; Publish = $true }; $is = Get-Entry WordAI
+  Check 'a moved app is the same build at another place' ($why -eq '' -and $is.repo -eq 'wordai' -and $is.commit -eq $was.commit -and $is.sha256 -eq $was.sha256 -and (Get-FileHash (Get-Zip WordAI)).Hash -eq $was.sha256 -and $said -match 'delete-asset suite WordAI-00000000\.zip') "$why $said"
+  Refused 'a second move' 'already' @{ Apps = 'WordAI'; Move = $true; Publish = $true }
+
   # ---- refused
+  Build PhotoAI; Put "$hub\not-pushed"; Refused 'a commit that is not pushed, or a private repo' 'Push it first'; Remove-Item "$hub\not-pushed"
+  $l = Get-List; $l.packages += @{ name = 'AI Suite'; version = '0.24.0' }; $keep = Get-Content -Raw "$hub\suite\suite.json"; Put "$hub\suite\suite.json" ($l | ConvertTo-Json -Depth 9)
+  Refused 'a public AI Suite that is too old for it' 'publish AI Suite 0\.24\.1'; Put "$hub\suite\suite.json" $keep
   Build PhotoAI -Built '2026-11-30T00:00:00Z'; Refused 'a build from before the public one' 'built later'
   Build PhotoAI; Put "$repos\photoai-repo\new.txt"; Refused 'a repo with changes that are not committed' 'not committed'; Remove-Item "$repos\photoai-repo\new.txt"
   Put "$repos\adzim-agent\half.py"; Refused 'an adzim-agent with changes that are not committed' 'adzim-agent has changes'; Remove-Item "$repos\adzim-agent\half.py"
@@ -194,7 +209,7 @@ try {
   Check 'with a Mac list that can''t be read, no icon is named' ($why -eq '' -and $said -match 'delete-asset' -and $said -notmatch 'delete-asset suite \S+-icon-') $why
 
   # ---- the zip AI Suite gets, and no trace of this PC in what is public
-  $zip = [IO.Compression.ZipFile]::OpenRead("$hub\suite\$((Get-Entry PhotoAI).file)"); $inside = $zip.Entries.FullName; $zip.Dispose()
+  $zip = [IO.Compression.ZipFile]::OpenRead((Get-Zip PhotoAI)); $inside = $zip.Entries.FullName; $zip.Dispose()
   Check 'the app''s files are at the top of its zip' ($inside -contains 'PhotoAI.exe' -and ($inside -replace '\\', '/') -contains 'adzim/build.json') ($inside -join ',')
   $texts = (Get-Content -Raw "$hub\suite\suite.json") + (Get-Content -Raw "$hub\notes.md")
   Check 'no repo and no path of this PC in the list or the notes' ($texts -notmatch '-repo' -and $texts -notmatch [regex]::Escape($Work) -and $texts -notmatch 'Users')

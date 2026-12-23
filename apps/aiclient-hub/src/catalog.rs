@@ -99,7 +99,7 @@ pub fn look(root: &Path, data: Option<&Path>, src: &Source, tell: &mut dyn FnMut
     let Some(data) = data else { return };
     for p in list.apps().filter(|p| icon(data, p).is_none()) {
         let Some((file, sum)) = &p.icon else { continue };
-        if let Some(bytes) = update::fetch_small(root, src, file, ICON_MAX)
+        if let Some(bytes) = update::fetch_small(root, src, p, file, ICON_MAX)
             && update::sha256(&bytes) == *sum
             && write(&icons(data).join(file), &bytes).is_ok()
         {

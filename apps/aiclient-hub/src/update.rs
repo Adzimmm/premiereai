@@ -1,5 +1,5 @@
-//! Installs and updates each app on its own from the suite's GitHub release: `suite.json` (adzim/SUITE-FORMAT.md, read
-//! by catalog.rs) says what is there, and a package is a zip of one app's folder. The system's own curl and tar (on the
+//! Installs and updates each app on its own from GitHub: `suite.json` in the suite's release (adzim/SUITE-FORMAT.md, read
+//! by catalog.rs) says what there is, and a package is a zip of one app's folder, in a release of the app's own repo. The system's own curl and tar (on the
 //! Mac ditto and codesign too) do the work, with no window. Everything runs in threads; the window polls `catalog::check`'s receiver and `Job::progress`.
 //!
 //! An installed app stays whole whatever happens: a package is checked (size, SHA-256, names, its `build.json`) in
@@ -38,6 +38,8 @@ const NO_ROOM: &str = "There is not enough free disk space.";
 /// The part of the list that is for another kind of Mac.
 pub const NOT_THIS_MAC: &str = "Not available for this Mac";
 const BASE: &str = "https://github.com/Adzimmm/AI-Suite/releases/latest/download";
+/// Whose repos an app may come from: the list names the repo, never the owner.
+const OWNER: &str = "https://github.com/Adzimmm";
 pub const PAGE: &str = "https://github.com/Adzimmm/AI-Suite/releases/latest";
 pub const SUITE: &str = "AI Suite";
 pub const TOOLS: &str = "tools";
@@ -135,6 +137,8 @@ pub struct Package {
     pub runs_here: bool,
     commit: String,
     built: String,
+    /// The repo and the release's tag its files are in; None is the suite's own release.
+    place: Option<(String, String)>,
     file: String,
     size: u64,
     unpacked: u64,
@@ -145,6 +149,8 @@ pub struct Package {
 #[derive(Clone)]
 pub struct Source {
     pub base: String,
+    /// What a repo's name comes after.
+    pub owner: String,
     /// The only protocol curl may use.
     pub proto: &'static str,
     /// The first wait after a try that brought nothing; each next one is twice as long.
@@ -162,9 +168,17 @@ impl Source {
         let (menu, home) = (shortcut::menu(), platform::home());
         #[cfg(debug_assertions)]
         if let Some(base) = std::env::var("AISUITE_TEST_SOURCE").ok().filter(|b| b.starts_with("http://127.0.0.1:")) {
-            return Self { base, proto: "=http", wait: Duration::from_millis(500), menu, home };
+            return Self { owner: base.clone(), base, proto: "=http", wait: Duration::from_millis(500), menu, home };
         }
-        Self { base: BASE.into(), proto: "=https", wait: Duration::from_millis(500), menu, home }
+        Self { base: BASE.into(), owner: OWNER.into(), proto: "=https", wait: Duration::from_millis(500), menu, home }
+    }
+
+    /// Where a file of `p` is.
+    fn address(&self, p: &Package, file: &str) -> String {
+        match &p.place {
+            Some((repo, tag)) => format!("{}/{repo}/releases/download/{tag}/{file}", self.owner),
+            None => format!("{}/{file}", self.base),
+        }
     }
 }
 
@@ -416,10 +430,10 @@ pub fn fetch_manifest(root: &Path, src: &Source) -> Result<String, String> {
     }
 }
 
-/// A small file of the release, at most `max` bytes.
-pub fn fetch_small(root: &Path, src: &Source, file: &str, max: usize) -> Option<Vec<u8>> {
+/// A small file beside `p`'s zip, at most `max` bytes.
+pub fn fetch_small(root: &Path, src: &Source, p: &Package, file: &str, max: usize) -> Option<Vec<u8>> {
     let mut c = curl(root, src);
-    c.args(["--max-time", "60", "--max-filesize", &max.to_string()]).arg(format!("{}/{file}", src.base));
+    c.args(["--max-time", "60", "--max-filesize", &max.to_string()]).arg(src.address(p, file));
     reply(&Shared::new(Progress::Verifying), c, &mut || ()).ok().filter(|r| r.exit == 0 && r.body.len() <= max).map(|r| r.body)
 }
 
@@ -464,6 +478,11 @@ fn package(v: &Value, mac: Option<bool>) -> Option<Package> {
         Some(arm) => mac::runs(v["arch"].as_str()?, arm)?,
         None => true,
     };
+    // never taken for the suite's release when it is wrong: the file is not there
+    let place = match (&v["repo"], &v["tag"]) {
+        (Value::Null, Value::Null) => None,
+        _ => Some((text(v, "repo"), text(v, "tag"))).filter(|(repo, tag)| valid_file(repo) && valid_file(tag)).map(Some)?,
+    };
     let p = Package {
         kind,
         title: or(shown(v, "title", 40), &name),
@@ -478,6 +497,7 @@ fn package(v: &Value, mac: Option<bool>) -> Option<Package> {
         version: text(v, "version"),
         commit: text(v, "commit"),
         built: text(v, "built"),
+        place,
         file: text(v, "file"),
         size: v["size"].as_u64()?,
         unpacked: v["unpacked"].as_u64()?,
@@ -768,7 +788,7 @@ fn download(sh: &Shared, dir: &Path, p: &Package, src: &Source, (before, total):
         if have > 0 {
             c.args(["--continue-at", &have.to_string()]);
         }
-        c.args(["--output", &format!("{}.part", p.file)]).arg(format!("{}/{}", src.base, p.file));
+        c.args(["--output", &format!("{}.part", p.file)]).arg(src.address(p, &p.file));
         let r = reply(sh, c, &mut || sh.set(Progress::Downloading { done: before + file_len(&path).min(p.size), total }))?;
         let now = file_len(&path);
         match (r.exit, r.http) {
@@ -1162,7 +1182,7 @@ mod tests {
     }
 
     fn local(base: String) -> Source {
-        Source { base, proto: "=http", wait: Duration::from_millis(5), menu: None, home: None }
+        Source { owner: base.clone(), base, proto: "=http", wait: Duration::from_millis(5), menu: None, home: None }
     }
 
     /// A check as the window makes it, then what is newer than what is installed.
@@ -1581,6 +1601,40 @@ mod tests {
         assert_eq!(finish(&start_from(b.root.clone(), all[0].clone(), src)), Progress::Done);
         assert_eq!(zips(&log), [("WordAI-22222222.zip".to_string(), 0)]);
         assert_eq!(fs::read_to_string(b.root.join("GridAI").join("GridAI.exe")).unwrap(), "same");
+    }
+
+    /// The zip and the icon come from the app's own repo, and an address the list bends is not followed.
+    #[test]
+    fn an_app_in_its_own_repo_comes_from_there() {
+        let mut b = Bench::new();
+        b.publish_new("PhotoAI");
+        let icon = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x10"[..], &[0; 9]].concat();
+        let release = b.web.join("photoai/releases/download/v2.0-22222222");
+        fs::create_dir_all(&release).unwrap();
+        fs::rename(b.web.join("PhotoAI-22222222.zip"), release.join("PhotoAI-22222222.zip")).unwrap();
+        fs::write(release.join("PhotoAI-icon.png"), &icon).unwrap();
+        let entry = b.packages.last_mut().unwrap();
+        entry["repo"] = "photoai".into();
+        entry["tag"] = "v2.0-22222222".into();
+        entry["icon"] = "PhotoAI-icon.png".into();
+        entry["icon_sha256"] = sha256(&icon).into();
+        let entry = entry.clone();
+        fs::write(b.web.join("suite.json"), serde_json::json!({ "schema": 1, "packages": b.packages }).to_string()).unwrap();
+
+        let (src, log) = serve_logged(&b.web, 1);
+        let mut icons = 0;
+        crate::catalog::look(&b.root, Some(&b.top.join("data")), &src, &mut |n| icons += u32::from(matches!(n, crate::catalog::News::Icon)));
+        assert_eq!(icons, 1);
+        assert_eq!(finish(&start_from(b.root.clone(), offer(&b, &src, "PhotoAI"), src.clone())), Progress::Done);
+        assert_eq!(fs::read_to_string(b.root.join("PhotoAI/PhotoAI.exe")).unwrap(), "new");
+        assert!(zips(&log).iter().all(|(f, _)| f == "photoai/releases/download/v2.0-22222222/PhotoAI-22222222.zip"));
+
+        for (repo, tag) in [("../other", "v1"), ("a/b", "v1"), ("photoai", ""), ("photoai", "v1/../../x"), ("", "v1"), ("photoai?", "v1")] {
+            let mut bad = entry.clone();
+            bad["repo"] = repo.into();
+            bad["tag"] = tag.into();
+            assert!(package(&bad, None).is_none(), "{repo} {tag}");
+        }
     }
 
     #[test]

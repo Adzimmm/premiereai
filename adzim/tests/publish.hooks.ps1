@@ -11,20 +11,34 @@ function Get-Id([string] $Path) {
   if (-not $id) { $id = [guid]::NewGuid().ToString(); Set-Content -LiteralPath $Path -Stream id $id }
   return $id
 }
-function Get-Release([string] $Name) {
+# the suite's releases are folders of the hub, an app's are <hub>\repos\<repo>\<release>
+function Get-Folder([string] $Name, [string] $In) { return $(if ($In -eq $Repo) { "$hub\$Name" } else { "$hub\repos\$($In.Split('/')[1])\$Name" }) }
+function Get-Release([string] $Name, [string] $In = $Repo) {
   if (Test-Path "$hub\offline") { throw 'no connection' }
-  if (-not (Test-Path "$hub\$Name")) { return $null }
+  $folder = Get-Folder $Name $In
+  if (-not (Test-Path $folder)) { return $null }
   return @{
-    isDraft = Test-Path "$hub\$Name.draft"
-    assets  = @(Get-ChildItem "$hub\$Name" -File | ForEach-Object { @{ name = $_.Name; digest = "sha256:$(Get-Sha $_.FullName)"; apiUrl = Get-Id $_.FullName } })
+    isDraft = Test-Path "$folder.draft"
+    assets  = @(Get-ChildItem $folder -File | ForEach-Object { @{ name = $_.Name; digest = "sha256:$(Get-Sha $_.FullName)"; apiUrl = Get-Id $_.FullName } })
   }
 }
 function Get-LatestTag { if (Test-Path "$hub\latest") { return (Get-Content "$hub\latest") } }
 function Save-Asset([string] $Name, [string] $File, [string] $To) { Copy-Item -LiteralPath "$hub\$Name\$File" $To -Force }
 function Get-PublicList { return [IO.File]::ReadAllText("$hub\$(Get-Content "$hub\latest")\suite.json") }
 function New-DraftRelease([string] $Notes) { New-Item -ItemType Directory "$hub\$Tag" | Out-Null; Set-Content "$hub\$Tag.draft" ''; Note 'draft' }
-function Send-Asset([string] $File) {
-  Copy-Item -LiteralPath $File "$hub\$Tag\" -Force; Note "upload $([IO.Path]::GetFileName($File))"
+function Test-PublicCommit([string] $In, [string] $Commit) { return -not (Test-Path "$hub\not-pushed") }
+function Get-PublicSize([string] $In, [string] $Name, [string] $File) {
+  $folder = Get-Folder $Name $In
+  if ((Test-Path "$folder.draft") -or (Test-Path "$hub\no-download")) { throw 'HTTP 404' }
+  return (Get-Item "$folder\$File").Length
+}
+function New-AppRelease([string] $In, [string] $Name, [string] $Title, [string] $Commit, [string] $Notes) {
+  $folder = Get-Folder $Name $In
+  New-Item -ItemType Directory $folder | Out-Null; Set-Content "$folder.draft" $Commit; Note "draft $In"
+}
+function Show-AppRelease([string] $In, [string] $Name) { Remove-Item "$(Get-Folder $Name $In).draft"; Note "show $In" }
+function Send-Asset([string] $File, [string] $Name = $Tag, [string] $In = $Repo) {
+  Copy-Item -LiteralPath $File "$(Get-Folder $Name $In)\" -Force; Note "upload $([IO.Path]::GetFileName($File))"
   if (Test-Path "$hub\during.ps1") { Move-Item "$hub\during.ps1" "$hub\done.ps1"; . "$hub\done.ps1" }
 }
 # "lost" makes the next rename happen and its answer get lost, "lost-all" every one of them

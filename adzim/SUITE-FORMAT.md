@@ -5,10 +5,17 @@ Change this file first, then the code on both sides.
 
 ## 1. The app list: `suite.json`
 
-One GitHub release of Adzimmm/AI-Suite, tag `suite`, is always "Latest" and holds every current package. Updating one
-app adds its new zip there and replaces `suite.json`; nothing else is uploaded again. AI Suite reads
-`https://github.com/Adzimmm/AI-Suite/releases/latest/download/suite.json` and each `file` beside it. AI Suite 0.23.x reads
-the same addresses, so it keeps finding updates. No other release may become "Latest" (the Mac's included).
+One GitHub release of Adzimmm/AI-Suite, tag `suite`, is always "Latest". It holds the list, the shared tools and AI Suite's
+setup. Each app's zip and icon are in a release of the app's own repo, one for each build, tag `v<version>-<first 8 of
+commit>` on that commit. Updating an app adds a release to its repo and replaces `suite.json`; nothing else is uploaded.
+AI Suite reads `https://github.com/Adzimmm/AI-Suite/releases/latest/download/suite.json`, then
+`https://github.com/Adzimmm/<repo>/releases/download/<tag>/<file>`, or `file` beside the list when an entry has no `repo`.
+The list alone says what is current: a push, or a release made in an app's repo by hand, brings nobody an update.
+No other release of Adzimmm/AI-Suite may become "Latest" (the Mac's included).
+
+AI Suite 0.24.0 and older look for every file beside the list. An entry with a `repo` therefore has a `min_suite` of at
+least 0.24.1: 0.24.0 then says "Update AI Suite first". 0.23.x does not know `min_suite`; it finds the new AI Suite, but
+its update of an app fails with "no longer on GitHub" once the app's zip is gone from the release `suite`.
 
 `{"schema": 1, "revision": 12, "updated": "<time>", "packages": [...]}`. `schema` stays 1 (0.23.x refuses another number,
 and ignores fields it does not know). `revision` goes up by one with each publish. Each package:
@@ -18,10 +25,11 @@ and ignores fields it does not know). `revision` goes up by one with each publis
 | `name` | yes | folder and exe name, letters and single spaces (`PhotoAI`) |
 | `version`, `commit` (40 hex), `built` (`2026-12-22T11:00:00Z`) | yes | which build; an update is a later `built` with another `commit` |
 | `file`, `size`, `unpacked`, `sha256` | yes | the zip in the release: plain name, bytes, bytes unpacked, lower-case hex |
+| `repo`, `tag` | no | the public repo of Adzimmm and its release that hold `file` and `icon`; both or neither, plain names (an entry with a wrong one is left out). The owner is in the launcher, never in the list |
 | `kind` | no | `app`, `tools` or `suite`; without it: `tools` and `AI Suite` by name, anything else is an app |
 | `title` | no | what the card shows (default: `name`) |
 | `tagline`, `description` | no | one short line (at most 60 characters); one or two sentences (at most 240) |
-| `icon`, `icon_sha256` | no | a PNG in the same release (`PhotoAI-icon-<first 8 of its sha256>.png`, 256 px, at most 512 KB) |
+| `icon`, `icon_sha256` | no | a PNG in the same release as `file` (`PhotoAI-icon-<first 8 of its sha256>.png`, 256 px, at most 512 KB) |
 | `needs` | no | packages to install first, such as `["tools"]` (default for an app: `["tools"]`) |
 | `min_suite` | no | the oldest AI Suite that can install it; an older one shows "Update AI Suite first" |
 | `order` | no | place in the list, lowest first (default 1000, then by title) |

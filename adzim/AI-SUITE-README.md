@@ -28,7 +28,7 @@ If the internet drops during a download, AI Suite carries on from where it stopp
 
 ## Updates
 
-AI Suite shows when an app has an update, and downloads only that app. For a new AI Suite, it opens the release page:
+AI Suite shows when an app has an update, and downloads only that app, from the app's own repo. For a new AI Suite, it opens the release page:
 run the new setup over the old one. Your apps, settings and projects stay.
 
 **From AI Suite 0.23 or older:** run the new setup. The apps you have stay installed, and you add or remove apps in AI Suite

@@ -1,8 +1,8 @@
 #Requires -Version 7.5
 <#
 .SYNOPSIS
-  Publish one app of AI Suite (or several, the tools, the launcher) without touching the others: its zip goes into the
-  one release AI Suite reads, and only its entry in suite.json changes (SUITE-FORMAT.md, section 1).
+  Publish one app of AI Suite (or several, the tools, the launcher) without touching the others: its zip goes into a
+  release of the app's own repo, and only its entry in suite.json changes (SUITE-FORMAT.md, section 1).
 
 .DESCRIPTION
   Without -Publish it publishes nothing: it reads the public list, puts the new files in dist\windows\packages\ and says
@@ -13,13 +13,15 @@
     suite.json                    the new list
     RELEASE-NOTES.md              the text of the release's page, made from the list
 
-  With -Publish: the zip, the icon, then suite.json last, into the release "suite" of Adzimmm/AI-Suite, which is always
-  the latest one. A file that is there already is not sent again. Files no longer in the list stay, for people who are
+  With -Publish: an app's zip and icon go into the release v<version>-<commit> of its own repo ("github" in apps.json),
+  on that commit; the tools and the setup go into the release "suite" of Adzimmm/AI-Suite, which is always the latest one
+  there; and suite.json goes there last. A file that is there already is not sent again. Files no longer in the list stay, for people who are
   downloading them at that moment; the script names them, and you remove them some days later.
 
   It stops, with nothing public changed, when: the public list can't be read; the build is not newer than the public one;
   a repo has changes that are not committed, or the app was built with some; a sign-in, a key, a link, a path of this PC
-  or the address of a private repo is in the folder; a file is too big; someone else published in the meantime.
+  or the address of a private repo is in the folder; a file is too big; an app's commit is not pushed, or its repo is not
+  public; someone else published in the meantime.
 
 .PARAMETER Apps
   The apps to publish, by name; "tools" for the shared tools.
@@ -32,6 +34,10 @@
 
 .PARAMETER TextOnly
   Only the names, texts and icons (adzim\apps.json) of -Apps: no new version, nobody downloads the app again.
+
+.PARAMETER Move
+  The apps of -Apps as they are public now, the very same zips, into their own repos: for those still in the release
+  "suite". No new version, nobody downloads the app again.
 
 .PARAMETER FirstTime
   Start the release "suite", once: from the list that is public now, with every package in it (those not on this PC are
@@ -49,6 +55,7 @@ param(
   [switch] $Launcher,
   [switch] $All,
   [switch] $TextOnly,
+  [switch] $Move,
   [switch] $Publish,
   [switch] $FirstTime,
   [switch] $StampTools,
@@ -62,7 +69,9 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false   # exit codes are looked at here, with a reason for each
 $Repo = 'Adzimmm/AI-Suite'
 $Tag = 'suite'
+$Owner = 'Adzimmm'
 $SuiteName = 'AI Suite'
+$RepoSuite = '0.24.1'   # the first AI Suite that gets an app from the app's own repo
 $MaxAsset = 2GB       # GitHub's limit for one file, and update.rs's
 $MaxUnpacked = 8GB    # update.rs's
 $MaxIcon = 512KB
@@ -97,15 +106,15 @@ function Set-ToolsBuild {
 }
 if ($StampTools) { Set-ToolsBuild; return }
 
-# ---- GitHub: everything that goes over the network is in these functions, and only the last six change anything
+# ---- GitHub: everything that goes over the network is in these functions, and only those from New-DraftRelease on change anything
 function Invoke-Gh([string] $What, [string[]] $GhArgs) {
   $said = & gh @GhArgs 2>&1
   if ($LASTEXITCODE -ne 0) { throw "${What}: $($said -join ' ')" }
   return ($said | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n"
 }
 # A release's draft flag and files, or nothing when there is no such release. No connection is an error, not "nothing".
-function Get-Release([string] $Name) {
-  try { return Read-Json (Invoke-Gh "read the release $Name" @('release', 'view', $Name, '-R', $Repo, '--json', 'isDraft,assets')) }
+function Get-Release([string] $Name, [string] $In = $Repo) {
+  try { return Read-Json (Invoke-Gh "read the release $Name of $In" @('release', 'view', $Name, '-R', $In, '--json', 'isDraft,assets')) }
   catch { if ("$_" -match 'release not found') { return $null }; throw }
 }
 function Get-LatestTag {
@@ -115,6 +124,16 @@ function Get-LatestTag {
 function Save-Asset([string] $Name, [string] $File, [string] $To) {
   Invoke-Gh "download $File" @('release', 'download', $Name, '-R', $Repo, '-p', $File, '-O', $To, '--clobber') | Out-Null
 }
+# Whether everybody can get this commit from the repo
+function Test-PublicCommit([string] $In, [string] $Commit) {
+  if ((Invoke-Gh "read $In" @('repo', 'view', $In, '--json', 'visibility', '--jq', '.visibility')) -ne 'PUBLIC') { return $false }
+  try { Invoke-Gh "read the commit $Commit of $In" @('api', "repos/$In/commits/$Commit", '--jq', '.sha') | Out-Null; return $true }
+  catch { if ("$_" -match 'HTTP (404|422)') { return $false }; throw }
+}
+# The size of a file as anybody gets it, without a sign-in
+function Get-PublicSize([string] $In, [string] $Name, [string] $File) {
+  return [long] "$((Invoke-WebRequest "https://github.com/$In/releases/download/$Name/$File" -Method Head -TimeoutSec 30).Headers['Content-Length'])"
+}
 # What AI Suite itself reads
 function Get-PublicList {
   return [Text.Encoding]::UTF8.GetString((Invoke-WebRequest "https://github.com/$Repo/releases/latest/download/suite.json" -Headers @{ 'Cache-Control' = 'no-cache' } -TimeoutSec 30).RawContentStream.ToArray())
@@ -122,7 +141,12 @@ function Get-PublicList {
 function New-DraftRelease([string] $Notes) {
   Invoke-Gh "new draft release $Tag" @('release', 'create', $Tag, '-R', $Repo, '--draft', '--title', $SuiteName, '--notes-file', $Notes) | Out-Null
 }
-function Send-Asset([string] $File) { Invoke-Gh "upload $File" @('release', 'upload', $Tag, $File, '--clobber', '-R', $Repo) | Out-Null }
+function Send-Asset([string] $File, [string] $Name = $Tag, [string] $In = $Repo) { Invoke-Gh "upload $File" @('release', 'upload', $Name, $File, '--clobber', '-R', $In) | Out-Null }
+# An app's release: a draft until its files are there; the tag comes with Show-AppRelease, on the commit the app was built from
+function New-AppRelease([string] $In, [string] $Name, [string] $Title, [string] $Commit, [string] $Notes) {
+  Invoke-Gh "new draft release $Name of $In" @('release', 'create', $Name, '-R', $In, '--draft', '--target', $Commit, '--title', $Title, '--notes', $Notes) | Out-Null
+}
+function Show-AppRelease([string] $In, [string] $Name) { Invoke-Gh "make $Name of $In public" @('release', 'edit', $Name, '-R', $In, '--draft=false', '--latest') | Out-Null }
 function Get-RenameHelp($Asset, [string] $To) { return "gh api -X PATCH $($Asset.apiUrl -replace '^https://api\.github\.com/', '') -f name=$To" }
 function Rename-Asset($Asset, [string] $To) {
   Invoke-Gh "rename $($Asset.name) to $To" @('api', '-X', 'PATCH', ($Asset.apiUrl -replace '^https://api\.github\.com/', ''), '-f', "name=$To") | Out-Null
@@ -213,6 +237,14 @@ function New-Entry([string] $Name, [string] $Kind, $Build, [string] $Path, [long
 # The files to send, by name in the release
 $uploads = [ordered]@{}
 
+# An app's files go into a release of its own repo, one for each build
+function Set-Place($Entry) {
+  $a = $cat.apps | Where-Object { $_.name -ceq $Entry.name }
+  if (-not $a.github -or $a.github -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "$($Entry.name): apps.json needs its repo on GitHub (""github"")" }
+  $Entry.repo = $a.github
+  $Entry.tag = "v$($Entry.version -replace '\+', '-')-$($Entry.commit.Substring(0, 8))"
+}
+
 # An app's text and icon (apps.json), on its entry
 function Set-Text($Entry) {
   $a = $cat.apps | Where-Object { $_.name -ceq $Entry.name }
@@ -220,6 +252,8 @@ function Set-Text($Entry) {
   if ("$($a.tagline)".Length -gt 60 -or "$($a.description)".Length -gt 240) { throw "$($a.name): the tagline may have 60 characters and the description 240" }
   foreach ($f in 'title', 'tagline', 'description', 'icon', 'icon_sha256', 'needs', 'min_suite', 'order') { $Entry.Remove($f) }
   foreach ($f in 'title', 'tagline', 'description', 'min_suite', 'order') { if ($null -ne $a[$f]) { $Entry[$f] = $a[$f] } }
+  # an older AI Suite would look for the zip in the suite's release
+  if ($Entry.repo -and (-not $Entry.min_suite -or [version] $Entry.min_suite -lt [version] $RepoSuite)) { $Entry.min_suite = $RepoSuite }
   $Entry.needs = @(if ($null -ne $a.needs) { $a.needs } else { 'tools' })
   $png = Join-Path $Suite "$($a.name)\adzim\icon.png"
   if (-not (Test-Path -LiteralPath $png)) { Write-Warning "$($a.name): no $png, so no icon in the list"; return }
@@ -266,6 +300,7 @@ function New-AppEntry([string] $Name, $Public) {
   $dir = Join-Path $Suite $Name
   foreach ($f in 'agent_boot.py', 'brain.json') { if (-not (Test-Path -LiteralPath (Join-Path $dir "adzim\$f"))) { throw "${Name}: no adzim\$f in it. Build it again." } }
   $entry = New-FolderEntry $Name 'app' $dir $build "$Name.exe"
+  Set-Place $entry
   Set-Text $entry
   return $entry
 }
@@ -311,8 +346,8 @@ $shared
 **Install:** $get and run it. Windows may warn that the publisher is unknown: choose
 **More info**, then **Run anyway**. Then open AI Suite and click **Install** on an app.
 
-**You have AI Suite already:** it finds the updates itself, one app at a time. The other files below are what it downloads;
-you do not need them.
+**You have AI Suite already:** it finds the updates itself, one app at a time. The other files below are for AI Suite;
+you do not need them. It gets each app from the app's own repo.
 
 $req
 "@.Replace("`r`n", "`n")
@@ -321,7 +356,8 @@ $req
 # ---- what to publish
 $Apps = @($Apps | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ })
 if (-not ($Apps -or $Launcher -or $All -or $FirstTime)) { throw 'nothing to publish: -Apps <names>, -Launcher, -All or -FirstTime' }
-if ($TextOnly -and ($Launcher -or $All -or -not $Apps)) { throw '-TextOnly goes with -Apps' }
+if (($TextOnly -or $Move) -and (($Launcher -and -not $Move) -or $All -or -not $Apps)) { throw '-TextOnly and -Move go with -Apps' }
+if ($TextOnly -and $Move) { throw '-TextOnly or -Move, not both' }
 $names = @(foreach ($n in $Apps) {
     if ($n -eq 'tools') { 'tools'; continue }
     $a = $cat.apps | Where-Object { $_.name -eq $n }
@@ -389,6 +425,15 @@ foreach ($n in $names) {
     Set-Text $e
     $made[$n] = $e
   }
+  elseif ($Move -and $n -ne $SuiteName) {
+    if (-not $was) { throw "$n is not public yet: publish it without -Move" }
+    if ($n -eq 'tools') { throw 'the tools stay in the release of AI Suite' }
+    if ($was.repo) { throw "$n is in its own repo already ($($was.repo), $($was.tag))" }
+    $e = [ordered]@{}; foreach ($k in $was.Keys) { $e[$k] = $was[$k] }
+    Set-Place $e
+    Set-Text $e
+    $made[$n] = $e
+  }
   elseif ($n -eq 'tools') { $made[$n] = New-ToolsEntry $was }
   elseif ($n -eq $SuiteName) { $made[$n] = New-SuiteEntry $was }
   else { $made[$n] = New-AppEntry $n $was }
@@ -402,6 +447,10 @@ if ($FirstTime) {   # a list from before apps.json has no texts and icons
 }
 $packages = @(foreach ($p in $old.packages) { if ($made[$p.name]) { $made[$p.name] } else { $p } }) +
   @($names | Where-Object { -not $byName[$_] } | ForEach-Object { $made[$_] })
+$own = $packages | Where-Object { $_.name -eq $SuiteName }
+if (($packages | Where-Object repo) -and $own -and [version] $own.version -lt [version] $RepoSuite) {
+  throw "AI Suite $($own.version), the public one, can't get an app from its own repo: publish AI Suite $RepoSuite or later with it (-Launcher)"
+}
 $new = [ordered]@{}; foreach ($k in $old.Keys) { $new[$k] = $old[$k] }   # with what a later format may have added
 $new.schema = 1; $new.revision = $revision + 1
 $new.updated = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture)
@@ -428,15 +477,37 @@ foreach ($p in $packages) {
   Write-Host ('  {0,-12} {1,7:N1} MB  {2}' -f $p.name, ($p.size / 1MB), $change)
 }
 
-# what the release must hold: every file the list names
+# what the release must hold: every file the list names that is not in an app's own repo
 $need = [ordered]@{}
-foreach ($p in $packages) { $need[$p.file] = $p.sha256; if ($p.icon) { $need[$p.icon] = $p.icon_sha256 } }
-function Get-Missing($Release) {
+foreach ($p in $packages | Where-Object { -not $_.repo }) { $need[$p.file] = $p.sha256; if ($p.icon) { $need[$p.icon] = $p.icon_sha256 } }
+function Get-Missing($Release, $Of = $need) {
   $there = @{}; foreach ($a in $Release.assets) { $there[$a.name] = $a.digest }
-  return @($need.Keys | Where-Object { $there[$_] -ne "sha256:$($need[$_])" })
+  return @($Of.Keys | Where-Object { $there[$_] -ne "sha256:$($Of[$_])" })
+}
+# and what each app's own release must hold, for the entries that change
+$places = @(foreach ($p in $packages | Where-Object { $_.repo -and $made[$_.name] }) {
+    $of = [ordered]@{ $p.file = $p.sha256 }; if ($p.icon) { $of[$p.icon] = $p.icon_sha256 }
+    @{ entry = $p; repo = "$Owner/$($p.repo)"; tag = $p.tag; need = $of }
+  })
+foreach ($at in $places) {
+  $p = $at.entry
+  if (-not (Test-PublicCommit $at.repo $p.commit)) { throw "$($p.name): the commit $($p.commit.Substring(0, 8)) is not in $($at.repo) for everybody. Push it first; the repo must be public." }
+  $at.release = Get-Release $at.tag $at.repo
+  $at.missing = @(if ($at.release) { Get-Missing $at.release $at.need } else { $at.need.Keys })
+  Write-Host "To $($at.repo), $($at.tag): $(if ($at.missing) { $at.missing -join ', ' } else { 'nothing, it is there' })"
+  foreach ($f in $at.missing | Where-Object { -not $uploads[$_] }) {   # -Move: the zip that is public now
+    $local = Join-Path $Out $f
+    if (-not (Test-Path -LiteralPath $local) -or (Get-Sha $local) -ne $at.need[$f]) {
+      if (-not $Publish) { Write-Host "  $f is not on this PC: -Publish downloads it from $latest first"; continue }
+      Write-Host "==> download $f from $latest"
+      Save-Asset $latest $f $local
+      if ((Get-Sha $local) -ne $at.need[$f]) { throw "$f from $latest is not what the list says" }
+    }
+    $uploads[$f] = @{ path = $local; sha256 = $at.need[$f] }
+  }
 }
 $missing = if ($release) { @(Get-Missing $release) } else { @($need.Keys) }
-Write-Host "To upload: $(if ($missing) { $missing -join ', ' } else { 'only the list' })"
+Write-Host "To $Repo, ${Tag}: $(if ($missing) { $missing -join ', ' } else { 'only the list' })"
 foreach ($f in $missing | Where-Object { -not $uploads[$_] }) {
   if (-not $FirstTime) { throw "$f is in the public list but not in the release" }
   $local = foreach ($p in (Join-Path $Out $f), (Join-Path $Dist $f)) { if ((Test-Path -LiteralPath $p) -and (Get-Sha $p) -eq $need[$f]) { $p; break } }
@@ -476,6 +547,26 @@ if (-not $Publish) {
 }
 
 # ---- publish: the files first and the list last, so the list never names a file that is not there
+foreach ($at in $places) {
+  $p = $at.entry
+  if (-not $at.release) {
+    Write-Host "==> new release $($at.tag) of $($at.repo)"
+    $title = if ($p.title) { $p.title } else { $p.name }
+    New-AppRelease $at.repo $at.tag "$title $($p.version)" $p.commit "$title $($p.version) for Windows.`n`nTo install it, get [AI Suite](https://github.com/$Repo/releases/latest) and click **Install** on $title. AI Suite downloads the zip below by itself, and updates it."
+  }
+  foreach ($f in $at.missing) { Write-Host "==> upload $f to $($at.repo)"; Send-Asset $uploads[$f].path $at.tag $at.repo }
+  $is = Get-Release $at.tag $at.repo
+  $left = @(Get-Missing $is $at.need)
+  if ($left) { throw "The upload of $($left -join ', ') to $($at.repo) did not arrive whole. The public list was not changed; run it again." }
+  if ($is.isDraft) { Show-AppRelease $at.repo $at.tag }
+  # as AI Suite asks for it
+  for ($i = 1; ; $i++) {
+    try { $size = Get-PublicSize $at.repo $at.tag $p.file; $why = "it has $size bytes, not $($p.size)" } catch { $size = -1; $why = "$_" }
+    if ($size -eq $p.size) { break }
+    if ($i -ge $VerifyTries) { throw "$($p.file) can't be had from $($at.repo) ($why). The public list was not changed; run it again." }
+    Start-Sleep -Seconds $VerifyWait
+  }
+}
 if (-not $release) { Write-Host "==> new draft release $Tag"; New-DraftRelease $notes }
 foreach ($f in $missing) {
   if ([IO.Path]::GetFileName($uploads[$f].path) -cne $f) { throw "$($uploads[$f].path) should be named $f" }

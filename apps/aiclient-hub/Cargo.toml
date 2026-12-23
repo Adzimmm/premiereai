@@ -5,7 +5,7 @@
 name = "aiclient-hub"
 description = "AI Suite: opens the apps beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI, PhotoAI, AudioAI), updates them and signs in to and out of Claude and ChatGPT"
 # AI Suite's own version (its window and the setup), apart from PremiereAI's; adzim/build-windows.ps1 and adzim/suite-mac read it
-version = "0.24.0"
+version = "0.24.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"

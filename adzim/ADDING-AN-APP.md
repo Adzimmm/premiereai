@@ -27,6 +27,7 @@ The Agent's brain is not in the repo. The build copies it from `adzim-agent\brai
   "description": "Make clear charts from your numbers.",
   "order": 80,
   "repo": "chartkraf-adzim",
+  "github": "chartai",
   "crates": ["chartcraft", "chartcraft-cli"],
   "engine": "chartcraft.exe",
   "cli": "chartcraft-cli.exe",
@@ -45,7 +46,7 @@ What people see:
 
 How it is built:
 
-- `repo`: the folder name of the repo. `crates`: what cargo builds. `launcher`: the program that `adzim\launcher` makes.
+- `repo`: the folder name of the repo. `github`: its name on GitHub, where the app's zips go. `crates`: what cargo builds. `launcher`: the program that `adzim\launcher` makes.
 - `port`: the app's control port, or 0 if it has none.
 - `files`: other files that go into the app's `adzim` folder.
 
@@ -56,11 +57,11 @@ Only if the app needs them:
 - `needs`: what must be installed first. Without it, the shared tools: `["tools"]`.
 - `min_suite`: the oldest AI Suite that can install the app.
 
-If the app's repo is public, add its GitHub name to `public_repos`. Otherwise its address must not be in the package.
+The app's repo on GitHub must be public: AI Suite downloads the app from its releases. Add its name to `public_repos`.
 
 ## 3. Build it and publish it
 
-Commit first, in the app's repo and in `adzim-agent`. Then, in `filmcraft-adzim`:
+Commit and push first, in the app's repo and in `adzim-agent`. Then, in `filmcraft-adzim`:
 
 ```powershell
 pwsh adzim\build-windows.ps1 -Apps ChartAI
@@ -72,6 +73,9 @@ The second command publishes nothing yet. It shows what would change. If it look
 ```powershell
 pwsh adzim\publish-apps.ps1 -Apps ChartAI -Publish
 ```
+
+It makes a release in the app's own repo with the zip, then changes the list in `Adzimmm/AI-Suite`. Only the list tells AI
+Suite about it: a push alone brings nobody an update.
 
 Try the app from `dist\windows\AI Suite` before you publish it.
 
@@ -86,6 +90,7 @@ Try the app from `dist\windows\AI Suite` before you publish it.
 | You want to | Command |
 |---|---|
 | Update an app | the same commands. Raise the version in its `Cargo.toml` and commit first |
+| Move an app out of the release `suite` into its own repo | `publish-apps.ps1 -Apps ChartAI -Move`, then again with `-Publish` (the same zip; nobody downloads it again) |
 | Change only a text or the logo | `pwsh adzim\publish-apps.ps1 -Apps ChartAI -TextOnly -Publish` (a new logo must be in `dist` first: build the app) |
 | Publish newer shared tools | `build-windows.ps1 -Tools`, then `publish-apps.ps1 -Apps tools -Publish` (everyone downloads about 310 MB) |
 | Publish a new AI Suite | raise the version in `apps\aiclient-hub\Cargo.toml` and commit, then `build-windows.ps1 -Launcher -Setup`, then `publish-apps.ps1 -Launcher -Publish` |
