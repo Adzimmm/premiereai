@@ -3,13 +3,16 @@
 //! Windows' own `tasklist` says which programs run, by name only, and another copy of an editor (an official FilmCraft)
 //! has the same name as the suite's: so each new process with one of the apps' names is looked up once, for its path. Only
 //! programs in the app's own folder count: its launcher, which stays as long as the editor it started, and the editor.
+//!
+//! On the Mac one `ps` tells it all, and `open` brings an app to the front (rules in mac.rs).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use super::quiet;
+use crate::mac;
+use crate::platform::{self, MAC, powershell, quiet};
 
 /// The apps are looked for at most this often: each look costs a tenth of a second or two of processor time.
 pub const EVERY: Duration = Duration::from_secs(3);
@@ -73,6 +76,11 @@ impl Running {
     }
 }
 
+/// Whether anything runs from the app `dir` now, on the Mac; also when macOS does not say.
+pub fn in_use(dir: &Path) -> bool {
+    platform::processes().is_none_or(|ps| mac::in_use(&ps, dir))
+}
+
 /// Brings the open app in `dir` to the front, and back from the taskbar when it is minimized. Answers whether it had a
 /// window to bring. Windows allows it while the hub itself is in front: call it from a click.
 pub fn focus(dir: &Path) -> Option<Receiver<bool>> {
@@ -86,7 +94,7 @@ pub fn focus(dir: &Path) -> Option<Receiver<bool>> {
     let dir = dir.to_path_buf();
     let (tx, rx) = channel();
     let job = move || {
-        let mut c = powershell(SCRIPT);
+        let mut c = if MAC { platform::launch(&dir, "", None, None) } else { powershell(SCRIPT) };
         c.env("AISUITE_APP", &dir).stdout(std::process::Stdio::null());
         let _ = tx.send(c.status().is_ok_and(|s| s.success()));
     };
@@ -94,14 +102,12 @@ pub fn focus(dir: &Path) -> Option<Receiver<bool>> {
     Some(rx)
 }
 
-fn powershell(script: &str) -> std::process::Command {
-    let mut c = std::process::Command::new("powershell.exe");
-    quiet(c.args(["-NoProfile", "-NonInteractive", "-Command", script])).stderr(std::process::Stdio::null());
-    c
-}
-
-/// The open apps now, and where their processes run from; None when Windows could not say.
+/// The open apps now, and where their processes run from; None when the system could not say.
 fn check(apps: &[(String, PathBuf)], known: Paths) -> Option<Seen> {
+    if MAC {
+        let ps = platform::processes()?;
+        return Some((apps.iter().filter(|(_, dir)| mac::is_open(&ps, dir)).map(|(name, _)| name.clone()).collect(), known));
+    }
     let mut c = std::process::Command::new("tasklist.exe");
     // without session 0, Windows' own services: a third fewer to go through
     let out = quiet(c.args(["/FI", "SESSION gt 0", "/FO", "CSV", "/NH"])).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success())?;

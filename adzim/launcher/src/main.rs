@@ -5,7 +5,8 @@
 //! 1. reads `adzim\build.json`: `app_name`, `port`, `engine`;
 //! 2. keeps the data in `%APPDATA%\<app_name>` (projects' recovery, settings) and Adzim's in its `adzim\`;
 //! 3. writes a fresh control token (64 hex) and the port there, for the brain and its MCP server;
-//! 4. starts the brain (`uv run --python 3.12 adzim\adzim_otak.py`, no console window), then the app with
+//! 4. starts the brain (`adzim\agent_boot.py adzim_otak`, no console window: the newest good copy on this PC, or the one
+//!    in `adzim\`; both come from the adzim-agent repo), then the app with
 //!    `--control <port>`, and waits; when the app quits, the brain is ended too.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -206,8 +207,15 @@ fn main() {
     };
 
     // a brain left from a crash: end it (its pid is kept beside the token)
-    if let Some(pid) = std::fs::read_to_string(dir.join("brain.pid")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        let _ = no_window(Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null())).status();
+    if let Some(pid) = std::fs::read_to_string(dir.join("brain.pid")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        // only while it is still a uv or python process: that number may belong to another program by now
+        let image = no_window(Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).stdin(Stdio::null()).stderr(Stdio::null()))
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
+            .unwrap_or_default();
+        if image.contains("\"uv.exe\"") || image.contains("\"python") {
+            let _ = no_window(Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).stdout(Stdio::null()).stderr(Stdio::null())).status();
+        }
     }
     // the login screen's flags and state from before: the brain checks the login again when it starts
     for f in ["login", "login_cancel", "logout", "login.json"] {
@@ -229,8 +237,9 @@ fn main() {
             c.args(["run", "--quiet", "--no-project", "--python", "3.12", "--script"]);
             c
         };
-        c.arg(here.join("adzim/adzim_otak.py"));
+        c.arg(here.join("adzim/agent_boot.py")).arg("adzim_otak");
         env(&mut c);
+        c.env("ADZIM_PPID", std::process::id().to_string()); // this program lives as long as the app
         c.current_dir(&dir).stdin(Stdio::null()).stdout(log_file(&otak)).stderr(log_file(&otak));
         let brain = no_window(&mut c).spawn().ok();
         if let Some(b) = &brain {

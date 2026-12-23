@@ -15,6 +15,8 @@ cd "$ROOT" || fail "The fork is gone: $ROOT"
 TOTAL=$(cat "$STATUS.total" 2>/dev/null || echo 0)
 say building "Building…"
 N=0
+. "$ROOT/adzim/installer/mac-common.sh" || fail "adzim/installer is missing"
+mac_build_flags "$ROOT"   # as make_app.sh builds, or each would compile everything again
 # low priority and two jobs: an 8 GB Mac stays usable while it builds
 CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release -p filmcraft -p filmcraft-cli 2>&1 | while IFS= read -r line; do
   print -r -- "$line"

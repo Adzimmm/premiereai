@@ -38,6 +38,11 @@ macro_rules! tlf {
     };
 }
 
+/// Fork-only: the Agent's timer and sounds, a copy of `../adzim-agent/src/alert.rs`, the same byte for byte (so not
+/// formatted here; `panels::adzim_ai`'s tests compare them).
+#[rustfmt::skip]
+#[allow(dead_code)]
+mod agent_alert;
 pub mod automation;
 pub mod brand;
 pub mod calc;

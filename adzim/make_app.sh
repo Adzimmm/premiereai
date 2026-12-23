@@ -1,26 +1,31 @@
 #!/bin/zsh
 # Build PremiereAI.app (VideoKraf + Adzim in one app you can find in Spotlight and Launchpad) and install it.
-#   adzim/make_app.sh [--skip-build] [--dest /Applications]
-# The app holds its own copy of Adzim's brain, so rerun this after changing the code. Signed ad hoc: for this Mac only.
+#   adzim/make_app.sh [--skip-build] [--dest /Applications] [--arch arm64|universal] [--stage DIR]
+# --stage only leaves the finished app in DIR, for other Macs (adzim/installer/build-mac.sh): nothing is installed here.
+# The app holds its own copy of Adzim's brain, so rerun this after changing the code. Signed ad hoc, for this Mac only, unless MACOS_SIGN_IDENTITY is set.
 set -e
 ROOT=${0:A:h:h}
-SKIP=0; DEST=/Applications
+SKIP=build; DEST=/Applications; ARCH=""; STAGE=""
 while (( $# )); do
-  case $1 in --skip-build) SKIP=1;; --dest) DEST=$2; shift;; *) echo "unknown argument: $1"; exit 2;; esac; shift
+  case $1 in --skip-build) SKIP=skip;; --dest) DEST=$2; shift;; --arch) ARCH=$2; shift;; --stage) STAGE=$2; shift;; *) echo "unknown argument: $1"; exit 2;; esac; shift
 done
 cd "$ROOT"
-(( SKIP )) || cargo build --release -p filmcraft -p filmcraft-cli
+. "$ROOT/adzim/installer/mac-common.sh"
+mac_check_brain adzim_otak.py
+mac_build_flags "$ROOT"
+mac_build "$ARCH" "-p filmcraft -p filmcraft-cli" filmcraft filmcraft-cli $SKIP
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)   # the workspace version
 NAME=PremiereAI; BUNDLE_ID=my.adzim.videokraf
 WORK=target/videokraf-app; APP="$WORK/$NAME.app"
 rm -rf $WORK; mkdir -p $APP/Contents/{MacOS,Resources/adzim}
 
-cp target/release/filmcraft $APP/Contents/MacOS/videokraf-engine
+cp "$MAC_BIN"/filmcraft $APP/Contents/MacOS/videokraf-engine
 cp adzim/app-launcher.zsh "$APP/Contents/MacOS/$NAME"
 chmod 755 "$APP/Contents/MacOS/$NAME"
 cp adzim/brand/PremiereAI.icns "$APP/Contents/Resources/$NAME.icns"   # CFBundleIconFile is the name
 cp NOTICE LICENSE-MIT LICENSE-APACHE $APP/Contents/Resources/
-cp adzim/{adzim_otak.py,whisper_worker.py,studio_mcp.py,mcp_videokraf.py,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} ../adzim-agent/brain/{agent_jobs.py,agent_login.py,agent_pictures.py} target/release/filmcraft-cli $APP/Contents/Resources/adzim/
+cp adzim/{whisper_worker.py,studio_mcp.py,mcp_videokraf.py,cutout.swift,vision_matte.swift,ADZIM.md,STUDIO.md,mcp-videokraf.sh} "$MAC_BIN"/filmcraft-cli $APP/Contents/Resources/adzim/
+mac_copy_brain $APP/Contents/Resources/adzim   # shared by all the apps (adzim-agent, beside this repo)
 # release notes: every PremiereAI commit since the fork began (newest first), one build version per day of
 # development (1.0 the first day), shown in the header's "What's new"
 FIRST=$(git log --format=%H --grep='^VideoKraf: rebrand the fork' | tail -1)
@@ -29,7 +34,7 @@ PAI_VERSION=$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print
 cp $WORK/release-notes.json $APP/Contents/Resources/adzim/
 # this build, for the version in Adzim's menu and its auto-update (adzim/update.sh)
 cat > $APP/Contents/Resources/adzim/build.json <<JSON
-{"version": "$VERSION", "pai_version": "$PAI_VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$ROOT", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "app_name": "$NAME"}
+{"version": "$VERSION", "pai_version": "$PAI_VERSION", "commit": "$(git rev-parse HEAD)", "branch": "$(git rev-parse --abbrev-ref HEAD)", "repo": "$(mac_repo_field "$ROOT" "$STAGE")", "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "app_name": "$NAME", "port": 9877, "engine": "videokraf-engine"}
 JSON
 # the three.js studio (motion graphics); its node_modules are installed on first use in the data folder
 mkdir -p $APP/Contents/Resources/adzim/three
@@ -46,9 +51,14 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/${VERSION%%-*}/g" -e "s/@B
     packaging/macos/Info.plist.in > $APP/Contents/Info.plist
 plutil -lint $APP/Contents/Info.plist >/dev/null
 printf 'APPL????' > $APP/Contents/PkgInfo
-codesign --force --sign - $APP/Contents/MacOS/videokraf-engine $APP/Contents/Resources/adzim/filmcraft-cli
-codesign --force --sign - $APP
+mac_sign $APP/Contents/Resources/adzim/filmcraft-cli
+mac_sign --entitlements packaging/macos/entitlements.plist $APP/Contents/MacOS/videokraf-engine
+mac_sign --entitlements packaging/macos/entitlements.plist $APP
 codesign --verify --strict $APP
+if [[ -n $STAGE ]]; then
+  mkdir -p "$STAGE"; rm -rf "$STAGE/PremiereAI.app"; ditto "$APP" "$STAGE/PremiereAI.app"
+  echo "Made $STAGE/PremiereAI.app ($VERSION)"; exit 0
+fi
 
 rm -rf "$DEST/$NAME.app"
 ditto "$APP" "$DEST/$NAME.app"

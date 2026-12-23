@@ -32,10 +32,14 @@ TOK=$(openssl rand -hex 32)
 ( umask 077; print -r -- $TOK > "$DIR/token" )
 
 # this app's own brain left from before (its pid file: another PremiereAI's brain is not touched)
-[[ -s "$DIR/brain.pid" ]] && kill $(<"$DIR/brain.pid") 2>/dev/null
+if [[ -s "$DIR/brain.pid" ]]; then
+  BPID=$(<"$DIR/brain.pid")
+  # started by agent_boot.py; adzim_otak.py itself in builds before that
+  [[ $BPID == <-> ]] && ps -p $BPID -o command= 2>/dev/null | grep -qE '(agent_boot|adzim_otak)\.py' && kill $BPID 2>/dev/null
+fi
 [ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
 rm -f "$DIR"/{login,login_cancel,logout,login.json}   # the brain checks the login again when it starts
-( sleep 3; exec python3 -I "$RES/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
+( sleep 3; exec python3 -I "$RES/agent_boot.py" adzim_otak ) > "$DIR/otak.log" 2>&1 &!
 print -r -- $! > "$DIR/brain.pid"
 
 export FILMCRAFT_CONTROL_TOKEN=$TOK

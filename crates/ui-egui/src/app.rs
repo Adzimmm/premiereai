@@ -332,6 +332,8 @@ impl FilmcraftApp {
         self.logic_theme(ctx);
         let now = self.logic_clock(ctx);
         self.logic_control(ctx);
+        // fork (VideoKraf): the end of the Agent's run, also while the window is hidden
+        self.adzim.alerts_tick(ctx);
         self.logic_background(ctx, now);
         self.logic_session_events();
         self.logic_command_inbox(ctx);

@@ -1,8 +1,9 @@
 #!/bin/zsh
 # Update all of the editor's apps on this Mac to the newest version on GitHub, then build and install each one in
-# /Applications: PremiereAI (this repo), VectorAI, WordAI, EffectAI and GridAI, with the Agent panel and brain they share
-# (adzim-agent). The repos sit side by side, as on Windows:
-#   ~/Developer/filmcraft-adzim  vektorkraf-adzim  wordkraf-adzim  effectkraf-adzim  gridkraf-adzim  adzim-agent
+# /Applications: PremiereAI (this repo), VectorAI, WordAI, EffectAI, GridAI, PhotoAI and AudioAI, with the Agent panel and
+# brain they share (adzim-agent). The repos sit side by side, as on Windows:
+#   ~/Developer/filmcraft-adzim  vektorkraf-adzim  wordkraf-adzim  effectkraf-adzim  gridkraf-adzim
+#   fotokraf-adzim  suarakraf-adzim  adzim-agent
 # A repo that is missing is cloned (from the editor's own GitHub, branch adzim).
 #   adzim/update-mac.sh [--only PremiereAI,EffectAI] [--skip-build] [--release TAG]
 # --release TAG also zips each app built (<App>-macos-<arch>.zip) and uploads it to that GitHub release of premiereai,
@@ -30,7 +31,9 @@ REPOS=(adzim-agent adzim-agent -
        vektorkraf-adzim vectorai VectorAI
        wordkraf-adzim wordai WordAI
        effectkraf-adzim effectai EffectAI
-       gridkraf-adzim gridai GridAI)
+       gridkraf-adzim gridai GridAI
+       fotokraf-adzim photoai PhotoAI
+       suarakraf-adzim audioai AudioAI)
 
 for dir repo app in "${REPOS[@]}"; do
   if [[ ! -d $BASE/$dir/.git ]]; then

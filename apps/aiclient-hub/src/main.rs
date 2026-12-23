@@ -1,23 +1,35 @@
-//! AI Suite: one window that opens the editor's own apps installed beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI, PhotoAI, AudioAI:
-//! every folder with an `adzim\build.json`), through their own launchers. Installed as `AI Suite.exe` at the top of
-//! the install folder (adzim/build-windows.ps1). `AICLIENT_ROOT` points it at another folder (to try it on a Mac).
+//! AI Suite: one window that installs, opens, updates and uninstalls the editor's own apps. What there is to install comes
+//! from the app list on GitHub (catalog.rs); what is installed is every folder beside it with an `adzim\build.json`
+//! (PremiereAI, WordAI, …), opened through its own launcher. Installed as `AI Suite.exe` at the top of the install folder
+//! (adzim/build-windows.ps1); on the Mac `AI Suite.app` (adzim/suite-mac), with the apps in the Applications folder.
+//! `AICLIENT_ROOT` points it at another folder.
 //!
 //! Every app on a computer shares that computer's Claude Code and ChatGPT (Codex) sign-ins, in the user's profile: the
 //! hub shows both, signs in to either (`claude auth login`, `codex login`, run here with no window: the tool opens its
 //! own sign-in page in the browser; Claude Code is installed first when the computer has none), and signs out of both at
 //! once (`claude auth logout`, `codex logout`), for every app.
 //!
-//! It also lists the apps' last projects (recent.rs), says which apps are open (running.rs), and updates each app on its
-//! own (update.rs).
+//! It also lists the apps' last projects (recent.rs), says which apps are open (running.rs), and installs, updates
+//! (update.rs) and uninstalls (remove.rs) each app on its own. cli.rs does the same without the window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod catalog;
+mod cli;
+mod keep;
+mod mac;
+mod platform;
 mod recent;
+mod remove;
 mod running;
+mod shortcut;
 mod update;
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
+
+use platform::{MAC, open as open_url, quiet};
 
 use egui::{Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, vec2};
 
@@ -37,7 +49,10 @@ const SOFT: Color32 = Color32::from_rgb(0xb9, 0xb8, 0xc4);
 const DIM: Color32 = Color32::from_rgb(0x90, 0x8f, 0x9c);
 const GREEN: Color32 = Color32::from_rgb(0x3f, 0xd0, 0x8a);
 const ERR: Color32 = Color32::from_rgb(0xff, 0x7a, 0x8c);
-const BAR_H: f32 = 40.0;
+/// On the Mac as high as its own title bar, whose round buttons are in it.
+const BAR_H: f32 = if MAC { 28.0 } else { 40.0 };
+/// The room those three buttons take.
+const MAC_BUTTONS: f32 = 78.0;
 const FOOT_H: f32 = 36.0;
 const PAD: f32 = 16.0;
 const CARD_MIN_W: f32 = 270.0;
@@ -48,8 +63,23 @@ struct App {
     name: String,
     dir: PathBuf,
     version: String,
+}
+
+/// One app as its card shows it, whether it is installed or only in the app list.
+struct Card {
+    name: String,
+    title: String,
+    /// A few words under the title, and a line or two on the card.
+    kind: String,
+    about: String,
+    /// The installed version, or the listed one when it is not installed.
+    version: String,
+    installed: bool,
+    /// Whether the listed one runs on this computer.
+    runs_here: bool,
+    order: i64,
     color: Color32,
-    /// Its own logo (`adzim\icon.png`), once loaded; without one, its first letter on `color`.
+    /// Its own logo (`adzim\icon.png`), or the app list's; without one, its first letter on `color`.
     icon: Option<egui::TextureHandle>,
 }
 
@@ -71,7 +101,7 @@ impl SignIn {
             Self::In => ("Signed in", GREEN),
             Self::Out => ("Signed out", DIM),
             Self::Missing => ("Not installed", DIM),
-            Self::Unknown => ("Unknown", ERR),
+            Self::Unknown => ("Not checked", ERR),
         }
     }
 }
@@ -121,7 +151,7 @@ impl Login {
         if let Ok(mut s) = self.state.lock() {
             s.cancelled |= cancelled;
             if let Some(c) = s.child.as_mut() {
-                let _ = c.kill();
+                platform::end(c);
             }
         }
     }
@@ -133,6 +163,10 @@ impl Drop for Login {
         self.stop(true);
     }
 }
+
+/// Why ChatGPT can't be used yet: Codex is in the tools the apps share on Windows, and the Mac's owner gets it himself.
+const NO_CODEX: &str =
+    if MAC { "Codex is not on this Mac. Install it to use ChatGPT." } else { "Signing in to ChatGPT works after you install your first app." };
 
 /// A sign-in is given up after this long (Claude Code's download, up to [`INSTALL_MAX`], comes before it).
 const LOGIN_MAX: f64 = 10.0 * 60.0;
@@ -177,21 +211,30 @@ impl Accounts {
 
 const ACCOUNTS_EVERY: f64 = 2.0 * 60.0;
 const UPDATES_EVERY: f64 = 6.0 * 3600.0;
+/// Without the internet, the app list is asked for again this often.
+const OFFLINE_EVERY: f64 = 60.0;
 /// An app that was opened from here shows "Opening…" until it is seen running, at most this long.
 const OPENING_MAX: f64 = 20.0;
 const RECENT_H: f32 = 52.0;
 
-/// The apps' updates: what is there to get, and the one being installed.
+/// The app list, what it has for this computer, and the app being installed or updated.
 #[derive(Default)]
 struct Updates {
+    /// GitHub's list, or the one from last time.
+    list: Option<catalog::Catalog>,
+    /// Why GitHub's list did not come at the last check.
+    problem: Option<String>,
     found: Vec<update::Update>,
-    rx: Option<Receiver<Result<Vec<update::Update>, String>>>,
+    rx: Option<Receiver<catalog::News>>,
     checked_at: f64,
     /// Asked for with the button, so its answer is said even when there is nothing new.
     asked: bool,
-    /// The update being installed: its app, its version, and the work.
-    job: Option<(String, String, update::Job)>,
-    failed: String,
+    /// The app being installed or updated, and the work.
+    job: Option<(update::Update, update::Job)>,
+    /// The apps to do after it.
+    waiting: VecDeque<String>,
+    /// Why an app's last install, update or uninstall did not work.
+    failed: BTreeMap<String, String>,
 }
 
 impl Updates {
@@ -200,7 +243,12 @@ impl Updates {
     }
 
     fn progress(&self, name: &str) -> Option<update::Progress> {
-        self.job.as_ref().filter(|(n, ..)| n == name).map(|(.., j)| j.progress())
+        self.job.as_ref().filter(|(u, _)| u.name == name).map(|(_, j)| j.progress())
+    }
+
+    /// Being installed or updated, or about to be.
+    fn has(&self, name: &str) -> bool {
+        self.waiting.iter().any(|n| n == name) || self.job.as_ref().is_some_and(|(u, _)| u.name == name)
     }
 }
 
@@ -208,10 +256,15 @@ struct Hub {
     /// The logo, once loaded.
     robot: Option<egui::TextureHandle>,
     root: PathBuf,
+    /// The installed apps, and the cards: those and the listed ones.
     apps: Vec<App>,
+    cards: Vec<Card>,
     accounts: Accounts,
     note: String,
     updates: Updates,
+    /// The app to uninstall once that is confirmed, and whether that was asked in this very frame.
+    confirm_remove: Option<(String, bool)>,
+    removing: Option<(String, Receiver<Result<String, String>>)>,
     recent: Vec<recent::Recent>,
     recent_rx: Option<Receiver<Vec<recent::Recent>>>,
     running: running::Running,
@@ -223,83 +276,146 @@ struct Hub {
     focused: bool,
 }
 
+/// Seconds since the start, whatever happens to the computer's clock.
 fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
-/// Console programs (curl, PowerShell) run without a window.
-fn quiet(c: &mut std::process::Command) -> &mut std::process::Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c.stdin(std::process::Stdio::null())
-}
-
-/// The apps beside the hub, PremiereAI first.
+/// The apps installed beside the hub; on the Mac those of ours in the Applications folder.
 fn find_apps(root: &Path) -> Vec<App> {
+    // one is an app when its folder has its name: what is done with an app goes by that, and somebody's copy beside it
+    // ("WordAI - Copy") is not it
+    let named = |dir: &Path, name: &str| dir.file_name().and_then(|f| f.to_str()).and_then(platform::app_name).is_some_and(|f| f.eq_ignore_ascii_case(name));
+    // among everyone's apps on the Mac; AI Suite is not one of them
+    let ours = |name: &str| update::valid_name(name) && name != update::SUITE;
     let mut apps = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let dir = entry.path();
-        let Some(b) = std::fs::read_to_string(dir.join("adzim/build.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
+        let Some(b) =
+            std::fs::read_to_string(platform::adzim_dir(&dir).join("build.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        else {
             continue;
         };
         let name = b["app_name"].as_str().unwrap_or_default().to_string();
-        if name.is_empty() || (cfg!(windows) && !dir.join(format!("{name}.exe")).is_file()) {
+        if name.is_empty() || !platform::program(&dir, &name).is_file() || !named(&dir, &name) || (MAC && !ours(&name)) {
             continue;
         }
         let version = b["pai_version"].as_str().filter(|v| !v.is_empty()).or_else(|| b["version"].as_str()).unwrap_or("?").to_string();
-        // each logo's own colour, light enough to read on the dark cards
-        let color = if name.starts_with("Premiere") {
-            Color32::from_rgb(0xa5, 0x7d, 0xff)
-        } else if name.starts_with("Vector") {
-            Color32::from_rgb(0xff, 0x9a, 0x3d)
-        } else if name.starts_with("Word") {
-            Color32::from_rgb(0x5b, 0x9d, 0xff)
-        } else if name.starts_with("Effect") {
-            Color32::from_rgb(0xd4, 0x7a, 0xff)
-        } else if name.starts_with("Grid") {
-            Color32::from_rgb(0x35, 0xc9, 0x86)
-        } else if name.starts_with("Photo") {
-            Color32::from_rgb(0x3f, 0xa9, 0xff)
-        } else if name.starts_with("Audio") {
-            Color32::from_rgb(0x2f, 0xcf, 0xa4)
-        } else {
-            ACCENT
-        };
-        apps.push(App { name, dir, version, color, icon: None });
+        apps.push(App { name, dir, version });
     }
-    apps.sort_by_key(|a| (!a.name.starts_with("Premiere"), a.name.clone()));
+    apps.sort_by(|a, b| a.name.cmp(&b.name));
     apps
+}
+
+/// Each logo's own colour, light enough to read on the dark cards.
+fn app_color(name: &str) -> Color32 {
+    if name.starts_with("Premiere") {
+        Color32::from_rgb(0xa5, 0x7d, 0xff)
+    } else if name.starts_with("Vector") {
+        Color32::from_rgb(0xff, 0x9a, 0x3d)
+    } else if name.starts_with("Word") {
+        Color32::from_rgb(0x5b, 0x9d, 0xff)
+    } else if name.starts_with("Effect") {
+        Color32::from_rgb(0xd4, 0x7a, 0xff)
+    } else if name.starts_with("Grid") {
+        Color32::from_rgb(0x35, 0xc9, 0x86)
+    } else if name.starts_with("Photo") {
+        Color32::from_rgb(0x3f, 0xa9, 0xff)
+    } else if name.starts_with("Audio") {
+        Color32::from_rgb(0x2f, 0xcf, 0xa4)
+    } else {
+        ACCENT
+    }
+}
+
+/// The cards, without their icons: the installed apps first, then those in the list that are not; each in the list's
+/// order. An installed app the list does not name (or without a list) has the words this window knows for it.
+fn make_cards(apps: &[App], list: Option<&catalog::Catalog>) -> Vec<Card> {
+    let listed: Vec<&update::Package> = list.into_iter().flat_map(|l| l.apps()).collect();
+    let card = |name: &str, version: &str, installed: bool| {
+        let p = listed.iter().find(|p| p.name == name);
+        let (kind, about) = app_kind(name);
+        let or = |text: Option<&String>, other: &str| text.filter(|t| !t.is_empty()).map_or(other, |t| t).to_string();
+        Card {
+            name: name.to_string(),
+            title: or(p.map(|p| &p.title), name),
+            kind: or(p.map(|p| &p.tagline), kind),
+            about: or(p.map(|p| &p.description), about),
+            version: version.to_string(),
+            installed,
+            runs_here: p.is_none_or(|p| p.runs_here),
+            order: p.map_or(1000, |p| p.order),
+            color: app_color(name),
+            icon: None,
+        }
+    };
+    let more = listed.iter().filter(|p| !apps.iter().any(|a| a.name.eq_ignore_ascii_case(&p.name)));
+    let mut cards: Vec<Card> = apps.iter().map(|a| card(&a.name, &a.version, true)).chain(more.map(|p| card(&p.name, &p.version, false))).collect();
+    cards.sort_by_key(|c| (!c.installed, c.order, !c.name.starts_with("Premiere"), c.title.clone()));
+    cards
 }
 
 fn places(apps: &[App]) -> Vec<(String, PathBuf)> {
     apps.iter().map(|a| (a.name.clone(), a.dir.clone())).collect()
 }
 
-/// A tool the brains use: an app's own `tools\` or the one all apps share beside them first, then Claude Code's installer's `~/.local/bin`, then the PATH
-/// (as the brains' `exe()` finds it).
-fn tool_path(apps: &[App], name: &str) -> PathBuf {
-    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+/// A tool the brains use: an app's own `tools\` or the one all apps share in `root` first (it comes with the first app, and
+/// stays), then Claude Code's installer's `~/.local/bin`, then the PATH (as the brains' `exe()` finds it). On the Mac where
+/// the Mac apps look for it: they bring no tools.
+fn tool_path(root: Option<&Path>, apps: &[App], name: &str) -> PathBuf {
+    let file = platform::exe(name);
+    if MAC {
+        let path = platform::home().and_then(|h| mac::path(&h, std::env::var_os("PATH")));
+        let found = path.and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|p| p.is_file()));
+        return found.unwrap_or_else(|| PathBuf::from(name));
+    }
     let own = apps.iter().map(|a| a.dir.join("tools"));
-    let shared = apps.iter().filter_map(|a| a.dir.parent()).map(|d| d.join("tools"));
+    let shared = root.map(|r| r.join("tools"));
     if let Some(p) = own.chain(shared).map(|d| d.join(&file)).find(|p| p.is_file()) {
         return p;
     }
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-    if let Some(p) = home.map(|h| h.join(".local").join("bin").join(&file)).filter(|p| p.is_file()) {
+    if let Some(p) = platform::home().map(|h| h.join(".local").join("bin").join(&file)).filter(|p| p.is_file()) {
         return p;
     }
     PathBuf::from(name)
 }
 
+/// A sign-in tool that says nothing for this long is ended.
+const STATUS_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Runs a program to its end, at most `max`: whether it went well, and its output.
+fn output_within(mut c: std::process::Command, max: std::time::Duration) -> std::io::Result<(bool, Vec<u8>)> {
+    let until = std::time::Instant::now() + max;
+    let mut child = quiet(&mut c).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+    let (tx, rx) = channel();
+    if let Some(mut out) = child.stdout.take() {
+        // (never waited for: something the program started may hold on to its output)
+        std::thread::Builder::new().name("hub-status".into()).spawn(move || {
+            let mut all = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut out, &mut all);
+            let _ = tx.send(all);
+        })?;
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status.success(), rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_default()));
+        }
+        if std::time::Instant::now() >= until {
+            platform::end(&mut child);
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// A status command's answer: exit 0 is signed in.
-fn sign_in(exe: &Path, args: &[&str]) -> SignIn {
+fn sign_in(exe: &Path, args: &[&str], max: std::time::Duration) -> SignIn {
     let mut c = std::process::Command::new(exe);
     c.args(args);
-    match quiet(&mut c).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status() {
-        Ok(s) if s.success() => SignIn::In,
+    match output_within(c, max) {
+        Ok((true, _)) => SignIn::In,
         Ok(_) => SignIn::Out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SignIn::Missing,
         Err(_) => SignIn::Unknown,
@@ -319,13 +435,13 @@ fn account_line(email: &str, plan: &str) -> String {
 fn claude_account(exe: &Path) -> (SignIn, String) {
     let mut c = std::process::Command::new(exe);
     c.args(["auth", "status", "--json"]);
-    let out = match quiet(&mut c).stderr(std::process::Stdio::null()).output() {
+    let (went_well, out) = match output_within(c, STATUS_MAX) {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (SignIn::Missing, String::new()),
         Err(_) => return (SignIn::Unknown, String::new()),
     };
-    let j = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_default();
-    let signed = j["loggedIn"].as_bool().unwrap_or(out.status.success());
+    let j = serde_json::from_slice::<serde_json::Value>(&out).unwrap_or_default();
+    let signed = j["loggedIn"].as_bool().unwrap_or(went_well);
     if !signed {
         return (SignIn::Out, String::new());
     }
@@ -358,9 +474,7 @@ fn base64url(s: &str) -> Option<Vec<u8>> {
 /// ChatGPT's account, from Codex's own sign-in file (`CODEX_HOME` or ~/.codex, `auth.json`): the email and plan in its
 /// ID token. Only those two are read; nothing is sent anywhere.
 fn chatgpt_account() -> String {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".codex")));
+    let home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| platform::home().map(|h| h.join(".codex")));
     let Some(auth) = home.and_then(|h| std::fs::read_to_string(h.join("auth.json")).ok()) else { return String::new() };
     let j = serde_json::from_str::<serde_json::Value>(&auth).unwrap_or_default();
     let claims = j["tokens"]["id_token"]
@@ -373,20 +487,20 @@ fn chatgpt_account() -> String {
 }
 
 /// Signs out of both when `sign_out`, then reads both sign-ins and their accounts, in a thread: [Claude, ChatGPT].
-fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<[(SignIn, String); 2]>> {
-    let claude = tool_path(apps, "claude");
-    let codex = tool_path(apps, "codex");
+fn accounts_job(root: &Path, apps: &[App], sign_out: bool) -> Option<Receiver<[(SignIn, String); 2]>> {
+    let claude = tool_path(Some(root), apps, "claude");
+    let codex = tool_path(Some(root), apps, "codex");
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("hub-accounts".into())
         .spawn(move || {
             if sign_out {
                 // an answer other than 0 (already signed out, not installed) is fine: the status below is what counts
-                let _ = sign_in(&claude, &["auth", "logout"]);
-                let _ = sign_in(&codex, &["logout"]);
+                let _ = sign_in(&claude, &["auth", "logout"], STATUS_MAX);
+                let _ = sign_in(&codex, &["logout"], STATUS_MAX);
             }
             let c = claude_account(&claude);
-            let g = sign_in(&codex, &["login", "status"]);
+            let g = sign_in(&codex, &["login", "status"], STATUS_MAX);
             let g = (g, if g == SignIn::In { chatgpt_account() } else { String::new() });
             let _ = tx.send([c, g]);
         })
@@ -395,10 +509,10 @@ fn accounts_job(apps: &[App], sign_out: bool) -> Option<Receiver<[(SignIn, Strin
 }
 
 /// Starts a sign-in in a thread; with `test`, only asks the brain that is signed in for a word.
-fn start_login(apps: &[App], brain: Brain, test: bool) -> Login {
+fn start_login(root: &Path, apps: &[App], brain: Brain, test: bool) -> Login {
     let state = Arc::new(Mutex::new(LoginState { step: "Starting…".into(), ..LoginState::default() }));
     let st = state.clone();
-    let (claude, codex) = (tool_path(apps, "claude"), tool_path(apps, "codex"));
+    let (claude, codex) = (tool_path(Some(root), apps, "claude"), tool_path(Some(root), apps, "codex"));
     let spawned = std::thread::Builder::new().name("hub-login".into()).spawn(move || {
         let (status, why) = if test {
             let exe = if brain == Brain::Claude { &claude } else { &codex };
@@ -442,7 +556,7 @@ fn wait_child(st: &Arc<Mutex<LoginState>>, max: std::time::Duration) {
                 Some(c) => match c.try_wait() {
                     Ok(None) if std::time::Instant::now() < until => false,
                     Ok(None) => {
-                        let _ = c.kill();
+                        platform::end(c);
                         let _ = c.wait();
                         true
                     }
@@ -470,7 +584,7 @@ fn tool_output(st: &Arc<Mutex<LoginState>>, mut c: std::process::Command) -> std
         if s.cancelled
             && let Some(c) = s.child.as_mut()
         {
-            let _ = c.kill();
+            platform::end(c);
         }
     }
     let mut out = Vec::new();
@@ -481,7 +595,7 @@ fn tool_output(st: &Arc<Mutex<LoginState>>, mut c: std::process::Command) -> std
 
 /// Claude Code, installed when this computer has none, with Anthropic's own installer (into ~/.local/bin).
 fn install_claude(st: &Arc<Mutex<LoginState>>) -> Result<PathBuf, String> {
-    let c = if cfg!(windows) {
+    let c = if !MAC {
         let mut c = std::process::Command::new("powershell.exe");
         // its progress bar makes Windows PowerShell 5's downloads many times slower; an old Windows 10 has TLS 1.2 off
         let script = "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = \
@@ -489,12 +603,12 @@ fn install_claude(st: &Arc<Mutex<LoginState>>) -> Result<PathBuf, String> {
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]);
         c
     } else {
-        let mut c = std::process::Command::new("bash");
-        c.args(["-c", "curl -fsSL https://claude.ai/install.sh | bash"]);
+        let mut c = std::process::Command::new("/bin/bash");
+        c.args(["-c", "set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash"]);
         c
     };
     let said = tool_output(st, c).unwrap_or_else(|e| e.to_string());
-    let claude = tool_path(&[], "claude");
+    let claude = tool_path(None, &[], "claude");
     if runs(&claude) {
         return Ok(claude);
     }
@@ -555,7 +669,7 @@ fn sign_in_ended(why: &str) -> bool {
 
 /// When a brain's sign-in file was last written (none on a Mac for Claude, whose sign-in is in the Keychain).
 fn signed_at(brain: Brain) -> Option<std::time::SystemTime> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)?;
+    let home = platform::home()?;
     let dir = |var: &str, name: &str| std::env::var_os(var).map_or_else(|| home.join(name), PathBuf::from);
     let file = match brain {
         Brain::Claude => dir("CLAUDE_CONFIG_DIR", ".claude").join(".credentials.json"),
@@ -598,8 +712,8 @@ fn run_login(st: &Arc<Mutex<LoginState>>, brain: Brain, mut claude: PathBuf, cod
     let child = match c.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let tool = if brain == Brain::Claude { "Claude Code" } else { "Codex (the ChatGPT helper)" };
-            return (SignIn::Missing, format!("{tool} is not on this computer."));
+            let why = if brain == Brain::Claude { "Claude Code is not on this computer." } else { NO_CODEX };
+            return (SignIn::Missing, why.into());
         }
         Err(e) => return (SignIn::Unknown, format!("Could not start the sign-in: {e}")),
     };
@@ -631,29 +745,20 @@ fn run_login(st: &Arc<Mutex<LoginState>>, brain: Brain, mut claude: PathBuf, cod
     }
     // the tool ends by itself after a sign-in (Claude Code may still wait on its input: 5 s, then it is ended)
     wait_child(st, std::time::Duration::from_secs(5));
-    let after = sign_in(exe, status);
+    let after = sign_in(exe, status, STATUS_MAX);
     if after != SignIn::In || cancelled() {
         return (after, "The sign-in was not finished. Try again.".into());
     }
     (after, brain_answers(st, brain, exe))
 }
 
-fn open_url(url: &str) {
-    let mut c = std::process::Command::new(if cfg!(windows) { "explorer.exe" } else { "open" });
-    let _ = quiet(c.arg(url)).spawn();
-}
-
 impl Hub {
-    fn new() -> Self {
-        let root = std::env::var_os("AICLIENT_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)))
-            .unwrap_or_default();
+    fn new(root: PathBuf) -> Self {
         let apps = find_apps(&root);
         let accounts = Accounts {
             claude: SignIn::Checking,
             chatgpt: SignIn::Checking,
-            rx: accounts_job(&apps, false),
+            rx: accounts_job(&root, &apps, false),
             signing_out: false,
             confirm: false,
             checked_at: now(),
@@ -663,14 +768,17 @@ impl Hub {
             refused: [None; 2],
             who: Default::default(),
         };
-        let updates = Updates { rx: Some(update::check(&root, env!("CARGO_PKG_VERSION"))), checked_at: now(), ..Updates::default() };
+        let updates = Updates { rx: Some(catalog::check(&root)), checked_at: now(), ..Updates::default() };
         Self {
             recent_rx: recent::start(places(&apps), 8),
             running: running::Running::new(places(&apps)),
             root,
             apps,
+            cards: Vec::new(),
             accounts,
             updates,
+            confirm_remove: None,
+            removing: None,
             note: String::new(),
             robot: None,
             recent: Vec::new(),
@@ -706,69 +814,158 @@ impl Hub {
             self.focusing = None;
             self.note = if front { String::new() } else { format!("{name} is open, but its window is not ready yet.") };
         }
-        self.poll_updates(ctx);
+        self.poll_list(ctx);
+        self.poll_job(ctx);
+        self.poll_remove(ctx);
     }
 
-    fn poll_updates(&mut self, ctx: &egui::Context) {
-        let up = &mut self.updates;
-        if let Some(answer) = up.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            up.rx = None;
-            let asked = std::mem::take(&mut up.asked);
+    /// Looks again at what is installed and what the list has for it, after either changed.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let before = places(&self.apps);
+        self.apps = find_apps(&self.root);
+        if places(&self.apps) != before {
+            self.running = running::Running::new(places(&self.apps));
+            self.recent_rx = recent::start(places(&self.apps), 8);
+        }
+        self.updates.found = self.updates.list.as_ref().map(|l| l.offers(&self.root, env!("CARGO_PKG_VERSION"))).unwrap_or_default();
+        self.cards = make_cards(&self.apps, self.updates.list.as_ref());
+        self.load_icons(ctx);
+    }
+
+    /// Takes what a check of the app list found.
+    fn poll_list(&mut self, ctx: &egui::Context) {
+        while let Some(answer) = self.updates.rx.as_ref().map(Receiver::try_recv) {
             match answer {
-                Ok(list) => {
-                    if asked {
-                        self.note = if list.is_empty() { "Every app is up to date.".into() } else { String::new() };
-                    }
-                    up.found = list;
+                Ok(catalog::News::Saved(list)) if self.updates.list.is_none() => {
+                    self.updates.list = Some(list);
+                    self.refresh(ctx);
                 }
-                // offline, or nothing published: only worth saying to someone who asked
-                Err(e) if !asked && (e == update::OFFLINE || e == update::NOT_PUBLISHED) => {}
-                Err(e) => self.note = e,
+                Ok(catalog::News::Saved(_)) => {}
+                Ok(catalog::News::List(answer)) => {
+                    let asked = std::mem::take(&mut self.updates.asked);
+                    self.updates.problem = answer.as_ref().err().cloned();
+                    if let Ok(list) = answer {
+                        self.updates.list = Some(list);
+                    }
+                    // a repair may have brought an app back, whatever the answer
+                    self.refresh(ctx);
+                    if asked {
+                        let none = self.updates.problem.is_none() && self.updates.found.iter().all(|u| u.fresh);
+                        self.note = if none { "Every app is up to date.".into() } else { String::new() };
+                    }
+                }
+                Ok(catalog::News::Icon) => self.load_icons(ctx),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.updates.rx = None,
             }
         }
-        let end = up.job.as_ref().map(|(.., j)| j.progress());
-        match end {
-            Some(update::Progress::Done) => {
-                if let Some((name, version, _)) = up.job.take() {
-                    self.note = if name == "tools" { "The Agent's tools are updated.".into() } else { format!("{name} is updated to version {version}.") };
-                }
-                self.apps = find_apps(&self.root);
-                self.load_icons(ctx);
-                self.running = running::Running::new(places(&self.apps));
-                self.check_updates(false);
-            }
-            Some(update::Progress::Failed(why)) => {
-                let cancelled = up.job.take().is_none() || why == update::CANCELLED;
-                up.failed = if cancelled { String::new() } else { why };
-            }
-            Some(_) => {}
-            None if up.rx.is_none() && now() - up.checked_at > UPDATES_EVERY => self.check_updates(false),
-            None => {}
+        let offline = self.updates.problem.as_deref() == Some(update::OFFLINE);
+        let every = if offline { OFFLINE_EVERY } else { UPDATES_EVERY };
+        if self.updates.job.is_none() && now() - self.updates.checked_at > every {
+            self.check_updates(false);
         }
     }
 
     fn check_updates(&mut self, asked: bool) {
         let up = &mut self.updates;
         up.asked = asked;
-        up.failed.clear();
         up.checked_at = now();
-        up.rx = Some(update::check(&self.root, env!("CARGO_PKG_VERSION")));
+        up.rx = Some(catalog::check(&self.root));
         if asked {
+            up.failed.clear();
             self.note = "Checking for updates…".into();
         }
     }
 
+    /// Takes the end of an install or update, and starts the next one.
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        match self.updates.job.as_ref().map(|(_, j)| j.progress()) {
+            Some(update::Progress::Done) => {
+                if let Some((u, job)) = self.updates.job.take() {
+                    let title = self.title(&u.name);
+                    let done = if u.fresh { "installed.".to_string() } else { format!("updated to version {}.", u.version) };
+                    self.note = match u.name.as_str() {
+                        update::TOOLS => "The Agent's tools are ready.".into(),
+                        _ => format!("{title} is {done} {}", job.note()).trim_end().to_string(),
+                    };
+                    self.refresh(ctx);
+                    // Codex, for ChatGPT, comes with the tools
+                    if (u.brings_tools() || u.name == update::TOOLS) && self.accounts.rx.is_none() && self.accounts.login.is_none() {
+                        self.accounts.rx = accounts_job(&self.root, &self.apps, false);
+                        self.accounts.checked_at = now();
+                    }
+                }
+            }
+            Some(update::Progress::Failed(why)) => {
+                if let Some((u, _)) = self.updates.job.take()
+                    && why != update::CANCELLED
+                {
+                    if update::stops_all(&why) {
+                        self.updates.waiting.clear();
+                    }
+                    if why == update::GONE && self.updates.rx.is_none() {
+                        self.check_updates(false);
+                    }
+                    self.updates.failed.insert(u.name, why);
+                }
+            }
+            Some(_) => return,
+            None => {}
+        }
+        if let Some(next) = self.updates.waiting.pop_front() {
+            self.install(&next);
+        }
+    }
+
+    fn title(&self, name: &str) -> String {
+        self.cards.iter().find(|c| c.name == name).map_or(name, |c| &c.title).to_string()
+    }
+
+    /// Installs or updates an app, after the one that is being done; for AI Suite itself, opens its page.
     fn install(&mut self, name: &str) {
         let up = &mut self.updates;
         let Some(u) = up.of(name).cloned() else { return };
-        match &u.page {
-            Some(page) => open_url(page),
-            None if up.job.is_none() => {
-                up.failed.clear();
-                self.note.clear();
-                up.job = Some((u.name.clone(), u.version.clone(), update::start(self.root.clone(), u)));
+        if u.page.is_some() || u.old_suite {
+            open_url(update::PAGE);
+        } else if up.job.is_none() {
+            up.failed.remove(name);
+            self.note.clear();
+            up.job = Some((u.clone(), update::start(self.root.clone(), u)));
+        } else if !up.has(name) {
+            up.failed.remove(name);
+            up.waiting.push_back(u.name);
+        }
+    }
+
+    fn poll_remove(&mut self, ctx: &egui::Context) {
+        let Some((name, end)) = self.removing.as_ref().and_then(|(n, rx)| rx.try_recv().ok().map(|e| (n.clone(), e))) else { return };
+        self.removing = None;
+        match end {
+            Ok(note) => {
+                let note = if note.is_empty() { "Your projects and files are still there." } else { &note };
+                self.note = format!("{} is uninstalled. {note}", self.title(&name));
+                self.refresh(ctx);
             }
-            None => {}
+            Err(why) => {
+                self.updates.failed.insert(name, why);
+            }
+        }
+    }
+
+    /// Asks before an app is uninstalled; one that is open must be closed first.
+    fn ask_remove(&mut self, name: String) {
+        self.updates.failed.remove(&name);
+        if self.open_now.contains(&name) {
+            self.updates.failed.insert(name.clone(), update::close_first(&name));
+        } else {
+            self.confirm_remove = Some((name, true));
+        }
+    }
+
+    fn remove(&mut self, name: String) {
+        self.confirm_remove = None;
+        if self.removing.is_none() && !self.updates.has(&name) {
+            self.removing = Some((name.clone(), remove::start(&self.root, &name)));
         }
     }
 
@@ -793,7 +990,7 @@ impl Hub {
                 (brain, why)
             });
             // both again, fresh (a check started before the sign-in ended would show it signed out)
-            a.rx = accounts_job(&self.apps, false);
+            a.rx = accounts_job(&self.root, &self.apps, false);
             a.checked_at = now();
         } else if let Some(l) = &a.login
             && match l.state.lock().ok().and_then(|s| s.page_at) {
@@ -816,7 +1013,8 @@ impl Hub {
             a.checked_at = now();
             if a.signing_out {
                 a.signing_out = false;
-                let still: Vec<&str> = [("Claude", c), ("ChatGPT", g)].into_iter().filter(|(_, s)| *s == SignIn::In).map(|(n, _)| n).collect();
+                let still: Vec<&str> =
+                    [("Claude", c), ("ChatGPT", g)].into_iter().filter(|(_, s)| matches!(s, SignIn::In | SignIn::Unknown)).map(|(n, _)| n).collect();
                 a.note = if still.is_empty() {
                     "Signed out of Claude and ChatGPT for every app on this computer.".into()
                 } else {
@@ -826,7 +1024,7 @@ impl Hub {
         }
         // (not during an update: a check runs Codex, and the shared tools could not be replaced)
         if a.rx.is_none() && a.login.is_none() && self.updates.job.is_none() && now() - a.checked_at > ACCOUNTS_EVERY {
-            a.rx = accounts_job(&self.apps, false);
+            a.rx = accounts_job(&self.root, &self.apps, false);
             a.checked_at = now();
         }
     }
@@ -840,7 +1038,7 @@ impl Hub {
         a.confirm = false;
         a.note.clear();
         a.failed = None;
-        a.login = Some(start_login(&self.apps, brain, test));
+        a.login = Some(start_login(&self.root, &self.apps, brain, test));
     }
 
     fn sign_out(&mut self) {
@@ -848,7 +1046,7 @@ impl Hub {
         a.confirm = false;
         a.note.clear();
         a.failed = None;
-        a.rx = accounts_job(&self.apps, true);
+        a.rx = accounts_job(&self.root, &self.apps, true);
         a.signing_out = a.rx.is_some();
         if a.signing_out {
             a.claude = SignIn::Checking;
@@ -863,17 +1061,25 @@ impl Hub {
     /// twice; with a file its launcher runs all the same, and decides what becomes of it.
     fn open(&mut self, name: &str, file: Option<&Path>) {
         let Some(a) = self.apps.iter().find(|a| a.name == name) else { return };
-        if self.opening.as_ref().is_some_and(|(n, _)| n == name) || self.updates.progress(name).is_some() {
+        if self.opening.as_ref().is_some_and(|(n, _)| n == name)
+            || self.updates.progress(name).is_some()
+            || self.removing.as_ref().is_some_and(|(n, _)| n == name)
+        {
             return;
         }
         if file.is_none() && self.open_now.contains(name) {
             self.focusing = running::focus(&a.dir).map(|rx| (a.name.clone(), rx));
             return;
         }
-        let mut c = std::process::Command::new(a.dir.join(format!("{}.exe", a.name)));
-        c.current_dir(&a.dir).args(file);
-        self.note = match c.spawn() {
-            Ok(_) => {
+        let takes = (MAC && self.open_now.contains(name)).then(|| recent::takes(&a.dir));
+        if takes == Some(platform::Takes::Nothing) {
+            self.focusing = None;
+            let _ = running::focus(&a.dir);
+            self.note = format!("{} is open already. Open the file from its own File menu.", a.name);
+            return;
+        }
+        self.note = match platform::start(platform::launch(&a.dir, &a.name, file, takes)) {
+            Ok(()) => {
                 if !self.open_now.contains(name) {
                     self.opening = Some((a.name.clone(), now()));
                 }
@@ -911,20 +1117,41 @@ fn texture(ctx: &egui::Context, name: &str, png: &[u8]) -> Option<egui::TextureH
     Some(ctx.load_texture(name, img, options))
 }
 
-/// Windows' own fonts, read from this PC (none is carried in the exe); without them egui's stay in use.
+/// A font of the system's own: its file, the font in it (a `.ttc` has several), and how bold (a font of today's Mac has
+/// every weight in one file).
+type SystemFont = (&'static str, u32, Option<f32>);
+
+/// The folder and the first choices for text, titles and capitals.
+const FONTS: (&str, [&[SystemFont]; 3]) = if MAC {
+    (
+        "/System/Library/Fonts",
+        [
+            &[("SFNS.ttf", 0, None), ("HelveticaNeue.ttc", 0, None), ("Helvetica.ttc", 0, None)],
+            &[("SFNS.ttf", 0, Some(700.0)), ("HelveticaNeue.ttc", 1, None), ("Helvetica.ttc", 1, None)],
+            &[("SFNSMono.ttf", 0, None), ("Menlo.ttc", 0, None)],
+        ],
+    )
+} else {
+    ("Fonts", [&[("segoeui.ttf", 0, None)], &[("segoeuib.ttf", 0, None), ("seguisb.ttf", 0, None)], &[("CascadiaMono.ttf", 0, None), ("consola.ttf", 0, None)]])
+};
+
+/// The system's own fonts, read from this computer (none is carried in the program); without them egui's stay in use.
 fn set_fonts(ctx: &egui::Context) {
-    let dir = std::env::var_os("WINDIR").map(|w| PathBuf::from(w).join("Fonts")).unwrap_or_default();
+    // (the Mac's folder is a whole path, which stands on its own)
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_default().join(FONTS.0);
     let mut fonts = egui::FontDefinitions::default();
     let title = egui::FontFamily::Name("title".into());
     let plain = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
     fonts.families.insert(title.clone(), plain);
-    for (family, files) in [
-        (egui::FontFamily::Proportional, &["segoeui.ttf"][..]),
-        (title, &["segoeuib.ttf", "seguisb.ttf"][..]),
-        (egui::FontFamily::Monospace, &["CascadiaMono.ttf", "consola.ttf"][..]),
-    ] {
-        if let Some((name, bytes)) = files.iter().find_map(|f| std::fs::read(dir.join(f)).ok().map(|b| (f.to_string(), b))) {
-            fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+    for (family, files) in [egui::FontFamily::Proportional, title, egui::FontFamily::Monospace].into_iter().zip(FONTS.1) {
+        let read = |(file, index, weight): &SystemFont| std::fs::read(dir.join(file)).ok().map(|b| (format!("{file} {index} {weight:?}"), b, *index, *weight));
+        if let Some((name, bytes, index, weight)) = files.iter().find_map(read) {
+            let mut font = egui::FontData::from_owned(bytes);
+            font.index = index;
+            if let Some(w) = weight {
+                font.tweak.coords.push(b"wght", w);
+            }
+            fonts.font_data.insert(name.clone(), Arc::new(font));
             fonts.families.entry(family).or_default().insert(0, name);
         }
     }
@@ -1002,8 +1229,13 @@ fn focus_ring(ui: &egui::Ui, resp: &egui::Response) {
 
 /// A button drawn as spaced capitals only.
 fn text_btn(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    named_text_btn(ui, text, text)
+}
+
+/// One whose name for screen readers says more than its label.
+fn named_text_btn(ui: &mut egui::Ui, text: &str, name: &str) -> egui::Response {
     let resp = ui.add(egui::Button::new(caps(text, DIM)).frame(false));
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     focus_ring(ui, &resp);
     if resp.hovered() {
         ui.painter().hline(resp.rect.x_range(), resp.rect.bottom(), egui::Stroke::new(1.0, DIM));
@@ -1011,7 +1243,7 @@ fn text_btn(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The window's own buttons (it has no title bar of Windows' own).
+/// The window's own buttons on Windows (it has no title bar of Windows' own; on the Mac the system draws them).
 #[derive(Clone, Copy, PartialEq)]
 enum WinBtn {
     Close,
@@ -1049,6 +1281,9 @@ fn window_button(ui: &mut egui::Ui, kind: WinBtn) -> egui::Response {
 
 /// The setup's uninstaller beside the hub (Inno Setup's `unins000.exe`), if it was installed with the setup.
 fn uninstaller(root: &Path) -> Option<PathBuf> {
+    if MAC {
+        return None;
+    }
     let mut found: Vec<PathBuf> = std::fs::read_dir(root)
         .ok()?
         .flatten()
@@ -1062,7 +1297,7 @@ fn uninstaller(root: &Path) -> Option<PathBuf> {
     found.pop()
 }
 
-/// What each app is for: a few words under its name, and a line on its card.
+/// What the first seven apps are for, when no app list says it: a few words under the name, and a line on the card.
 fn app_kind(name: &str) -> (&'static str, &'static str) {
     if name.starts_with("Premiere") {
         ("Video editing", "Cut, colour and finish your videos, with an Agent that edits beside you.")
@@ -1088,8 +1323,14 @@ fn app_kind(name: &str) -> (&'static str, &'static str) {
 struct Clicks {
     open: Option<String>,
     recent: Option<usize>,
+    /// An app to install or update.
     update: Option<String>,
+    /// The one being installed, and one that only waits for its turn.
     cancel_update: bool,
+    cancel_waiting: Option<String>,
+    ask_remove: Option<String>,
+    remove: Option<String>,
+    keep: bool,
     check_updates: bool,
     /// A brain to sign in to, or (true) to test.
     sign_in: Option<(Brain, bool)>,
@@ -1126,21 +1367,30 @@ fn across(ui: &mut egui::Ui, r: egui::Rect, id: impl std::hash::Hash + std::fmt:
 }
 
 impl Hub {
-    /// The logo, and each app's own: `adzim\icon.png` in its folder (adzim/build-windows.ps1 puts it there).
+    /// The logo, and each app's own: `adzim\icon.png` in its folder (adzim/build-windows.ps1 puts it there; on the Mac
+    /// its `.icns`), or the app list's.
     fn load_icons(&mut self, ctx: &egui::Context) {
-        self.robot = texture(ctx, "robot", ROBOT);
-        for a in &mut self.apps {
-            a.icon = std::fs::read(a.dir.join("adzim/icon.png")).ok().and_then(|b| texture(ctx, &a.name, &b));
+        if self.robot.is_none() {
+            self.robot = texture(ctx, "robot", ROBOT);
+        }
+        let data = catalog::data_dir();
+        for c in self.cards.iter_mut().filter(|c| c.icon.is_none()) {
+            let own = self.apps.iter().find(|a| a.name == c.name).and_then(|a| platform::icon(&a.dir, &a.name));
+            let listed = || {
+                let p = self.updates.list.as_ref()?.apps().find(|p| p.name == c.name)?;
+                texture(ctx, &c.name, &catalog::icon(data.as_deref()?, p)?)
+            };
+            c.icon = own.and_then(|b| texture(ctx, &c.name, &b)).or_else(listed);
         }
     }
 
     /// The bar along the top: logo, name, version, and the window's buttons. It moves the window.
     fn top_bar(&self, ui: &mut egui::Ui, bar: egui::Rect, clicks: &mut Clicks) {
         let ctx = ui.ctx().clone();
-        let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let (max, whole) = ui.input(|i| (i.viewport().maximized.unwrap_or(false), i.viewport().fullscreen.unwrap_or(false)));
         let grab = ui.interact(bar, ui.scope_id().with("move"), egui::Sense::click_and_drag());
         // the window's own edges resize it instead
-        let on_edge = ui.input(|i| i.pointer.press_origin()).is_some_and(|at| !max && resize_edge(ui.ctx().content_rect(), at).is_some());
+        let on_edge = !MAC && ui.input(|i| i.pointer.press_origin()).is_some_and(|at| !max && resize_edge(ui.ctx().content_rect(), at).is_some());
         if grab.drag_started() && !on_edge {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
@@ -1149,12 +1399,16 @@ impl Hub {
         }
         across(ui, bar, "bar", |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(PAD);
+            // (the whole screen has no title bar)
+            ui.add_space(if MAC && !whole { MAC_BUTTONS } else { PAD });
             ui.label(RichText::new("AI SUITE").font(title_font(14.0)).extra_letter_spacing(2.0).color(TEXT));
             ui.add_space(PAD);
             ui.painter().vline(ui.cursor().left(), bar.y_range(), egui::Stroke::new(1.0, LINE));
             ui.add_space(PAD);
             ui.label(caps(concat!("v", env!("CARGO_PKG_VERSION")), DIM));
+            if MAC {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 clicks.close |= window_button(ui, WinBtn::Close).clicked();
                 if window_button(ui, WinBtn::Maximize).clicked() {
@@ -1187,75 +1441,149 @@ impl Hub {
         });
     }
 
-    fn app_card(&self, ui: &mut egui::Ui, r: egui::Rect, i: usize, a: &App, clicks: &mut Clicks) {
+    fn app_card(&self, ui: &mut egui::Ui, r: egui::Rect, c: &Card, clicks: &mut Clicks) {
         let hot = ui.rect_contains_pointer(r);
-        let (head, body) = card_frame(ui.painter(), r, hot.then_some(a.color));
-        let (kind, about) = app_kind(&a.name);
-        let open = self.open_now.contains(&a.name);
-        let opening = self.opening.as_ref().is_some_and(|(n, _)| *n == a.name);
-        let update = self.updates.of(&a.name);
-        let work = self.updates.progress(&a.name);
-        across(ui, head, ("head", i), |ui| {
-            ui.label(caps(&format!("v{}", a.version), if hot { TEXT } else { DIM }));
+        let (head, body) = card_frame(ui.painter(), r, hot.then_some(c.color));
+        let open = self.open_now.contains(&c.name);
+        let offer = self.updates.of(&c.name);
+        let busy = self.updates.has(&c.name);
+        across(ui, head, ("head", &c.name), |ui| {
+            ui.label(caps(&format!("v{}", c.version), if hot { TEXT } else { DIM }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if open {
                     ui.label(caps("Open now", GREEN));
                     let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.5, GREEN);
-                } else if update.is_some() && work.is_none() {
-                    ui.label(caps("Update ready", a.color));
+                } else if !c.installed && !c.runs_here {
+                    ui.label(caps("Not for this Mac", DIM));
+                } else if !c.installed {
+                    ui.label(caps("Not installed", DIM));
+                } else if offer.is_some() && !busy {
+                    ui.label(caps("Update ready", c.color));
                 }
             });
         });
-        ui.scope_builder(egui::UiBuilder::new().id_salt(("app", i)).max_rect(body), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().id_salt(("app", &c.name)).max_rect(body), |ui| {
+            if let Some((_, first)) = self.confirm_remove.as_ref().filter(|(n, _)| *n == c.name) {
+                confirm_remove(ui, c, *first, clicks);
+                return;
+            }
             ui.horizontal(|ui| {
                 let (tile, _) = ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
-                if let Some(t) = &a.icon {
+                if let Some(t) = &c.icon {
                     image(ui.painter(), t, tile.expand(4.0)); // the logos carry a margin
                 } else {
-                    let letter = a.name.chars().next().unwrap_or('?');
-                    ui.painter().rect_filled(tile, CornerRadius::same(11), a.color);
+                    let letter = c.title.chars().next().unwrap_or('?');
+                    ui.painter().rect_filled(tile, CornerRadius::same(11), c.color);
                     ui.painter().text(tile.center(), egui::Align2::CENTER_CENTER, letter, title_font(22.0), Color32::WHITE);
                 }
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.add_space(3.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(two_tone(&a.name, 19.0, a.color));
-                    ui.label(RichText::new(kind).font(FontId::proportional(12.5)).color(DIM));
+                    ui.add(egui::Label::new(two_tone(&c.title, 19.0, c.color)).truncate());
+                    ui.add(egui::Label::new(RichText::new(&c.kind).font(FontId::proportional(12.5)).color(DIM)).truncate());
                 });
             });
             ui.add_space(8.0);
-            ui.label(RichText::new(about).font(FontId::proportional(13.0)).color(SOFT));
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                if let Some(p) = &work {
-                    clicks.cancel_update |= update_row(ui, p, a.color, &a.name);
-                    return;
+            match self.updates.failed.get(&c.name) {
+                Some(why) => {
+                    // an installed app's card has a line more under it
+                    let resp = rows(ui, why, if c.installed { 2 } else { 3 }, ERR);
+                    ui.ctx().accesskit_node_builder(resp.id, |n| n.set_live(egui::accesskit::Live::Polite));
                 }
-                let label = if opening {
-                    "Opening…"
-                } else if open {
-                    "Show window"
-                } else {
-                    "Open"
-                };
-                // an update takes the right of the row; one at a time
-                let update = update.filter(|_| self.updates.job.is_none());
-                let w = if update.is_some() { (body.width() - 8.0) / 2.0 } else { body.width() };
-                ui.allocate_ui_with_layout(vec2(body.width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui.add_enabled_ui(!opening, |ui| btn(ui, label, true, w, &format!("{label} {}", a.name))).inner.clicked() {
-                        clicks.open = Some(a.name.clone());
-                    }
-                    if let Some(u) = update {
-                        let b = btn(ui, "Update", false, w, &format!("Update {} to version {}", a.name, u.version));
-                        if b.on_hover_text(format!("Version {}: {} to download, {} on the disk", u.version, megabytes(u.size), megabytes(u.unpacked))).clicked()
-                        {
-                            clicks.update = Some(a.name.clone());
-                        }
-                    }
+                None => {
+                    rows(ui, &c.about, 2, SOFT);
+                }
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| self.card_actions(ui, c, offer, clicks));
+        });
+    }
+
+    /// The foot of an app's card, from the bottom up: its buttons or the work under way, then a line about the app.
+    fn card_actions(&self, ui: &mut egui::Ui, c: &Card, offer: Option<&update::Update>, clicks: &mut Clicks) {
+        if let Some(p) = self.updates.progress(&c.name) {
+            clicks.cancel_update |= update_row(ui, &p, c.color, &c.title);
+            return;
+        }
+        let removing = self.removing.as_ref().is_some_and(|(n, _)| *n == c.name);
+        if removing || self.updates.has(&c.name) {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                if !removing && btn(ui, "Cancel", false, 0.0, &format!("Cancel installing {}", c.title)).clicked() {
+                    clicks.cancel_waiting = Some(c.name.clone());
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new(if removing { "Uninstalling…" } else { "Waiting for its turn…" }).font(FontId::proportional(12.5)).color(SOFT));
                 });
             });
+            return;
+        }
+        let full = ui.available_width();
+        if !c.installed {
+            let Some(u) = offer else {
+                if !c.runs_here {
+                    ui.add_enabled_ui(false, |ui| btn(ui, update::NOT_THIS_MAC, false, full, &format!("{}: {}", update::NOT_THIS_MAC, c.title)));
+                    ui.add(
+                        egui::Label::new(RichText::new("It needs a Mac with Apple silicon (M1 or newer).").font(FontId::proportional(12.0)).color(DIM))
+                            .truncate(),
+                    );
+                }
+                return;
+            };
+            let failed = self.updates.failed.contains_key(&c.name);
+            let label = if u.old_suite {
+                update::OLD_SUITE
+            } else if failed {
+                "Try again"
+            } else {
+                "Install"
+            };
+            let name =
+                if u.old_suite { format!("{label}, to install {}", c.title) } else { format!("{label}: {}, {} to download", c.title, megabytes(u.size)) };
+            if btn(ui, label, true, full, &name).on_hover_text(sizes(u)).clicked() {
+                clicks.update = Some(c.name.clone());
+            }
+            if !failed {
+                let with = if u.brings_tools() { "shared tools included".to_string() } else { format!("{} on the disk", megabytes(u.unpacked)) };
+                let line = format!("{} to download, {with}", megabytes(u.size));
+                ui.add(egui::Label::new(RichText::new(line).font(FontId::proportional(12.0)).color(DIM)).truncate()).on_hover_text(sizes(u));
+            }
+            return;
+        }
+        let opening = self.opening.as_ref().is_some_and(|(n, _)| *n == c.name);
+        let label = if opening {
+            "Opening…"
+        } else if self.open_now.contains(&c.name) {
+            "Show window"
+        } else {
+            "Open"
+        };
+        // an update takes the right of the row
+        let update = offer.filter(|u| !u.old_suite);
+        let w = if update.is_some() { (full - 8.0) / 2.0 } else { full };
+        ui.allocate_ui_with_layout(vec2(full, 36.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if ui.add_enabled_ui(!opening, |ui| btn(ui, label, true, w, &format!("{label} {}", c.title))).inner.clicked() {
+                clicks.open = Some(c.name.clone());
+            }
+            if let Some(u) = update
+                && btn(ui, "Update", false, w, &format!("Update {} to version {}", c.title, u.version)).on_hover_text(sizes(u)).clicked()
+            {
+                clicks.update = Some(c.name.clone());
+            }
+        });
+        ui.allocate_ui_with_layout(vec2(full, 18.0), Layout::right_to_left(Align::Center), |ui| {
+            if named_text_btn(ui, "Uninstall", &format!("Uninstall {}", c.title)).clicked() {
+                clicks.ask_remove = Some(c.name.clone());
+            }
+            if offer.is_some_and(|u| u.old_suite) {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let b = named_text_btn(ui, update::OLD_SUITE, &format!("{}, to update {}", update::OLD_SUITE, c.title));
+                    if b.on_hover_text("The new version needs a newer AI Suite").clicked() {
+                        clicks.update = Some(c.name.clone());
+                    }
+                });
+            }
         });
     }
 
@@ -1311,15 +1639,15 @@ impl Hub {
         ui.add_space(8.0);
         ui.label(caps("Recent projects", DIM));
         ui.add_space(6.0);
-        let (cols, w) = columns(ui.available_width() - 1.0, self.apps.len() + 1);
+        let (cols, w) = columns(ui.available_width() - 1.0, self.cards.len() + 1);
         let shown = self.recent.len().min(if cols == 1 { 3 } else { cols });
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), RECENT_H * shown.div_ceil(cols) as f32 + 1.0), egui::Sense::hover());
         for (i, f) in self.recent.iter().take(shown).enumerate() {
             let at = all.min + vec2((i % cols) as f32 * w + 0.5, (i / cols) as f32 * RECENT_H + 0.5);
             let r = egui::Rect::from_min_size(at, vec2(w, RECENT_H));
             let resp = ui.interact(r, ui.scope_id().with(("recent", i)), egui::Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, open in {}", f.title, f.app)));
-            let app = self.apps.iter().find(|a| a.name == f.app);
+            let app = self.cards.iter().find(|a| a.name == f.app);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, open in {}", f.title, app.map_or(&f.app, |a| &a.title))));
             let color = app.map_or(ACCENT, |a| a.color);
             let p = ui.painter();
             if resp.hovered() || resp.has_focus() {
@@ -1338,7 +1666,7 @@ impl Hub {
             ui.scope_builder(egui::UiBuilder::new().id_salt(("recent-text", i)).max_rect(text), |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.add(egui::Label::new(RichText::new(&f.title).font(FontId::proportional(13.5)).color(TEXT)).truncate());
-                ui.add(egui::Label::new(RichText::new(&f.app).font(FontId::proportional(11.5)).color(DIM)).truncate());
+                ui.add(egui::Label::new(RichText::new(app.map_or(&f.app, |a| &a.title)).font(FontId::proportional(11.5)).color(DIM)).truncate());
             });
             focus_ring(ui, &resp);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(f.path.to_string_lossy());
@@ -1351,9 +1679,16 @@ impl Hub {
 
     /// Updates with no card of their own: AI Suite itself, and the tools all apps share.
     fn suite_updates(&self, ui: &mut egui::Ui, clicks: &mut Clicks) {
-        for u in self.updates.found.iter().filter(|u| !self.apps.iter().any(|a| a.name == u.name)) {
-            let (what, verb) =
-                if u.page.is_some() { (format!("AI Suite {} is out.", u.version), "Get it") } else { ("The Agent's tools have an update.".into(), "Update") };
+        for u in self.updates.found.iter().filter(|u| !self.cards.iter().any(|c| c.name == u.name)) {
+            let (what, verb) = if u.page.is_some() {
+                (format!("AI Suite {} is out.", u.version), "Get it")
+            } else if u.old_suite {
+                ("The Agent's tools have an update.".into(), update::OLD_SUITE)
+            } else if u.fresh {
+                ("The Agent's tools are missing.".into(), "Install")
+            } else {
+                ("The Agent's tools have an update.".into(), "Update")
+            };
             ui.add_space(12.0);
             if let Some(p) = self.updates.progress(&u.name) {
                 clicks.cancel_update |= update_row(ui, &p, VIOLET, "the Agent's tools");
@@ -1361,21 +1696,44 @@ impl Hub {
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{what} {} to download.", megabytes(u.size))).font(FontId::proportional(13.0)).color(SOFT));
-                if (u.page.is_some() || self.updates.job.is_none()) && btn(ui, verb, false, 0.0, &format!("{verb}: {what}")).clicked() {
+                if !self.updates.has(&u.name) && btn(ui, verb, false, 0.0, &format!("{verb}: {what}")).clicked() {
                     clicks.update = Some(u.name.clone());
                 }
             });
+            notice(ui, self.updates.failed.get(&u.name).map_or("", |w| w), ERR);
         }
+    }
+
+    /// One line above the cards while the app list is not GitHub's own: it is being loaded, or it could not be.
+    fn list_line(&self, ui: &mut egui::Ui, clicks: &mut Clicks) {
+        let up = &self.updates;
+        let checking = up.rx.is_some();
+        let (text, color) = match (&up.problem, &up.list) {
+            (Some(why), Some(_)) => (format!("{why} This is the app list saved last time."), SOFT),
+            (Some(why), None) => (format!("The list of apps to install could not be loaded. {why}"), ERR),
+            (None, None) => ("Loading the list of apps…".to_string(), DIM),
+            (None, Some(_)) => return,
+        };
+        ui.horizontal(|ui| {
+            let resp = ui.label(RichText::new(text).font(FontId::proportional(13.0)).color(color));
+            ui.ctx().accesskit_node_builder(resp.id, |n| n.set_live(egui::accesskit::Live::Polite));
+            if checking {
+                ui.add(egui::Spinner::new().size(14.0).color(DIM));
+            } else if btn(ui, "Retry", false, 0.0, "Retry loading the app list").clicked() {
+                clicks.check_updates = true;
+            }
+        });
+        ui.add_space(8.0);
     }
 
     /// The apps' cards and the accounts' card, as many across as fit.
     fn cards(&mut self, ui: &mut egui::Ui, clicks: &mut Clicks) {
-        let n = self.apps.len() + 1;
+        let n = self.cards.len() + 1;
         let (cols, w) = columns(ui.available_width() - 1.0, n);
         let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), CARD_H * n.div_ceil(cols) as f32 + 1.0), egui::Sense::hover());
         let place = |i: usize| egui::Rect::from_min_size(all.min + vec2((i % cols) as f32 * w + 0.5, (i / cols) as f32 * CARD_H + 0.5), vec2(w, CARD_H));
-        for (i, a) in self.apps.iter().enumerate() {
-            self.app_card(ui, place(i), i, a, clicks);
+        for (i, c) in self.cards.iter().enumerate() {
+            self.app_card(ui, place(i), c, clicks);
         }
         self.accounts_card(ui, place(n - 1), clicks);
         // the cards' own contents left the cursor inside the last one: what follows goes under them all
@@ -1394,7 +1752,8 @@ impl Hub {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
-                clicks.uninstall |= text_btn(ui, "Uninstall…").clicked();
+                let what = if MAC { "Uninstall AI Suite: how to" } else { "Uninstall AI Suite and every app" };
+                clicks.uninstall |= named_text_btn(ui, "Uninstall…", what).on_hover_text(what).clicked();
                 clicks.folder |= text_btn(ui, "Open folder").clicked();
                 clicks.check_updates |= text_btn(ui, "Check for updates").clicked();
             });
@@ -1410,6 +1769,11 @@ impl Hub {
                     Ok(_) => close = true,
                     Err(e) => self.note = format!("Could not start the uninstaller: {e}"),
                 },
+                None if MAC => {
+                    self.note =
+                        "To remove AI Suite: uninstall the apps here first, then quit AI Suite and move it from Applications to the Trash. Your files stay."
+                            .into();
+                }
                 None => {
                     self.note =
                         "This copy was not installed with the setup, so there is no uninstaller. To remove it, close AI Suite and delete its folder.".into();
@@ -1436,8 +1800,23 @@ impl Hub {
         if let Some(name) = clicks.update {
             self.install(&name);
         }
+        if let Some(name) = clicks.cancel_waiting {
+            self.updates.waiting.retain(|n| *n != name);
+        }
+        if let Some((_, first)) = &mut self.confirm_remove {
+            *first = false;
+        }
+        if clicks.keep {
+            self.confirm_remove = None;
+        }
+        if let Some(name) = clicks.ask_remove {
+            self.ask_remove(name);
+        }
+        if let Some(name) = clicks.remove {
+            self.remove(name);
+        }
         if clicks.cancel_update
-            && let Some((.., job)) = &self.updates.job
+            && let Some((_, job)) = &self.updates.job
         {
             job.cancel();
         }
@@ -1457,21 +1836,55 @@ fn megabytes(bytes: u64) -> String {
     format!("{} MB", bytes.div_ceil(1_000_000))
 }
 
+fn sizes(u: &update::Update) -> String {
+    let with = if u.brings_tools() { ", with the tools all the apps share" } else { "" };
+    format!("Version {}: {} to download, {} on the disk{with}", u.version, megabytes(u.size), megabytes(u.unpacked))
+}
+
+/// A text of at most `max` lines; a longer one is cut with "…", and whole when the mouse is on it.
+fn rows(ui: &mut egui::Ui, text: &str, max: usize, color: Color32) -> egui::Response {
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(13.0), color, ui.available_width());
+    job.wrap.max_rows = max;
+    ui.add(egui::Label::new(job).wrap())
+}
+
+/// The question on an app's card before it is uninstalled. `first`: it was asked just now, so the keyboard goes to Cancel.
+fn confirm_remove(ui: &mut egui::Ui, c: &Card, first: bool, clicks: &mut Clicks) {
+    ui.label(RichText::new(format!("Uninstall {}?", c.title)).font(title_font(17.0)).color(TEXT));
+    ui.label(
+        RichText::new("Only the app is removed. Your projects, files and settings stay; any file of yours in its folder goes to Adzim in your user folder.")
+            .font(FontId::proportional(13.0))
+            .color(SOFT),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if btn(ui, "Uninstall", true, 0.0, &format!("Uninstall {}", c.title)).clicked() {
+            clicks.remove = Some(c.name.clone());
+        }
+        let cancel = btn(ui, "Cancel", false, 0.0, &format!("Cancel uninstalling {}", c.title));
+        if first {
+            cancel.request_focus();
+        }
+        clicks.keep |= cancel.clicked();
+    });
+}
+
 /// An update under way: what it is doing, how far it is, and Cancel (true when clicked).
 fn update_row(ui: &mut egui::Ui, p: &update::Progress, color: Color32, name: &str) -> bool {
     use update::Progress as P;
     let (text, part) = match p {
         P::Downloading { done, total } => {
             let part = *done as f32 / (*total).max(1) as f32;
-            (format!("Downloading {:.0}% of {}", part * 100.0, megabytes(*total)), part)
+            (format!("{:.0}%: {} of {}", part * 100.0, done / 1_000_000, megabytes(*total)), part)
         }
+        P::Waiting { done, total } => ("Waiting for the internet…".into(), *done as f32 / (*total).max(1) as f32),
         P::Verifying => ("Checking the download…".into(), 1.0),
         P::Installing => ("Installing…".into(), 1.0),
         P::Done | P::Failed(_) => (String::new(), 1.0),
     };
     let mut cancel = false;
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
-        cancel = btn(ui, "Cancel", false, 0.0, &format!("Cancel updating {name}")).clicked();
+        cancel = btn(ui, "Cancel", false, 0.0, &format!("Cancel installing {name}")).clicked();
         ui.add_space(4.0);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::hover());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{name}: {text}")));
@@ -1530,8 +1943,9 @@ fn account_row(ui: &mut egui::Ui, a: &Accounts, b: Brain, i: usize, idle: bool, 
         Some((f, _)) if *f == b && s != SignIn::In => "The sign-in did not finish (see below).".into(),
         _ if s == SignIn::In && !who.is_empty() => who.clone(),
         _ if b == Brain::Claude && s == SignIn::Missing => "Not on this computer yet: signing in installs it.".into(),
-        _ if s == SignIn::Missing => "Codex is missing: run the AI Suite setup again.".into(),
+        _ if s == SignIn::Missing => if MAC { NO_CODEX } else { "Ready after you install your first app." }.into(),
         _ if s == SignIn::Out => "Signed out".into(),
+        _ if s == SignIn::Unknown => "Could not be checked. It is tried again by itself.".into(),
         _ => String::new(),
     };
     ui.add(egui::Label::new(RichText::new(&line).font(FontId::proportional(12.5)).color(DIM)).truncate());
@@ -1598,7 +2012,7 @@ impl eframe::App for Hub {
         self.poll_accounts();
         self.poll_apps(&ctx);
         let busy = self.accounts.rx.is_some() || self.accounts.login.is_some() || self.recent_rx.is_some() || self.updates.rx.is_some();
-        let wait = if self.updates.job.is_some() || self.focusing.is_some() {
+        let wait = if self.updates.job.is_some() || self.focusing.is_some() || self.removing.is_some() {
             std::time::Duration::from_millis(150)
         } else if busy {
             std::time::Duration::from_millis(250)
@@ -1614,12 +2028,24 @@ impl eframe::App for Hub {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.accounts.confirm {
                 self.accounts.confirm = false;
+            } else if self.confirm_remove.is_some() {
+                clicks.keep = true;
             } else if self.accounts.login.is_some() {
                 clicks.cancel_sign_in = true;
             } else if self.updates.job.is_some() {
+                self.updates.waiting.clear();
                 clicks.cancel_update = true;
             } else {
-                clicks.close = true;
+                // (on a Mac Esc never closes a window)
+                clicks.close = !MAC;
+            }
+        }
+        if MAC {
+            // Cmd+Q is in the menu bar, which macOS and winit make
+            let pressed = |key| ui.input(|i| i.modifiers.mac_cmd && i.key_pressed(key));
+            clicks.close |= pressed(egui::Key::W);
+            if pressed(egui::Key::M) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
         let full = ui.max_rect();
@@ -1639,13 +2065,10 @@ impl eframe::App for Hub {
                     ui.set_width(ui.available_width());
                     self.hero(ui);
                     self.recent_row(ui, &mut clicks);
+                    self.list_line(ui, &mut clicks);
                     self.cards(ui, &mut clicks);
                     self.suite_updates(ui, &mut clicks);
-                    if self.apps.is_empty() {
-                        notice(ui, &format!("No apps found in {}", self.root.display()), SOFT);
-                    }
                     notice(ui, &self.note, SOFT);
-                    notice(ui, &self.updates.failed, ERR);
                     notice(ui, &self.accounts.note, SOFT);
                     if let Some((_, why)) = &self.accounts.failed {
                         notice(ui, why, ERR);
@@ -1654,28 +2077,28 @@ impl eframe::App for Hub {
             });
         });
         Self::foot_bar(ui, foot, &mut clicks);
-        p.rect_stroke(full, CornerRadius::ZERO, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-        resize_edges(ui, full);
+        if !MAC {
+            p.rect_stroke(full, CornerRadius::ZERO, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+            resize_edges(ui, full);
+        }
         self.act(clicks, &ctx);
     }
 }
 
 fn main() -> eframe::Result {
-    // the setup: Claude Code on a computer that has none, with no window (exit code 1 when it could not be installed)
-    if std::env::args().nth(1).as_deref() == Some("--install-claude") {
-        let ok = runs(&tool_path(&[], "claude")) || install_claude(&Arc::default()).is_ok();
-        std::process::exit(i32::from(!ok));
+    let root = platform::install_root();
+    if let Some(code) = cli::run(&root) {
+        std::process::exit(code);
     }
-    let hub = Hub::new();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_inner_size([1200.0, 740.0])
-            .with_min_inner_size([400.0, 420.0])
-            .with_decorations(false)
-            .with_icon(window_icon()),
-        ..Default::default()
+    let hub = Hub::new(root);
+    let window = egui::ViewportBuilder::default().with_title(TITLE).with_inner_size([1200.0, 740.0]).with_min_inner_size([400.0, 420.0]);
+    let window = if MAC {
+        // its own round buttons, over this window's top bar; its icon is the app's (an empty one here changes nothing)
+        window.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false).with_icon(egui::IconData::default())
+    } else {
+        window.with_decorations(false).with_icon(window_icon())
     };
+    let options = eframe::NativeOptions { viewport: window, ..Default::default() };
     eframe::run_native(
         TITLE,
         options,
@@ -1685,7 +2108,7 @@ fn main() -> eframe::Result {
             // the top bar moves the window, so its text is not for selecting
             cc.egui_ctx.all_styles_mut(|s| s.interaction.selectable_labels = false);
             let mut hub = hub;
-            hub.load_icons(&cc.egui_ctx);
+            hub.refresh(&cc.egui_ctx);
             Ok(Box::new(hub))
         }),
     )
@@ -1693,7 +2116,55 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{answer_error, sign_in_ended};
+    use super::*;
+
+    fn installed(name: &str) -> App {
+        App { name: name.into(), dir: PathBuf::from(name), version: "1.0".into() }
+    }
+
+    #[test]
+    fn an_installed_app_keeps_its_card_without_a_list() {
+        let cards = make_cards(&[installed("MineAI"), installed("WordAI")], None);
+        assert_eq!(cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["MineAI", "WordAI"]);
+        assert!(cards.iter().all(|c| c.installed) && !cards[1].about.is_empty(), "the words known for WordAI");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_is_found_in_the_shared_tools_with_no_app_left() {
+        let root = std::env::temp_dir().join(format!("hub tools {}", std::process::id()));
+        let codex = root.join("tools").join(platform::exe("codex"));
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(&codex, "").unwrap();
+        let found = tool_path(Some(&root), &[], "codex");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, codex);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_of_an_apps_folder_is_not_the_app() {
+        let root = std::env::temp_dir().join(format!("hub copies {}", std::process::id()));
+        for (folder, name) in [("WordAI", "WordAI"), ("WordAI - Copy", "WordAI"), ("gridai", "GridAI")] {
+            std::fs::create_dir_all(root.join(folder).join("adzim")).unwrap();
+            std::fs::write(root.join(folder).join("adzim").join("build.json"), format!(r#"{{"app_name": "{name}"}}"#)).unwrap();
+            std::fs::write(root.join(folder).join(platform::exe(name)), "").unwrap();
+        }
+        let found = places(&find_apps(&root));
+        let _ = std::fs::remove_dir_all(&root);
+        // its Uninstall would take the real one away
+        assert_eq!(found, [("GridAI".to_string(), root.join("gridai")), ("WordAI".to_string(), root.join("WordAI"))]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_sign_in_check_that_never_ends_is_given_up() {
+        let ping = platform::system_tool("ping");
+        let asked = std::time::Instant::now();
+        assert!(sign_in(&ping, &["-n", "60", "127.0.0.1"], std::time::Duration::from_millis(300)) == SignIn::Unknown);
+        assert!(asked.elapsed().as_secs() < 30);
+        assert!(sign_in(&ping, &["-n", "1", "127.0.0.1"], STATUS_MAX) == SignIn::In);
+    }
 
     #[test]
     fn a_brain_is_ready_only_when_it_answered() {

@@ -1,13 +1,17 @@
 //! The projects and documents the user worked on last, across the apps beside the hub, newest first. Each app keeps its
-//! own list in its settings folder (`%APPDATA%\<app>`, where its launcher puts it); those lists are only read here.
+//! own list in its settings folder (`%APPDATA%\<app>`, where its launcher puts it, or a folder in `~/Library/Application
+//! Support`); those lists are only read here.
 //!
 //! The lists are in order but carry no times, so [`Recent::opened`] is the latest time that is certain from the files
 //! themselves: a file was opened after it was last changed or put on this computer, and after every file below it.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
+
+use crate::mac;
+use crate::platform::{self, MAC, Takes};
 
 /// A file to open again: `<app folder>\<app>.exe "<path>"`.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,21 +25,30 @@ pub struct Recent {
 }
 
 /// Where an app keeps its list: the engine in its folder, the settings file, and the list's place in it. In a `.toml` that
-/// is at most one table and a key.
+/// is at most one table and a key. On the Mac the engine and the settings folder have names of their own.
 struct Store {
     engine: &'static str,
+    mac: (&'static str, &'static str),
+    /// How the Mac app takes a file while it is open.
+    takes: Takes,
     file: &'static str,
     keys: &'static [&'static str],
 }
 
 const STORES: &[Store] = &[
-    Store { engine: "filmcraft", file: "preferences.json", keys: &["general", "recentProjects"] },
-    Store { engine: "vectorcraft", file: "config.toml", keys: &["ui", "recent_files"] },
-    Store { engine: "wordcraft", file: "config.toml", keys: &["recent"] },
-    Store { engine: "effectcraft", file: "prefs.json", keys: &["recentProjects"] },
-    Store { engine: "gridcraft", file: "ui.json", keys: &["recent"] },
-    Store { engine: "photocraft", file: "config.toml", keys: &["fileHandling", "recentFiles"] },
-    Store { engine: "soundcraft", file: "ui.json", keys: &["recent_sessions"] },
+    Store {
+        engine: "filmcraft",
+        mac: ("videokraf-engine", "VideoKraf"),
+        takes: Takes::Nothing,
+        file: "preferences.json",
+        keys: &["general", "recentProjects"],
+    },
+    Store { engine: "vectorcraft", mac: ("vektorkraf-engine", "VektorKraf"), takes: Takes::Documents, file: "config.toml", keys: &["ui", "recent_files"] },
+    Store { engine: "wordcraft", mac: ("wordai-engine", "WordAI"), takes: Takes::Documents, file: "config.toml", keys: &["recent"] },
+    Store { engine: "effectcraft", mac: ("effectai-engine", "EffectAI"), takes: Takes::Documents, file: "prefs.json", keys: &["recentProjects"] },
+    Store { engine: "gridcraft", mac: ("gridai-engine", "GridAI"), takes: Takes::Documents, file: "ui.json", keys: &["recent"] },
+    Store { engine: "photocraft", mac: ("fotokraf-engine", "FotoKraf"), takes: Takes::Documents, file: "config.toml", keys: &["fileHandling", "recentFiles"] },
+    Store { engine: "soundcraft", mac: ("suarakraf-engine", "SuaraKraf"), takes: Takes::Again, file: "ui.json", keys: &["recent_sessions"] },
 ];
 
 /// A larger settings file is not one of the apps' own.
@@ -57,17 +70,27 @@ pub fn start(apps: Vec<(String, PathBuf)>, limit: usize) -> Option<Receiver<Vec<
 
 /// The latest `limit` files of `apps` (name, folder) that still exist. Takes up to [`ANSWER`] when a drive does not answer.
 pub fn find(apps: &[(String, PathBuf)], limit: usize) -> Vec<Recent> {
-    let folder = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let (Some(data), Some(home)) = (folder("APPDATA"), folder("USERPROFILE")) else { return Vec::new() };
-    find_in(apps, &data, &home, limit)
+    let (Some(data), Some(home)) = (platform::settings_dir(), platform::home()) else { return Vec::new() };
+    find_in(apps, &data, &home, limit, MAC)
 }
 
-fn find_in(apps: &[(String, PathBuf)], data: &Path, home: &Path, limit: usize) -> Vec<Recent> {
+/// The app's store, by the engine it has.
+fn store(app: &Path, mac: bool) -> Option<&'static Store> {
+    let engine = |s: &Store| if mac { mac::programs_dir(app).join(s.mac.0) } else { app.join(format!("{}.exe", s.engine)) };
+    STORES.iter().find(|s| engine(s).is_file())
+}
+
+/// How the app in the folder `app` takes a file while it is open (the Mac only).
+pub fn takes(app: &Path) -> Takes {
+    store(app, MAC).map_or(Takes::Documents, |s| s.takes)
+}
+
+fn find_in(apps: &[(String, PathBuf)], data: &Path, home: &Path, limit: usize, mac: bool) -> Vec<Recent> {
     let lists: Vec<(&str, Vec<PathBuf>)> = apps
         .iter()
         .filter_map(|(name, dir)| {
-            let store = STORES.iter().find(|s| dir.join(format!("{}.exe", s.engine)).is_file())?;
-            Some((name.as_str(), listed(store, &data.join(name), home)))
+            let store = store(dir, mac)?;
+            Some((name.as_str(), listed(store, &data.join(if mac { store.mac.1 } else { name }), home)))
         })
         .collect();
     let times = file_times(lists.iter().flat_map(|(_, l)| l));
@@ -113,9 +136,10 @@ fn listed(store: &Store, data: &Path, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A path as Windows compares it: any case, either slash.
+/// A path as the system compares it: any case, and on Windows either slash.
 fn same_name(p: &Path) -> String {
-    p.to_string_lossy().replace('/', "\\").to_lowercase()
+    let path = p.to_string_lossy().to_lowercase();
+    if MAC { path } else { path.replace('/', "\\") }
 }
 
 /// In a folder of auto-saves beside the project ("EffectCraft Auto-Save").
@@ -126,9 +150,10 @@ fn auto_saved(p: &Path) -> bool {
 /// The files that exist, with when each was last changed or put here. Each drive or share is asked in its own thread, so
 /// one that does not answer only leaves its own files out.
 fn file_times<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> HashMap<PathBuf, SystemTime> {
-    let mut drives: HashMap<Option<Component>, Vec<PathBuf>> = HashMap::new();
+    let mut drives: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for p in paths {
-        drives.entry(p.components().next()).or_default().push(p.clone());
+        let drive = if MAC { mac::volume(p) } else { p.components().take(1).collect() };
+        drives.entry(drive).or_default().push(p.clone());
     }
     let (tx, rx) = channel();
     for (_, files) in drives {
@@ -269,7 +294,7 @@ mod tests {
         }
 
         fn find(&self, apps: &[(String, PathBuf)], limit: usize) -> Vec<String> {
-            find_in(apps, &self.0.join("data"), &self.0.join("home"), limit).into_iter().map(|r| format!("{} {}", r.app, r.title)).collect()
+            find_in(apps, &self.0.join("data"), &self.0.join("home"), limit, false).into_iter().map(|r| format!("{} {}", r.app, r.title)).collect()
         }
     }
 
@@ -315,6 +340,24 @@ mod tests {
                 "WordAI Surat — akhir"
             ]
         );
+    }
+
+    #[test]
+    fn on_the_mac_the_lists_are_in_the_macs_own_folders() {
+        let pc = Pc::new("mac");
+        let doc = |n: u64| pc.doc(&format!("docs/d{n}.x"), n);
+        let settings = [
+            ("PremiereAI", "videokraf-engine", "VideoKraf/preferences.json", format!(r#"{{"general": {{"recentProjects": [{}]}}}}"#, json(&doc(1)))),
+            ("PhotoAI", "fotokraf-engine", "FotoKraf/config.toml", format!("[fileHandling]\nrecentFiles = [{}]\n", json(&doc(2)))),
+            ("AudioAI", "suarakraf-engine", "SuaraKraf/ui.json", format!(r#"{{"recent_sessions": [{}]}}"#, json(&doc(3)))),
+        ];
+        let apps = settings.map(|(name, engine, file, text)| {
+            pc.write(&format!("Applications/{name}.app/Contents/MacOS/{engine}"), "");
+            pc.write(&format!("data/{file}"), &text);
+            (name.to_string(), pc.0.join("Applications").join(format!("{name}.app")))
+        });
+        let found = find_in(&apps, &pc.0.join("data"), &pc.0.join("home"), 9, true);
+        assert_eq!(found.iter().map(|r| format!("{} {}", r.app, r.title)).collect::<Vec<_>>(), ["PremiereAI d1", "PhotoAI d2", "AudioAI d3"]);
     }
 
     #[test]

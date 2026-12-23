@@ -7,6 +7,9 @@
 //!   yet taken (with the media they attached as references), then cleared (each one is handed out once)
 //! - `adzim.reply`   {"text"}           -> adds the assistant's answer to the chat
 //! - `adzim.status`  {"busy"?, "line"?} -> the status line under the name ("Working: …")
+//!   Both take "outcome"?: {"id", "kind": "done"|"failed"|"question"|"stopped", "secs"?}, how the answer ended, with the
+//!   call that says the brain is no longer busy (the timer's last words and its sound, `runs.rs`). One that is not valid
+//!   is left out, and the result says why ("outcomeIgnored"). Without one: done, or stopped after Stop.
 //! - `adzim.history` {}                 -> the whole chat, for a brain that restarted
 //! - `adzim.load` {"messages": [{"from": "editor"|"ai", "text", "files"?, "t"?}]} -> the chat replaced by a
 //!   project's own (each project keeps its conversation; the brain loads it when that project opens)
@@ -30,7 +33,8 @@
 //! The menu's "Transcribe (Whisper)" asks the brain program to transcribe the project's clips in the background
 //! (`adzim.settings` reports it once as `"transcribe"`); it reports its progress with `adzim.task` {"label", "pct"
 //! 0..1?, "detail"?, "done"?, "error"?} and puts the words in with `transcript.set`.
-//! Automation ids: `adzim.input`, `adzim.send`, `adzim.attach`, `adzim.brain.<id>`, `adzim.menu`, `adzim.proxy`, `adzim.transcribe`.
+//! Automation ids: `adzim.input`, `adzim.send`, `adzim.attach`, `adzim.brain.<id>`, `adzim.menu`, `adzim.proxy`, `adzim.transcribe`,
+//! `adzim.sound`.
 
 use egui::{Align, Align2, Color32, CornerRadius, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::{Value, json};
@@ -38,6 +42,10 @@ use serde_json::{Value, json};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::{FileDialog, FilmcraftApp};
+
+mod runs;
+#[cfg(test)]
+mod runs_tests;
 
 /// Chat lines kept in memory (oldest dropped first).
 const MAX_LINES: usize = 200;
@@ -108,7 +116,7 @@ pub struct Installed {
 }
 
 /// The chat state, kept on the app (not in the project file).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Chat {
     pub lines: Vec<Line>,
     /// Ids of the editor's messages the brain has not taken yet.
@@ -185,6 +193,10 @@ pub struct Chat {
     /// Since when the brain has not been heard, and the last line of its log once that is long: why it does not start.
     silent_since: f64,
     brain_error: String,
+    /// The timer of the editor's prompts and the sound at their end (`runs.rs`), once read.
+    alerts: Option<crate::agent_alert::Alerts>,
+    /// How the last answer ended, as the brain said it (`adzim.reply`, `adzim.status`).
+    outcome: Option<Value>,
 }
 
 /// One brain's sign-in as the brain program last found it: "in", "out", "waiting", "error" ("" = not known yet), what it
@@ -571,6 +583,9 @@ impl Chat {
         let id = self.push(true, text, files);
         self.pending.push(id);
         self.draft.clear();
+        if let Some(a) = self.alerts() {
+            a.sent();
+        }
     }
 
     /// Adds a step to History (and to `<data>/adzim/activity.jsonl`); the same line twice in a row is kept once.
@@ -622,6 +637,9 @@ impl Chat {
             let _ = std::fs::write(d.join("stop"), b"1");
         }
         self.status = "Stopping…".to_string();
+        if let Some(a) = self.alerts() {
+            a.stop_pressed();
+        }
         true
     }
 
@@ -653,7 +671,10 @@ impl Chat {
                         self.busy = false;
                         self.status.clear();
                     }
-                    Ok(json!({ "id": id }))
+                    Ok(match self.take_outcome(p) {
+                        None => json!({ "id": id }),
+                        Some(why) => json!({ "id": id, "outcomeIgnored": why }),
+                    })
                 }
                 _ => Err("adzim.reply needs a non-empty `text`".to_string()),
             },
@@ -666,7 +687,7 @@ impl Chat {
                     let line = history_step(&self.status);
                     self.log(line, "step");
                 }
-                Ok(Value::Null)
+                Ok(self.take_outcome(p).map_or(Value::Null, |why| json!({ "outcomeIgnored": why })))
             }
             "adzim.settings" => {
                 if let Some(b) = p.get("brain").and_then(Value::as_str) {
@@ -757,6 +778,8 @@ impl Chat {
                 return Some(Ok(json!({ "attached": self.attachments })));
             }
             "adzim.load" => {
+                // the brain loads a chat between jobs only: one it was on is gone (it was started again)
+                self.job_lost();
                 // the chat of the project now open; messages the brain has not taken yet stay at the end
                 let waiting: Vec<Line> = self.lines.iter().filter(|l| self.pending.contains(&l.id)).cloned().collect();
                 self.lines.clear();
@@ -1321,6 +1344,9 @@ fn round_button(ui: &mut egui::Ui, id: &str, icon: Icon, size: f32, fill: Option
         p.circle_stroke(r.center(), size / 2.0 - 0.5, Stroke::new(1.0, t.field_border));
     }
     icons::paint(p, Rect::from_center_size(r.center(), vec2(size * 0.5, size * 0.5)), icon, if enabled { fg } else { t.text_faint });
+    if resp.has_focus() {
+        ui.painter().circle_stroke(r.center(), size / 2.0 + 1.0, Stroke::new(2.0, t.accent_hover)); // reached with Tab
+    }
     resp
 }
 
@@ -1330,7 +1356,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 10.0))));
     let ui = &mut child;
     let mut want_pick = false;
-    let (mut edit_resp, mut send_resp, mut add_resp, mut stop_resp) = (None, None, None, None);
+    let (mut edit_resp, mut send_resp, mut add_resp, mut stop_resp, mut sound_resp) = (None, None, None, None, None);
     let chat = &mut app.adzim;
     chat.rect = Some(rect);
     chat.shown_frame = frame_nr;
@@ -1377,7 +1403,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let n = if b == "claude" { "Claude" } else { "ChatGPT" };
         (Color32::from_rgb(0xff, 0xb0, 0x20), if waiting { format!("{n} · signing in…") } else { format!("{n} · not signed in") })
     } else if chat.busy {
-        (t.accent_hover, if chat.status.is_empty() { "Working…".to_string() } else { chat.status.clone() })
+        (t.accent_hover, if chat.status.is_empty() { "Working…".to_string() } else { chat.status_shown() })
     } else if let Some(k) = &chat.task {
         (t.accent_hover, k.pct.map_or_else(|| k.label.clone(), |f| format!("{} · {:.0}%", k.label, f * 100.0)))
     } else if let Some(f) = chat.proxy_pct {
@@ -1924,11 +1950,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let chips_h = if chat.attachments.is_empty() { 0.0 } else { 30.0 };
     // the composer as measured last frame (it grows with wrapped lines and references); a first guess before that
     let composer_h = if chat.composer_h > 0.0 { chat.composer_h } else { input_h.max(32.0) + chips_h + 18.0 };
-    let list_h = (ui.available_height() - composer_h - 10.0).max(48.0);
+    // the timer: its line sits between the conversation and the composer, once there was a prompt
+    let run = chat.run_line();
+    let run_h = if run.is_some() { 22.0 } else { 0.0 };
+    let list_h = (ui.available_height() - composer_h - run_h - 10.0).max(48.0);
     let roomy = list_h > 230.0;
 
     // ---- the conversation
     let mut login_now = None;
+    let status = chat.status_shown();
     egui::ScrollArea::vertical()
         .id_salt("adzim-chat-scroll")
         .max_height(list_h)
@@ -2041,7 +2071,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                     let a = 0.3 + 0.7 * ((tm * 5.0 - k as f64 * 0.8).sin().max(0.0) as f32);
                                     ui.painter().circle_filled(pos2(r.min.x + 5.0 + k as f32 * 8.0, r.center().y), 3.0, t.accent_hover.gamma_multiply(a));
                                 }
-                                let s = if chat.status.is_empty() { "Thinking…" } else { chat.status.as_str() };
+                                let s = if status.is_empty() { "Thinking…" } else { status.as_str() };
                                 ui.label(RichText::new(s).font(Tokens::ui(12.0)).color(t.text_dim));
                             });
                         });
@@ -2049,6 +2079,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
         });
+
+    // ---- the timer: the time so far, then the total and how it ended
+    if let Some((line, running)) = run {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), run_h - ui.spacing().item_spacing.y), Sense::hover());
+        let label = ui.put(r, egui::Label::new(RichText::new(&line).font(Tokens::ui(11.5)).color(if running { t.accent_hover } else { t.text_dim })));
+        if running {
+            ui.ctx().request_repaint_after(runs::TICK);
+        } else {
+            // a screen reader says how it ended, not each second
+            ui.ctx().accesskit_node_builder(label.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        }
+        app.auto.add_response("adzim.timer", &label, &line);
+    }
+    let chat = &mut app.adzim;
 
     // ---- the composer: references, "+", the input (grows, then scrolls), send
     ui.add_space(8.0);
@@ -2128,6 +2172,29 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     want_pick = true;
                 }
                 add_resp = Some(add);
+                if let Some(a) = chat.alerts() {
+                    let on = a.sound_on;
+                    let s = round_button(
+                        ui,
+                        "adzim-sound",
+                        if on { Icon::Speaker } else { Icon::Mute },
+                        28.0,
+                        None,
+                        if on { t.text } else { t.text_dim },
+                        &t,
+                        true,
+                    );
+                    s.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!("Agent sounds")));
+                    let s = s.on_hover_text(if on {
+                        tl!("Agent sounds are on: a short sound when the Agent is done, fails or asks you something. Click to turn them off")
+                    } else {
+                        tl!("Agent sounds are off. Click to turn them on")
+                    });
+                    if s.clicked() {
+                        a.set_sound(!on);
+                    }
+                    sound_resp = Some(s);
+                }
                 let gap = ui.spacing().item_spacing.x;
                 let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
                 let compact = room < 220.0;
@@ -2237,6 +2304,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if let Some(r) = &stop_resp {
         app.auto.add_response("adzim.stop", r, "Stop");
+    }
+    if let Some(r) = &sound_resp {
+        app.auto.add_response("adzim.sound", r, tl!("Agent sounds"));
     }
     if let Some(r) = &add_resp {
         app.auto.add_response("adzim.attach", r, "Add references");

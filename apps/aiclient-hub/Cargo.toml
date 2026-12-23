@@ -1,10 +1,11 @@
-# AI Suite (AI Suite.exe), on Windows:
+# AI Suite, for Windows (AI Suite.exe):
 #   cargo build --release --manifest-path apps/aiclient-hub/Cargo.toml
+# and for the Mac (AI Suite.app): bash adzim/suite-mac/build-suite-mac.sh
 [package]
 name = "aiclient-hub"
-description = "AI Suite: opens the apps beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI, PhotoAI, AudioAI), updates them and signs in to and out of Claude and ChatGPT (Windows)"
-# AI Suite's own version (its window and the setup), apart from PremiereAI's; adzim/build-windows.ps1 reads it
-version = "0.23.3"
+description = "AI Suite: opens the apps beside it (PremiereAI, VectorAI, WordAI, EffectAI, GridAI, PhotoAI, AudioAI), updates them and signs in to and out of Claude and ChatGPT"
+# AI Suite's own version (its window and the setup), apart from PremiereAI's; adzim/build-windows.ps1 and adzim/suite-mac read it
+version = "0.24.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -35,6 +36,9 @@ eframe = { version = "0.37", default-features = false, features = ["default_font
 serde_json = "1"
 # an update's SHA-256 (src/update.rs)
 sha2 = "0.10"
+
+# the day in a folder's name (src/keep.rs)
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 
 # examples/robot3d.rs, which draws the logo
 [dev-dependencies]

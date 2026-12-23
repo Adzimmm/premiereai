@@ -17,7 +17,7 @@ TOK=$(openssl rand -hex 32)
 ( umask 077; print -r -- $TOK > "$DIR/token" )
 FILMCRAFT_CONTROL_TOKEN=$TOK nohup "$APP" --control $PORT "$@" > "$DIR/app.log" 2>&1 &
 unset TOK
-pkill -f "adzim/adzim_otak.py" 2>/dev/null || true
+pkill -f "brain/adzim_otak.py" 2>/dev/null || true
 [ -s "$DIR/otak.log" ] && mv -f "$DIR/otak.log" "$DIR/otak.prev.log"
-( sleep 3; exec python3 -I "$HERE/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
+( sleep 3; AGENT_APP_DIR="$HERE" exec python3 -I "$HERE/../../adzim-agent/brain/adzim_otak.py" ) > "$DIR/otak.log" 2>&1 &!
 echo "VideoKraf + Adzim opened (port $PORT). Logs: $DIR"
