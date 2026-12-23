@@ -447,6 +447,37 @@ fn a_burst_of_single_requests_does_not_keep_every_decoder_and_frame() {
     assert_eq!(s[n - 1].resets.load(Ordering::Relaxed), resets);
 }
 
+/// An export asks every layer for a batch of frames, then is silent for longer than [`RECENT`]
+/// while the batch is composited. With more layers than [`HARD_DECODERS`], each batch used to take
+/// the decoders and the frames decoded ahead that the next one needed: every layer restarted at
+/// its keyframe every time.
+#[test]
+fn layers_asked_batch_after_batch_keep_their_decoders() {
+    let recent = Duration::from_millis(40);
+    // a budget the layers' frames are always over (1×1 pictures of 4 bytes), though not twice over
+    let n = HARD_DECODERS + 2;
+    let pool = Arc::new(Pool::new(MAX_LIVE_DECODERS, IDLE, n * 40).tiered(recent, HARD_DECODERS));
+    let s: Vec<Samples> = (0..n).map(|_| samples(300, 250, 3, false)).collect();
+    let c: Vec<GopCache> = (0..n).map(|_| GopCache::in_pool(None, pool.clone())).collect();
+    let resets = || s.iter().map(|s| s.resets.load(Ordering::Relaxed)).sum::<usize>();
+    let batch = |b: i64| {
+        for k in 0..n {
+            for f in b * 4..b * 4 + 4 {
+                assert_eq!(index_of(&c[k].frame(&s[k], f * 1000).expect("frame")) as i64, f);
+            }
+        }
+        std::thread::sleep(recent * 2);
+    };
+    // the second batch shows that they come back
+    batch(0);
+    batch(1);
+    let before = resets();
+    for b in 2..6 {
+        batch(b);
+    }
+    assert_eq!(resets(), before, "no layer restarted at its keyframe");
+}
+
 /// The thumbnails an import queues: every clip asked once, quickly (the real caps and recency,
 /// no sleeping: all of them are "recent"). Each 4K software decoder costs ~0.5 GB, and 42
 /// clips used to hold 6+ GB at once.

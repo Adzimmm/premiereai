@@ -64,7 +64,8 @@ impl FilmcraftApp {
         // `egui_wants_keyboard_input` above is not enough: it is read before this pass lays the UI
         // out, so it still reports the previous pass, and it is true for any focused widget, which
         // would leave the editor without its single-key tool shortcuts while a slider has focus.
-        let text_focused = ctx.text_edit_focused();
+        // Esc in the Agent's chat box has already taken its focus here: that press is still the box's.
+        let text_focused = ctx.text_edit_focused() || self.adzim.typing(ctx.cumulative_frame_nr());
         // read before `input_mut`: the plugin lock must not be taken inside the input lock
         let label_selected = ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false);
         // Esc cancels a dynamic trim in progress

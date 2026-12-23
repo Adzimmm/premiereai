@@ -129,6 +129,9 @@ pub struct Chat {
     /// Files are being dragged over the panel (drawn as a drop target).
     pub drop_hover: bool,
     input_focused: bool,
+    /// The chat box takes the keys when it is next drawn: a click in the panel left them with
+    /// nothing, and what is typed next would run the app's shortcuts.
+    want_input: bool,
     /// The composer's height as last drawn: the conversation gets the rest of the panel (responsive to its size).
     composer_h: f32,
     /// What each brain offers (from the brain program), and the editor's pick per brain ("" = its default).
@@ -417,6 +420,11 @@ fn short(name: &str, n: usize) -> String {
 }
 
 impl Chat {
+    /// The chat box had the keys when the last frame ended (`now` is the frame being drawn).
+    pub(crate) fn typing(&self, now: u64) -> bool {
+        self.input_focused && self.shown_frame.saturating_add(1) >= now
+    }
+
     /// Reads the brain's login.json again (at most twice a second, only when it changed).
     fn login_tick(&mut self) {
         let t = now();
@@ -2095,6 +2103,16 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         .inner
                 })
                 .inner;
+            // A click in the panel is for the Agent: the chat box takes the keys again. One outside is for the editor.
+            let clicked = ui.input(|i| i.pointer.any_click().then(|| i.pointer.interact_pos()).flatten());
+            if let Some(at) = clicked {
+                let here = rect.contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+                chat.want_input = here && !ui.ctx().text_edit_focused();
+            }
+            if chat.want_input && !egui::Popup::is_any_open(ui.ctx()) {
+                chat.want_input = false;
+                r.request_focus();
+            }
             chat.input_focused = r.has_focus();
             // the input takes only Shift+Enter (its return key), so a plain Enter is still there to take: send
             if r.has_focus() && plain && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {

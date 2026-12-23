@@ -208,6 +208,9 @@ struct State {
     bytes: usize,
     /// When a frame was last asked of this cache.
     last_used: Instant,
+    /// The last request came after a pause of [`RECENT`] to [`IDLE`]: the cache is asked now and
+    /// then but steadily (a layer of an export), not once in a burst of navigation.
+    returning: bool,
     /// Presentation pts of the frame the last request wanted: eviction keeps a window around it
     /// (not around the newest decoded picture). Walking a long GOP dumps pictures in decode
     /// order; a window around those would throw away the playhead frame and force another walk.
@@ -229,6 +232,18 @@ impl State {
         }
         self.next = usize::MAX;
         out
+    }
+
+    /// Note a request, before `last_used` is set to now. The first one (nothing pinned yet) does not come back to
+    /// anything, however long ago the cache was made.
+    fn note_request(&mut self, pool: &Pool) {
+        let pause = self.last_used.elapsed();
+        if pause >= pool.idle {
+            self.returning = false;
+        } else if pause >= pool.recent && self.pin != i64::MIN {
+            self.returning = true;
+        }
+        self.last_used = Instant::now();
     }
 
     /// Evict frames, earliest first, while `more` says so.
@@ -320,6 +335,13 @@ const RECENT: Duration = Duration::from_millis(500);
 /// Most decoders caches idle for [`RECENT`] to [`IDLE`] keep together (a composite of a few
 /// layers plus the clips just left behind).
 const HARD_DECODERS: usize = 8;
+
+/// Most decoders kept together when the caches past [`HARD_DECODERS`] are ones asked again and
+/// again (see [`State::returning`]): an export asks its layers for a batch of frames, then is
+/// silent for longer than [`RECENT`] while the batch is composited. With more layers than
+/// [`HARD_DECODERS`] every batch took the decoders the next one needed, and each of those
+/// restarted at its keyframe.
+const RETURNING_DECODERS: usize = 16;
 
 /// Decoded frames all caches may hold together before idle ones give theirs up. Each cache also
 /// has its own budget, which alone let every clip on a timeline keep hundreds of MB of frames
@@ -421,11 +443,13 @@ impl Pool {
     fn trim_decoders(&self, me: &Shared) -> Vec<Box<dyn VideoDecoder>> {
         let mut released = Vec::new();
         // first the caches idle for long, down to the cap; then those a burst has left behind
-        for (idle, cap) in [(self.idle, self.max_decoders), (self.recent, self.hard_decoders)] {
+        // (not those asked steadily, unless there are very many)
+        let returning_cap = self.hard_decoders.max(RETURNING_DECODERS);
+        for (idle, cap, any) in [(self.idle, self.max_decoders, true), (self.recent, self.hard_decoders, false), (self.recent, returning_cap, true)] {
             if self.decoders.load(Ordering::Relaxed) <= cap {
                 continue;
             }
-            for c in self.idle_others(me, idle, |st| st.decoder.is_some()) {
+            for c in self.idle_others(me, idle, |st| st.decoder.is_some() && (any || !st.returning)) {
                 if self.decoders.load(Ordering::Relaxed) <= cap {
                     break;
                 }
@@ -481,12 +505,20 @@ impl Pool {
         if !over() {
             return;
         }
-        for c in self.idle_others(me, self.recent, |st| !st.frames.is_empty()) {
+        // The frames of caches asked steadily go last, and only at twice the budget: their next
+        // request is for a frame already decoded ahead, and losing it costs a walk from the keyframe.
+        let far_over = || self.bytes.load(Ordering::Relaxed) > self.budget.saturating_mul(2);
+        for (returning, over) in [(false, &over as &dyn Fn() -> bool), (true, &far_over)] {
             if !over() {
-                break;
+                continue;
             }
-            if let Some(mut st) = try_state(&c) {
-                st.release_frames(self, over);
+            for c in self.idle_others(me, self.recent, |st| !st.frames.is_empty() && st.returning == returning) {
+                if !over() {
+                    break;
+                }
+                if let Some(mut st) = try_state(&c) {
+                    st.release_frames(self, over);
+                }
             }
         }
     }
@@ -653,6 +685,7 @@ impl GopCache {
                 raw: Default::default(),
                 bytes: 0,
                 last_used: Instant::now(),
+                returning: false,
                 pin: i64::MIN,
                 background: false,
             }),
@@ -881,7 +914,7 @@ impl GopCache {
         let mut released: Vec<Box<dyn VideoDecoder>> = Vec::new();
         let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         let _decoding = DecodingGuard::enter(me);
-        st.last_used = Instant::now();
+        st.note_request(&self.shared.pool);
         st.pin = want_pts;
         let background = filmcraft_media::cancel::background();
         if let Some(frame) = st.cached(want_pts, draft).cloned() {
