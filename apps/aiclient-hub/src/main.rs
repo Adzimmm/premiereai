@@ -1257,18 +1257,23 @@ fn columns(width: f32, cards: usize) -> (usize, f32) {
     (n, width / n as f32)
 }
 
-/// A card's frame: a hairline box with a header strip; `color` lights it (the mouse is on it). Returns header and body.
-fn card_frame(p: &egui::Painter, r: egui::Rect, color: Option<Color32>) -> (egui::Rect, egui::Rect) {
-    let head = egui::Rect::from_min_size(r.min, vec2(r.width(), 34.0));
+/// A hairline box; `color` lights it (the mouse is on it).
+fn card_box(p: &egui::Painter, r: egui::Rect, color: Option<Color32>) {
     if let Some(c) = color {
         p.rect_filled(r, CornerRadius::ZERO, CARD);
         gradient(p, r, [c.gamma_multiply(0.16), c.gamma_multiply(0.05), Color32::TRANSPARENT, Color32::TRANSPARENT]);
     }
     p.rect_stroke(r, CornerRadius::ZERO, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Middle);
-    p.hline(r.x_range(), head.bottom(), egui::Stroke::new(1.0, LINE));
     if let Some(c) = color {
         p.hline(r.x_range(), r.top(), egui::Stroke::new(2.0, c));
     }
+}
+
+/// A card's frame: its box with a header strip. Returns header and body.
+fn card_frame(p: &egui::Painter, r: egui::Rect, color: Option<Color32>) -> (egui::Rect, egui::Rect) {
+    let head = egui::Rect::from_min_size(r.min, vec2(r.width(), 34.0));
+    card_box(p, r, color);
+    p.hline(r.x_range(), head.bottom(), egui::Stroke::new(1.0, LINE));
     (head.shrink2(vec2(PAD, 0.0)), egui::Rect::from_min_max(head.left_bottom(), r.max).shrink(PAD))
 }
 
@@ -1551,7 +1556,7 @@ impl Hub {
     fn suite_updates(&self, ui: &mut egui::Ui, suite: bool, clicks: &mut Clicks) {
         let ours = |u: &&update::Update| (u.name == update::SUITE) == suite && !self.cards.iter().any(|c| c.name == u.name);
         for u in self.updates.found.iter().filter(ours) {
-            // Codex, which is in the tools, has its own Install in the strip at the top
+            // Codex, which is in the tools, has its own Install in the box above the apps
             if u.name == update::TOOLS && u.fresh && (self.apps.is_empty() || self.accounts.chatgpt == SignIn::Missing) {
                 continue;
             }
@@ -1891,26 +1896,26 @@ impl eframe::App for Hub {
         p.rect_filled(full, CornerRadius::ZERO, BG);
         let bar = egui::Rect::from_min_size(full.min, vec2(full.width(), BAR_H));
         let foot = egui::Rect::from_min_max(egui::pos2(full.left(), full.bottom() - FOOT_H), full.max);
-        let strip = egui::Rect::from_min_size(bar.left_bottom(), vec2(full.width(), self.brains_height(full.width())));
-        let body = egui::Rect::from_min_max(strip.left_bottom(), foot.right_top());
+        let body = egui::Rect::from_min_max(bar.left_bottom(), foot.right_top());
         // the logo's violet and coral, as a glow behind the robot
         let glow = egui::Rect::from_min_size(body.min, vec2(full.width(), 190.0));
         gradient(&p, glow, [VIOLET.gamma_multiply(0.26), ACCENT.gamma_multiply(0.10), Color32::TRANSPARENT, Color32::TRANSPARENT]);
 
         self.top_bar(ui, bar, &mut clicks);
-        self.brains(ui, strip, &mut clicks);
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(Margin { left: 20, right: 20, top: 0, bottom: 18 }).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.hero(ui);
-                    // about the strip above, so near it
+                    self.suite_updates(ui, true, &mut clicks);
+                    self.recent_row(ui, &mut clicks);
+                    self.brains(ui, &mut clicks);
+                    // about the boxes above, so near them
                     notice(ui, &self.accounts.note, SOFT);
                     if let Some((_, why)) = &self.accounts.failed {
                         notice(ui, why, ERR);
                     }
-                    self.suite_updates(ui, true, &mut clicks);
-                    self.recent_row(ui, &mut clicks);
+                    ui.add_space(20.0);
                     self.list_line(ui, &mut clicks);
                     self.cards(ui, &mut clicks);
                     self.suite_updates(ui, false, &mut clicks);

@@ -1,5 +1,5 @@
-//! The strip under the title bar that always says how Claude and ChatGPT stand on this computer: not installed, signed
-//! out, or signed in and as whom. Every app uses the same two.
+//! The two boxes above the apps that say how Claude and ChatGPT stand on this computer: not installed, signed out, or
+//! signed in and as whom. Every app uses the same two.
 
 use egui::{Align, CornerRadius, FontId, Layout, RichText, vec2};
 
@@ -7,11 +7,11 @@ use crate::login::CLAUDE_SIZE;
 use crate::platform::{MAC, open as open_url};
 use crate::update::{self, Progress};
 use crate::{
-    BG, Brain, CARD, Clicks, Color32, DIM, ERR, Hub, LINE, Look, NO_CODEX, PAD, SOFT, SignIn, TEXT, VIOLET, across, btn, caps, megabytes, named_text_btn,
+    BG, Brain, Clicks, Color32, DIM, ERR, Hub, LINE, Look, NO_CODEX, PAD, SOFT, SignIn, TEXT, VIOLET, across, btn, caps, card_box, megabytes, named_text_btn,
     title_font,
 };
 
-const ROW_H: f32 = 50.0;
+const ROW_H: f32 = 68.0;
 /// From this width on the two are side by side.
 const WIDE: f32 = 760.0;
 /// Where the Mac's owner gets Codex.
@@ -34,54 +34,41 @@ enum Codex {
 }
 
 impl Hub {
-    pub fn brains_height(&self, width: f32) -> f32 {
-        let rows = if width >= WIDE { 1.0 } else { 2.0 };
-        // a question, or what to do in the browser, comes under the two, which stay to be seen
-        ROW_H * if self.accounts.confirm.is_some() || self.in_browser().is_some() { rows + 1.0 } else { rows }
-    }
-
     /// The one whose sign-in page is open in the browser.
     fn in_browser(&self) -> Option<Brain> {
         self.accounts.login.as_ref().filter(|l| l.view().waiting).map(|l| l.brain)
     }
 
-    /// Drawn outside what scrolls, so it is always there.
-    pub fn brains(&mut self, ui: &mut egui::Ui, r: egui::Rect, clicks: &mut Clicks) {
-        ui.painter().rect_filled(r, CornerRadius::ZERO, CARD);
-        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, LINE));
-        let mut all = r.shrink2(vec2(PAD, 0.0));
-        if let Some(b) = self.accounts.confirm {
-            let ask = egui::Rect::from_min_max(egui::pos2(all.left(), all.bottom() - ROW_H), all.max);
-            ui.painter().hline(r.x_range(), ask.top(), egui::Stroke::new(1.0, LINE));
-            across(ui, ask, "sign-out", |ui| self.confirm_sign_out(ui, b, clicks));
-            all.max.y = ask.top();
-        }
-        // (the strip was measured before this frame: a page that opened since waits for the next)
-        let browser = self.in_browser().filter(|_| self.accounts.confirm.is_none() && r.height() >= self.brains_height(r.width()));
-        let (wide, line) = (r.width() >= WIDE, egui::Stroke::new(1.0, LINE));
-        let half = (all.width() - 40.0) / 2.0;
-        let mut top = all.top();
-        for (i, b) in [Brain::Claude, Brain::ChatGpt].into_iter().enumerate() {
-            let row = if wide {
-                egui::Rect::from_min_size(all.min + vec2(i as f32 * (half + 40.0), 0.0), vec2(half, ROW_H))
-            } else {
-                egui::Rect::from_min_size(egui::pos2(all.left(), top), vec2(all.width(), ROW_H))
-            };
-            if i > 0 {
-                if wide {
-                    ui.painter().vline(row.left() - 20.0, all.y_range(), line)
+    /// Boxes like the apps' cards, and as wide as all of them together.
+    pub fn brains(&mut self, ui: &mut egui::Ui, clicks: &mut Clicks) {
+        let wide = ui.available_width() >= WIDE;
+        // a question, or what to do in the browser, comes under the one it is about, which stays to be seen
+        let browser = self.in_browser().filter(|_| self.accounts.confirm.is_none());
+        let under = self.accounts.confirm.or(browser);
+        let both = [Brain::Claude, Brain::ChatGpt];
+        let tall = |b: Brain| if under == Some(b) || (wide && under.is_some()) { 2.0 * ROW_H } else { ROW_H };
+        let height = if wide { tall(Brain::Claude) } else { both.map(tall).iter().sum() };
+        let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 1.0), egui::Sense::hover());
+        let w = (all.width() - 1.0) / if wide { 2.0 } else { 1.0 };
+        let mut at = all.min + vec2(0.5, 0.5);
+        for b in both {
+            let r = egui::Rect::from_min_size(at, vec2(w, tall(b)));
+            at += if wide { vec2(w, 0.0) } else { vec2(0.0, r.height()) };
+            card_box(ui.painter(), r, ui.rect_contains_pointer(r).then_some(VIOLET));
+            let row = egui::Rect::from_min_size(r.min, vec2(w, ROW_H)).shrink2(vec2(PAD, 0.0));
+            across(ui, row, ("brain", b.name()), |ui| self.brain_row(ui, row, b, clicks));
+            if under == Some(b) {
+                let more = row.translate(vec2(0.0, ROW_H));
+                ui.painter().hline(r.x_range(), more.top(), egui::Stroke::new(1.0, LINE));
+                if browser.is_some() {
+                    across(ui, more, "in-browser", |ui| in_browser(ui, b, clicks));
                 } else {
-                    ui.painter().hline(r.x_range(), row.top(), line)
-                };
-            }
-            across(ui, row, ("brain", i), |ui| self.brain_row(ui, row, b, clicks));
-            top = row.bottom();
-            if browser == Some(b) {
-                let under = row.translate(vec2(0.0, ROW_H));
-                across(ui, under, "in-browser", |ui| in_browser(ui, b, clicks));
-                top = under.bottom();
+                    across(ui, more, "sign-out", |ui| self.confirm_sign_out(ui, b, clicks));
+                }
             }
         }
+        // the rows left the cursor inside the last box: what follows goes under both
+        ui.advance_cursor_after_rect(all);
     }
 
     fn confirm_sign_out(&mut self, ui: &mut egui::Ui, b: Brain, clicks: &mut Clicks) {
@@ -139,7 +126,7 @@ impl Hub {
                 sign(ui, s);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.add_space(8.0);
+                    ui.add_space(17.0);
                     let (word, color) = s.label();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(b.name()).font(title_font(14.5)).color(TEXT));
