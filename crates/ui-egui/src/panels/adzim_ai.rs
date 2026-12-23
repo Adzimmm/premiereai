@@ -174,19 +174,33 @@ pub struct Chat {
     installed: Vec<Installed>,
     notes_open: bool,
     notes_unseen: bool,
-    /// ChatGPT's login on this computer, from the brain's `<data>/adzim/login.json`: "in", "out", "waiting", "error"
-    /// ("" = not known yet), what it says, OpenAI's sign-in page while waiting, and when the file was last read.
-    login_state: String,
-    login_detail: String,
-    login_url: String,
+    /// Claude's and ChatGPT's sign-ins on this computer (as [`BRAINS`]), from the brain's `<data>/adzim/login.json`, and
+    /// when the file was last read.
+    logins: [SignIn; 2],
     login_mtime: Option<std::time::SystemTime>,
     login_read: f64,
-    /// Claude's login on this computer (`claude auth status`, asked when the menu opens; None = not known)
-    claude_in: Option<bool>,
-    claude_rx: Option<std::sync::mpsc::Receiver<bool>>,
-    /// When Claude Code's sign-in was last asked, and its Log in was pressed (the Terminal login is open).
-    claude_checked: f64,
-    claude_wait: bool,
+    /// Since when the brain has not been heard, and the last line of its log once that is long: why it does not start.
+    silent_since: f64,
+    brain_error: String,
+}
+
+/// One brain's sign-in as the brain program last found it: "in", "out", "waiting", "error" ("" = not known yet), what it
+/// says, and the sign-in page while waiting.
+#[derive(Clone, Debug, Default)]
+struct SignIn {
+    state: String,
+    detail: String,
+    url: String,
+}
+
+impl SignIn {
+    fn signed_in(&self) -> Option<bool> {
+        match self.state.as_str() {
+            "in" => Some(true),
+            "out" | "error" => Some(false),
+            _ => None,
+        }
+    }
 }
 
 /// The playback settings before Lite: both monitors' Playback / Paused Resolution and High Quality Playback, and proxies.
@@ -410,6 +424,16 @@ impl Chat {
             return;
         }
         self.login_read = t;
+        if self.brain_connected() {
+            self.silent_since = 0.0;
+            self.brain_error.clear();
+        } else if self.silent_since == 0.0 {
+            self.silent_since = t;
+        } else if t - self.silent_since > 40.0 && self.brain_error.is_empty() {
+            let log = adzim_dir().and_then(|d| std::fs::read(d.join("otak.log")).ok()).unwrap_or_default();
+            let log = String::from_utf8_lossy(&log);
+            self.brain_error = log.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it did not start").chars().take(120).collect();
+        }
         let Some(f) = adzim_dir().map(|d| d.join("login.json")) else { return };
         let m = std::fs::metadata(&f).and_then(|m| m.modified()).ok();
         if m == self.login_mtime {
@@ -417,38 +441,15 @@ impl Chat {
         }
         self.login_mtime = m;
         let v: Value = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-        self.login_state = v["state"].as_str().unwrap_or_default().to_string();
-        self.login_detail = v["detail"].as_str().unwrap_or_default().to_string();
-        self.login_url = v["url"].as_str().unwrap_or_default().to_string();
-    }
-
-    /// Asks Claude Code whether it is signed in, in the background (`claude auth status`).
-    fn check_claude(&mut self) {
-        self.claude_checked = now();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.claude_rx = Some(rx);
-        std::thread::spawn(move || {
-            let mut c = std::process::Command::new(find_claude());
-            c.args(["auth", "status"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                c.creation_flags(0x0800_0000);
-            }
-            let out = c.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-            let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
-            let _ = tx.send(v["loggedIn"].as_bool().unwrap_or(false));
-        });
-    }
-
-    fn claude_tick(&mut self) {
-        if let Some(v) = self.claude_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.claude_in = Some(v);
-            self.claude_rx = None;
-            if v {
-                self.claude_wait = false;
-            }
+        for (at, (id, _)) in self.logins.iter_mut().zip(BRAINS) {
+            let of = |k: &str| v[id][k].as_str().unwrap_or_default().to_string();
+            *at = SignIn { state: of("state"), detail: of("detail"), url: of("url") };
         }
+    }
+
+    /// A brain's sign-in.
+    fn login_of(&self, brain: &str) -> &SignIn {
+        &self.logins[usize::from(brain == "chatgpt")]
     }
 
     /// The brain picked is not signed in on this computer: the panel shows its login screen.
@@ -456,48 +457,26 @@ impl Chat {
         self.login_for().is_some()
     }
 
-    /// The brain the login screen is for: ChatGPT when it does the work and is not signed in; Claude when it is the
-    /// owner's brain picked and Claude Code is not signed in on this computer.
+    /// The brain the login screen is for: the one picked, when it is not signed in.
     fn login_for(&self) -> Option<&'static str> {
-        if self.brain_id() == "chatgpt" && matches!(self.login_state.as_str(), "out" | "waiting" | "error") {
-            return Some("chatgpt");
-        }
-        (self.brain_id() == "claude" && self.claude_in == Some(false)).then_some("claude")
+        let id = if self.brain_id() == "chatgpt" { "chatgpt" } else { "claude" };
+        matches!(self.login_of(id).state.as_str(), "out" | "waiting" | "error").then_some(id)
     }
 
-    /// Asks Claude Code's sign-in again now and then: often while it is out (the Terminal login may have just finished),
-    /// once a minute while it is in (a Sign out elsewhere shows).
-    fn claude_poll(&mut self) {
-        let every = match self.claude_in {
-            None => 0.0,
-            Some(false) => {
-                if self.claude_wait {
-                    3.0
-                } else {
-                    10.0
-                }
-            }
-            Some(true) => 60.0,
-        };
-        if self.claude_rx.is_none() && now() - self.claude_checked >= every {
-            self.check_claude();
-        }
-    }
-
-    /// A flag for the brain (login, login_cancel, logout) in Adzim's folder.
-    fn login_flag(&self, name: &str) {
+    /// A flag for the brain (login, login_cancel, logout) in Adzim's folder: its text names the brain.
+    fn login_flag(&self, name: &str, brain: &str) {
         if let Some(d) = adzim_dir() {
             let _ = std::fs::create_dir_all(&d);
-            let _ = std::fs::write(d.join(name), b"1");
+            let _ = std::fs::write(d.join(name), brain.as_bytes());
         }
     }
 
-    /// Starts ChatGPT's sign-in: the brain runs `codex login` with no window, which opens OpenAI's page in the browser.
-    fn start_login(&mut self) {
-        self.login_flag("login");
-        self.login_state = "waiting".into();
-        self.login_detail = "Opening the sign-in page in your browser…".into();
-        self.login_url.clear();
+    /// Starts a brain's sign-in: the brain program runs `claude auth login` (installing Claude Code first when this
+    /// computer has none) or `codex login` with no window, which opens the sign-in page in the browser.
+    fn start_login(&mut self, brain: &str) {
+        self.login_flag("login", brain);
+        self.logins[usize::from(brain == "chatgpt")] =
+            SignIn { state: "waiting".into(), detail: "Opening the sign-in page in your browser…".into(), url: String::new() };
     }
 
     fn push(&mut self, from_editor: bool, text: String, files: Vec<String>) -> u64 {
@@ -514,20 +493,6 @@ impl Chat {
     /// The brains this build offers: (id, label).
     fn brains(&self) -> &'static [(&'static str, &'static str)] {
         &BRAINS
-    }
-
-    /// Sign out of Claude on this computer.
-    fn sign_out_claude(&mut self) {
-        let mut c = std::process::Command::new(find_claude());
-        c.args(["auth", "logout"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
-        let _ = c.spawn();
-        self.claude_in = Some(false);
-        self.log("Signed out of Claude on this computer".into(), "step");
     }
 
     pub fn brain_id(&self) -> &str {
@@ -1399,15 +1364,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     app.auto.add_response("adzim.menu", &mark_resp, &format!("{} menu", bot_name()));
     chat.login_tick();
-    // Claude Code's sign-in, asked each time the menu opens (its row there has Log in or Sign out, in every build) and
-    // now and then
-    if menu_opened_now && chat.claude_rx.is_none() {
-        chat.check_claude();
-    }
-    chat.claude_poll();
-    chat.claude_tick();
     let (dot, words) = if let Some(b) = chat.login_for() {
-        let waiting = if b == "claude" { chat.claude_wait } else { chat.login_state == "waiting" };
+        let waiting = chat.login_of(b).state == "waiting";
         let n = if b == "claude" { "Claude" } else { "ChatGPT" };
         (Color32::from_rgb(0xff, 0xb0, 0x20), if waiting { format!("{n} · signing in…") } else { format!("{n} · not signed in") })
     } else if chat.busy {
@@ -1416,10 +1374,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         (t.accent_hover, k.pct.map_or_else(|| k.label.clone(), |f| format!("{} · {:.0}%", k.label, f * 100.0)))
     } else if let Some(f) = chat.proxy_pct {
         (t.accent_hover, format!("Making proxies · {:.0}%", f * 100.0))
+    } else if chat.brain_error.is_empty() && !chat.brain_connected() || chat.brain_connected() && chat.login_of(chat.brain_id()).state.is_empty() {
+        (t.text_faint, "Getting the Agent ready…".to_string())
     } else if chat.brain_connected() {
         (Color32::from_rgb(0x3f, 0xd0, 0x8a), format!("{} · Ready", chat.brain_label()))
     } else {
-        (t.text_faint, "AI brain not connected".to_string())
+        (Color32::from_rgb(0xff, 0x4d, 0x5e), format!("The Agent is not running: {}", chat.brain_error))
     };
     // the brain switch: one pill, the picked half filled; right of the name, or under it when stacked
     let pill = if stacked {
@@ -1451,7 +1411,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     // the plan's usage: a small ring and its %, left of the switch (at the right of the name row when stacked)
     // only while the brain is signed in on this computer: signed out, the last account's usage is not shown
-    let signed = if chat.brain_id() == "claude" { chat.claude_in == Some(true) } else { chat.login_state == "in" };
+    let signed = chat.login_of(chat.brain_id()).state == "in";
     if !signed {
         chat.usage_open = false;
     }
@@ -1799,14 +1759,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         ui.add_space(6.0);
                         ui.label(RichText::new("AI brains").font(Tokens::ui(12.5)).color(t.text));
                         ui.add_space(6.0);
-                        let chatgpt_in = match chat.login_state.as_str() {
-                            "in" => Some(true),
-                            "out" | "error" => Some(false),
-                            _ => None,
-                        };
                         let (names, roles) = (["Claude", "ChatGPT"], ["Claude Code", "Codex"]);
-                        let rows =
-                            [(names[0], roles[0], chat.claude_in, chat.claude_rx.is_some()), (names[1], roles[1], chatgpt_in, chat.login_state == "waiting")];
+                        let rows = [0, 1].map(|i| {
+                            let l = &chat.logins[i];
+                            (names[i], roles[i], l.signed_in(), l.state == "waiting")
+                        });
                         let mut act: Option<(usize, bool)> = None; // (row, signed in now)
                         for (i, (name, role, signed, busy)) in rows.into_iter().enumerate() {
                             egui::Frame::new().fill(t.control_well).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -1850,22 +1807,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             });
                             ui.add_space(4.0);
                         }
-                        match act {
-                            Some((0, true)) => chat.sign_out_claude(),
-                            Some((0, false)) => {
-                                open_login("claude");
-                                chat.claude_wait = true;
-                                chat.menu_open = false;
+                        if let Some((i, signed_in)) = act {
+                            if signed_in {
+                                chat.login_flag("logout", BRAINS[i].0);
+                            } else {
+                                chat.start_login(BRAINS[i].0);
+                                chat.brain = BRAINS[i].0.into();
                             }
-                            Some((_, true)) => {
-                                chat.login_flag("logout");
-                                chat.menu_open = false;
-                            }
-                            Some((_, false)) => {
-                                chat.start_login();
-                                chat.menu_open = false;
-                            }
-                            None => {}
+                            chat.menu_open = false;
                         }
                     }
                     // ---- this build
@@ -1953,9 +1902,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let chat = &mut app.adzim;
 
-    // ---- ChatGPT not signed in: the login screen takes the place of the chat
-    if chat.needs_login() {
-        login_screen(chat, ui, &t);
+    // ---- the brain picked is not signed in: the login screen takes the place of the chat
+    if let Some(b) = chat.login_for() {
+        login_screen(chat, b, ui, &t);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         return;
     }
@@ -1971,7 +1920,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let roomy = list_h > 230.0;
 
     // ---- the conversation
-    let mut login_now = false;
+    let mut login_now = None;
     egui::ScrollArea::vertical()
         .id_salt("adzim-chat-scroll")
         .max_height(list_h)
@@ -2049,11 +1998,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                             if let Some(b) = &l.login {
                                 ui.add_space(6.0);
                                 let name = if b == "chatgpt" { "ChatGPT" } else { "Claude" };
-                                let (label, tip) = if b == "chatgpt" {
-                                    ("Log in with ChatGPT".to_string(), "Opens ChatGPT's sign-in page in your browser")
-                                } else {
-                                    (format!("Log in to {name}"), "Opens Terminal with the login command")
-                                };
+                                let (label, tip) = (format!("Log in with {name}"), format!("Opens {name}'s sign-in page in your browser"));
                                 let r = ui
                                     .add(
                                         egui::Button::new(RichText::new(label).font(Tokens::semibold(12.0)).color(Color32::WHITE))
@@ -2062,11 +2007,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                                     )
                                     .on_hover_text(tip);
                                 if r.clicked() {
-                                    if b == "chatgpt" {
-                                        login_now = true;
-                                    } else {
-                                        open_login(b);
-                                    }
+                                    login_now = Some(b.clone());
                                 }
                             }
                         });
@@ -2255,8 +2196,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if stop {
         chat.request_stop();
     }
-    if login_now {
-        chat.start_login();
+    if let Some(b) = login_now {
+        chat.start_login(&b);
     }
 
     // ---- files dragged over the panel: it is the drop target (app/input.rs attaches them on drop)
@@ -2293,156 +2234,65 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 // ---- PremiereAI: login, History and Release notes
 
-/// The login screen: ChatGPT is signed in to in the browser (the brain runs `codex login` with no window), and the panel
-/// follows it through `login.json`. The editor never sees a terminal.
-fn login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
-    if chat.login_for() == Some("claude") {
-        return claude_login_screen(chat, ui, t);
-    }
-    let waiting = chat.login_state == "waiting";
+/// The login screen: Claude or ChatGPT is signed in to in the browser (the brain runs `claude auth login`
+/// or `codex login` with no window), and the panel follows it through `login.json`. The editor never sees a terminal.
+fn login_screen(chat: &mut Chat, brain: &'static str, ui: &mut egui::Ui, t: &Tokens) {
+    let SignIn { state, detail, url } = chat.login_of(brain).clone();
+    let waiting = state == "waiting";
+    let (name, company) = if brain == "chatgpt" { ("ChatGPT", "OpenAI") } else { ("Claude", "Anthropic") };
     ui.add_space((ui.available_height() * 0.12).min(48.0));
     ui.vertical_centered(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         avatar(ui.painter(), r.center(), 28.0, t);
         ui.add_space(12.0);
-        ui.label(RichText::new("Sign in to ChatGPT").font(Tokens::semibold(16.0)).color(t.text));
+        ui.label(RichText::new(format!("Sign in to {name}")).font(Tokens::semibold(16.0)).color(t.text));
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Works with your own ChatGPT account.\nSign in once on this computer: it opens in your browser.")
+            RichText::new(format!("Works with your own {name} account.\nSign in once on this computer: it opens in your browser."))
                 .font(Tokens::ui(12.0))
                 .color(t.text_dim),
         );
         ui.add_space(16.0);
         if waiting {
+            // what it waits for: Claude Code's install, the editor in the browser, or the brain's first answer
+            let what = if detail.is_empty() { "Waiting for you in the browser…" } else { detail.as_str() };
             ui.horizontal(|ui| {
-                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap("Waiting for you in the browser…".into(), Tokens::ui(12.0), t.text).size().x;
+                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap(what.into(), Tokens::ui(12.0), t.text).size().x;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                 ui.add(egui::Spinner::new().size(18.0).color(t.accent));
-                ui.label(RichText::new("Waiting for you in the browser…").font(Tokens::ui(12.0)).color(t.text));
+                ui.label(RichText::new(what).font(Tokens::ui(12.0)).color(t.text));
             });
-            if !chat.login_detail.is_empty() {
-                ui.add_space(2.0);
-                ui.label(RichText::new(&chat.login_detail).font(Tokens::ui(11.0)).color(t.text_dim));
-            }
             ui.add_space(12.0);
             let again = egui::Button::new(RichText::new("Open the sign-in page again").font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
-            if ui.add_enabled(!chat.login_url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
-                open_url(&chat.login_url);
+            if ui.add_enabled(!url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
+                open_url(&url);
             }
             ui.add_space(4.0);
             if ui.add(egui::Button::new(RichText::new("Cancel").font(Tokens::ui(12.0))).frame(false)).clicked() {
-                chat.login_flag("login_cancel");
+                chat.login_flag("login_cancel", brain);
             }
         } else {
-            let b = egui::Button::new(RichText::new("Log in with ChatGPT").font(Tokens::semibold(13.5)).color(Color32::WHITE))
+            let b = egui::Button::new(RichText::new(format!("Log in with {name}")).font(Tokens::semibold(13.5)).color(Color32::WHITE))
                 .fill(t.accent)
                 .corner_radius(10.0)
                 .min_size(vec2(220.0, 36.0));
-            if ui.add(b).on_hover_text("Opens ChatGPT's sign-in page in your browser").clicked() {
-                chat.start_login();
+            if ui.add(b).on_hover_text(format!("Opens {name}'s sign-in page in your browser")).clicked() {
+                chat.start_login(brain);
             }
-            if chat.login_state == "error" || chat.login_detail.contains("Try again") {
+            if !detail.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new(&chat.login_detail).font(Tokens::ui(11.5)).color(Color32::from_rgb(0xff, 0x4d, 0x5e)));
+                let red = state == "error" || detail.contains("Try again");
+                let c = if red { Color32::from_rgb(0xff, 0x4d, 0x5e) } else { t.text_dim };
+                ui.label(RichText::new(&detail).font(Tokens::ui(11.5)).color(c));
             }
         }
         ui.add_space(18.0);
         ui.label(
-            RichText::new("Your password goes only to OpenAI's own page.\nThe work done here counts toward your ChatGPT plan.")
+            RichText::new(format!("Your password goes only to {company}'s own page.\nThe work done here counts toward your {name} plan."))
                 .font(Tokens::ui(10.5))
                 .color(t.text_faint),
         );
     });
-}
-
-/// Claude Code is not signed in on this computer: its Log in opens Terminal with `claude auth login` (which opens
-/// Anthropic's page in the browser); the panel asks again every few seconds until it is in.
-fn claude_login_screen(chat: &mut Chat, ui: &mut egui::Ui, t: &Tokens) {
-    ui.add_space((ui.available_height() * 0.12).min(48.0));
-    ui.vertical_centered(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-        avatar(ui.painter(), r.center(), 28.0, t);
-        ui.add_space(12.0);
-        ui.label(RichText::new("Sign in to Claude").font(Tokens::semibold(16.0)).color(t.text));
-        ui.add_space(4.0);
-        ui.label(RichText::new("Works with your own Claude account (Claude Code).\nSign in once on this computer.").font(Tokens::ui(12.0)).color(t.text_dim));
-        ui.add_space(16.0);
-        if chat.claude_wait {
-            ui.horizontal(|ui| {
-                let msg = "Finish signing in in Terminal and the browser…";
-                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap(msg.into(), Tokens::ui(12.0), t.text).size().x;
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.add(egui::Spinner::new().size(18.0).color(t.accent));
-                ui.label(RichText::new(msg).font(Tokens::ui(12.0)).color(t.text));
-            });
-            ui.add_space(12.0);
-            let again = egui::Button::new(RichText::new("Open Terminal again").font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
-            if ui.add(again).clicked() {
-                open_login("claude");
-            }
-            ui.add_space(4.0);
-            if ui.add(egui::Button::new(RichText::new("Cancel").font(Tokens::ui(12.0))).frame(false)).clicked() {
-                chat.claude_wait = false;
-            }
-        } else {
-            let b = egui::Button::new(RichText::new("Log in with Claude").font(Tokens::semibold(13.5)).color(Color32::WHITE))
-                .fill(t.accent)
-                .corner_radius(10.0)
-                .min_size(vec2(220.0, 36.0));
-            if ui.add(b).on_hover_text("Opens Terminal with Claude Code's login, which opens Anthropic's page in your browser").clicked() {
-                open_login("claude");
-                chat.claude_wait = true;
-            }
-            ui.add_space(6.0);
-            if ui.add(egui::Button::new(RichText::new("Use ChatGPT instead").font(Tokens::ui(12.0))).frame(false)).clicked() {
-                chat.brain = "chatgpt".into();
-            }
-        }
-        ui.add_space(18.0);
-        ui.label(
-            RichText::new("Your password goes only to Anthropic's own page.\nThe work done here counts toward your Claude plan.")
-                .font(Tokens::ui(10.5))
-                .color(t.text_faint),
-        );
-    });
-}
-
-/// Opens a command window with the brain's login command (Windows: the app's own tools come first on PATH).
-/// Claude Code's program: on the PATH, or where its own installer puts it (`~/.local/bin`).
-fn find_claude() -> std::path::PathBuf {
-    let exe = if cfg!(windows) { "claude.exe" } else { "claude" };
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::PathBuf::from);
-    let local = home.map(|h| h.join(".local/bin").join(exe)).filter(|p| p.is_file());
-    local.unwrap_or_else(|| std::path::PathBuf::from(exe))
-}
-
-#[cfg(windows)]
-fn open_login(brain: &str) {
-    // Claude: Claude Code is installed first if this computer has none (Anthropic's own installer), then its login
-    let cmd = if brain == "chatgpt" {
-        "codex login".to_string()
-    } else {
-        "set \"PATH=%USERPROFILE%\\.local\\bin;%PATH%\" & (where claude >nul 2>nul || (echo Installing Claude Code... & powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://claude.ai/install.ps1 | iex\")) & claude auth login".to_string()
-    };
-    use std::os::windows::process::CommandExt;
-    // a console window of its own (CREATE_NEW_CONSOLE); the line goes to cmd as it is (raw), so `&` chains the two
-    let line = format!("/k echo {}: log in, then go back and send your message again. & {cmd}", app_name());
-    let _ = std::process::Command::new("cmd.exe").raw_arg(line).creation_flags(0x0000_0010).spawn();
-}
-
-/// Opens Terminal with the brain's login command (`claude auth login` or `codex login`).
-#[cfg(not(windows))]
-fn open_login(brain: &str) {
-    let cmd = if brain == "chatgpt" { "codex login" } else { "claude auth login" };
-    let script = format!(
-        "tell application \"Terminal\"\nactivate\ndo script \"export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; clear; echo 'PremiereAI: log in, then go back to PremiereAI and send your message again.'; {cmd}\"\nend tell"
-    );
-    let _ = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 /// Reads this build's release notes and records this build in `versions.json` (once).

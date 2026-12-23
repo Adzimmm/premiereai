@@ -14,10 +14,12 @@ unfinished.json (a job cut off by Stop, the time limit or the app closing: "cont
 import hashlib, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, zipfile
 from pathlib import Path
 
-# agent_jobs.py: beside this file in a build; in the repo, in adzim-agent beside it (python -I leaves both out)
+# agent_jobs.py, agent_login.py and agent_pictures.py: beside this file in a build; in the repo, in adzim-agent beside it (python -I leaves them out)
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[2] / "adzim-agent" / "brain")]
 import agent_jobs as jobs
 from agent_jobs import Cut, Job
+from agent_login import Logins, exe, sign_in_ended
+import agent_pictures as pictures
 
 # UTF-8 everywhere, not the PC's code page (cp1252 on Windows, which lacks many characters an answer, a file name or a
 # tool's output can hold): the log (this program's stdout), the files it keeps, and what it reads from each tool
@@ -48,11 +50,6 @@ DEFAULT_BRAIN = "claude"
 NO_WINDOW = {"creationflags": 0x08000000} if WIN else {}   # CREATE_NO_WINDOW: no console flashing up
 
 
-def exe(name):
-    """a tool's full path (the app's own tools\\ folder is first on PATH on Windows; codex.cmd from npm on Windows;
-    Claude Code's own installer puts claude in ~/.local/bin, which may not be on the app's PATH)"""
-    local = Path.home() / ".local/bin" / (name + (".exe" if WIN else ""))
-    return shutil.which(name) or (str(local) if local.exists() else name)
 TIMEOUT = jobs.LIMIT                    # one message at most this long (5 hours; "continue" gives it 5 more)
 UNFINISHED = jobs.Unfinished(DIR)
 CURRENT = {"job": None}
@@ -343,7 +340,8 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
     if model or os.environ.get("ADZIM_CODEX_MODEL"): cfg += ["-m", model or os.environ["ADZIM_CODEX_MODEL"]]
     if effort: cfg += ["-c", f'model_reasoning_effort="{effort}"']
     # the user's own Codex settings (plugins, computer use, browser ...) are not Adzim's: --ignore-user-config
-    pics = [a for i in images for a in ("-i", str(i))]
+    # --image=…, one word: after "-i file" Codex takes the message itself for one more picture, and has no message left
+    pics = [f"--image={i}" for i in images]
     # full access, as the editor chose: shell commands and files anywhere, with no sandbox and no approvals
     base = [exe("codex"), "exec", "--json", "--ignore-user-config", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
             "-C", str(WORK), "-o", out, *cfg, *pics]
@@ -377,7 +375,7 @@ def run_codex(prompt, thread, images=(), model="", effort="", job=None):
 
 
 # ---------------------------------------------------------------- references the editor attached (any media)
-IMAGE = {"jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "psd"}
+IMAGE = pictures.PICTURES
 VIDEO = {"mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf", "mts"}
 AUDIO = {"mp3", "wav", "m4a", "aac", "flac", "ogg", "aif", "aiff"}
 TEXT = {"pdf", "txt", "md", "srt", "vtt", "csv", "json"}
@@ -490,15 +488,11 @@ def references(files, mid):
             except zipfile.BadZipFile: lines.append(f"- Zip {src.name}: not a zip file it can open")
             except Exception as e: lines.append(f"- Zip {src.name}: could not be unpacked or imported: {e}")
         elif ext in IMAGE:
-            dst = out / (src.stem + ".png" if ext in ("heic", "heif", "psd", "tif", "tiff") else src.name)
-            if dst.suffix == ".png" and ext != "png":
-                subprocess.run(["sips", "-s", "format", "png", "-Z", "2000", str(src), "--out", str(dst)], capture_output=True)
-            elif not big:
-                shutil.copyfile(src, dst)
-            if dst.exists():
+            dst = pictures.look_at(src, out, f"picture-{len(images) + 1}")
+            if dst:
                 images.append(dst); lines.append(f"- Picture {src.name} (original: {f}); look at: {rel(dst)}")
             else:
-                lines.append(f"- Picture {src.name} (original: {f}), too large to look at")
+                lines.append(f"- Picture {src.name} (original: {f}): it could not be opened here; say so to the editor")
         elif ext in VIDEO:
             secs, size, _ = probe(src); frames = []
             for k in range(6):   # six frames across the clip, small: enough to see its look, framing and content
@@ -513,8 +507,8 @@ def references(files, mid):
             lines.append(f"- Audio {src.name}: {secs:.1f} s{f', {ch} channels' if ch else ''} (original: {f}). You cannot listen to it; import it into the project when asked.")
         elif ext in OFFICE:
             dst = out / (src.stem + ".txt")
-            subprocess.run(["textutil", "-convert", "txt", str(src), "-output", str(dst)], capture_output=True)
-            lines.append(f"- Document {src.name} (original: {f})" + (f"; text: {rel(dst)}" if dst.exists() else ""))
+            read = pictures.document_text(src, dst)
+            lines.append(f"- Document {src.name} (original: {f})" + (f"; text: {rel(dst)}" if read else ""))
         elif ext in TEXT and not big:
             dst = out / src.name; shutil.copyfile(src, dst)
             lines.append(f"- Document {src.name} (original: {f}); read: {rel(dst)}")
@@ -829,67 +823,17 @@ def show_chat(history):
     except Exception as e: log(f"could not show the project's chat: {e}")
 
 
-# ---- ChatGPT login, without a terminal: the panel's login screen drops a flag file in DIR, `codex login` runs here with
-# no window and opens OpenAI's own sign-in page in the browser (its URL is passed on too, for "Open again"), and the
-# result goes to DIR/login.json {"state": "in"|"out"|"waiting"|"error", "detail", "url", "t"}, which the panel reads.
-LOGIN = {"proc": None}
+# ---- the sign-ins, without a terminal (agent_login.py): the panel's Log in, Cancel and Sign out, and login.json
+def after_sign_in(brain):
+    fresh_catalog(force=True)   # the models this account can use
 
 
-def login_state(state, detail="", url=""):
-    write_json(DIR / "login.json", {"brain": "chatgpt", "state": state, "detail": detail, "url": url, "t": time.time()})
+def login_note(text):
+    try: call("adzim.reply", {"text": text})
+    except Exception as e: log(f"the note did not reach VideoKraf: {e}")
 
 
-def check_login():
-    """ChatGPT's login on this computer (`codex login status`: exit 0 when logged in), written to login.json"""
-    try:
-        r = subprocess.run([exe("codex"), "login", "status"], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=30, **NO_WINDOW)
-        out = (r.stdout + r.stderr).strip().splitlines()
-        login_state("in" if r.returncode == 0 else "out", out[-1] if out else "")
-        return r.returncode == 0
-    except FileNotFoundError:
-        login_state("error", "Codex (the ChatGPT helper) is missing from this app's tools.")
-    except Exception as e:
-        login_state("error", str(e)[:200])
-    return False
-
-
-def run_login():
-    """`codex login` in the background: it opens the browser; this waits until the editor finishes there (10 min)"""
-    try:
-        p = subprocess.Popen([exe("codex"), "login"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, encoding="utf-8", errors="replace", **NO_WINDOW)
-    except FileNotFoundError:
-        login_state("error", "Codex (the ChatGPT helper) is missing from this app's tools."); return
-    LOGIN["proc"] = p
-    login_state("waiting", "Finish signing in in your browser.")
-    timer = threading.Timer(600, p.kill); timer.start()
-    url = ""
-    for line in p.stdout:
-        log(f"codex login: {line.rstrip()[:200]}")
-        m = re.search(r"https://\S+", line)
-        if m and not url:
-            url = m.group(0); login_state("waiting", "Finish signing in in your browser.", url)
-    p.wait(); timer.cancel(); LOGIN["proc"] = None
-    if check_login():
-        log("ChatGPT: logged in"); fresh_catalog(force=True)   # the models this account can use
-    elif p.returncode not in (0, None):
-        login_state("out", "The sign-in was not finished. Try again.")
-
-
-def login_flags():
-    """the panel's login screen: login, login_cancel, logout (flag files in DIR, present once)"""
-    if (DIR / "login").exists():
-        (DIR / "login").unlink(missing_ok=True)
-        if not LOGIN["proc"]: threading.Thread(target=run_login, daemon=True).start()
-    if (DIR / "login_cancel").exists():
-        (DIR / "login_cancel").unlink(missing_ok=True)
-        if LOGIN["proc"]: LOGIN["proc"].kill()
-    if (DIR / "logout").exists():
-        (DIR / "logout").unlink(missing_ok=True)
-        try: subprocess.run([exe("codex"), "logout"], capture_output=True, timeout=30, **NO_WINDOW)
-        except Exception as e: log(f"codex logout: {e}")
-        check_login()
+LOGINS = Logins(DIR, log, after_sign_in, login_note)
 
 
 def files_note():
@@ -926,10 +870,8 @@ def main():
         log("VideoKraf quit: the project's chat is saved"); os._exit(0)
     signal.signal(signal.SIGTERM, quit_now)
     log("adzim-otak started")
-    for f in ("login_cancel", "logout"): (DIR / f).unlink(missing_ok=True)   # "login" may be the panel's, just pressed
-    threading.Thread(target=check_login, daemon=True).start()
+    LOGINS.start()
     while True:
-        login_flags()
         try:
             if not connected:
                 fresh_catalog(force=True)
@@ -1016,11 +958,10 @@ def main():
         except Exception as e:
             if needs_login(e):
                 login = brain
-                if brain == "chatgpt": check_login()   # the panel shows its login screen
-                reply = ("ChatGPT needs you to sign in. Press \"Log in with ChatGPT\": the sign-in page opens in your browser. "
-                         "Finish there, then send your message again." if brain == "chatgpt" else
-                         f"{LABEL.get(brain, brain)} needs you to log in again. Press \"Log in to {LABEL.get(brain, brain)}\" below: "
-                         f"a {'command window' if WIN else 'Terminal'} opens, finish the login there, then send your message again.")
+                LOGINS.refuse(brain) if sign_in_ended(e) else LOGINS.check(brain)   # the panel shows its login screen
+                n = LABEL.get(brain, brain)
+                reply = (f"{n} needs you to sign in. Press \"Log in with {n}\": the sign-in page opens in your browser. "
+                         "Finish there, then send your message again.")
             elif job.steps:
                 # it failed part way (a lost connection): what it did is kept, and "continue" goes on with it
                 job.cut = "error"; rec = UNFINISHED.keep(job)

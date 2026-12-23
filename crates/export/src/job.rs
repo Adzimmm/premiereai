@@ -217,6 +217,12 @@ fn make_venc(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> Resu
     crate::stats::one_hw_encode_request(|| pick_encoder(&factories, settings.video_format(), w, h, rate, settings))
 }
 
+/// Whether a hardware encoder takes this export's pictures (`w` × `h`) on this machine: it is opened to find out, so
+/// ask once per job. For work that has a better software format than the hardware one's (render previews).
+pub fn hardware_encoder_takes(settings: &ExportSettings, w: u32, h: u32, rate: FrameRate) -> bool {
+    make_venc(settings, w, h, rate).is_ok_and(|(enc, _)| enc.hardware().is_some())
+}
+
 /// What the report says when FilmCraft's own encoder runs where a hardware one was asked for (H.264
 /// with Hardware encoding Auto) or declined the export (`declined`: which one and why). `None` when
 /// a hardware encoder runs, or none was asked for.

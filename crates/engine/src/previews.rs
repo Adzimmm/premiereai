@@ -2,7 +2,8 @@
 //! Delete Render Files…) and the timeline render bar.
 //!
 //! Segments, content hashes and the yellow/red cost estimate come from
-//! [`filmcraft_render::preview`]. A rendered segment is a ProRes 422 QuickTime file named
+//! [`filmcraft_render::preview`]. A rendered segment is a QuickTime file (H.264 from the GPU's encoder,
+//! ProRes 422 where there is none) named
 //! `<hash>.mov` in the project's preview cache directory, and a rendered part of a segment (In/Out
 //! inside it: Render In to Out renders only In to Out, like Premiere) is `<hash>-<off>-<len>.mov`,
 //! frames `off..off + len` counted from the segment start. Because the offsets are relative to the
@@ -567,7 +568,7 @@ impl PreviewStore {
 }
 
 /// Open a rendered preview file. Native builds read it in place (the container's index now,
-/// frames on demand): previews are full-resolution ProRes, gigabytes a minute, and reading each
+/// frames on demand): previews are full-resolution, up to gigabytes a minute, and reading each
 /// one whole filled memory during render and playback (#2185).
 #[cfg(any(unix, windows))]
 pub(crate) fn open_preview_file(_pool: &MediaPool, name: &str, path: &std::path::Path) -> Option<SharedSource> {
@@ -632,13 +633,54 @@ struct Todo {
     len: i64,
 }
 
+/// How a preview segment is written on a machine without a hardware encoder: ProRes, on the CPU.
+fn preview_settings() -> filmcraft_export::ExportSettings {
+    filmcraft_export::ExportSettings {
+        format: filmcraft_export::Format::ProRes,
+        scale: 1.0,
+        include_audio: false,
+        quality: 90,
+        bitrate_kbps: 0,
+        // Captions stay live over previews and are not part of the preview hash.
+        burn_captions: false,
+        part_of_batch: true,
+        // previews stand in for the monitor picture: display-referred SDR
+        sdr: true,
+        ..Default::default()
+    }
+}
+
+/// How a preview segment is written with the GPU's own encoder (NVENC, AMD, Intel): H.264 at a rate that keeps the
+/// picture, with keyframes close together so the monitor seeks fast. `None` where no hardware encoder takes
+/// `w` × `h` (or hardware encoding is off by default, as on macOS and Linux): ProRes then.
+///
+/// ProRes has no encoder on a GPU, so with it a render kept the CPU busy and the GPU idle: the encoding took twice as
+/// long as drawing the frames.
+fn hardware_preview_settings(w: u32, h: u32, rate: FrameRate) -> Option<filmcraft_export::ExportSettings> {
+    let base = preview_settings();
+    if base.hardware_encoding != filmcraft_export::HardwareEncoding::Auto {
+        return None;
+    }
+    // about 1.3 bits a pixel, within what H.264's levels allow
+    let bits = f64::from(w) * f64::from(h) * rate.as_f64() * 1.3;
+    let settings = filmcraft_export::ExportSettings {
+        format: filmcraft_export::Format::H264,
+        bitrate_kbps: (bits / 1000.0).clamp(20_000.0, 160_000.0) as u32,
+        max_bitrate_kbps: Some(240_000),
+        keyframe_distance: Some(12),
+        ..base
+    };
+    filmcraft_export::hardware_encoder_takes(&settings, w, h, rate).then_some(settings)
+}
+
 /// Start rendering previews as a background job. `{"wait": true}` renders synchronously.
 ///
 /// The In/Out modes render only the frames between In and Out (a segment that extends past them
 /// gets a partial preview), and every mode renders only frames that have no preview yet.
 pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
     let (seq, range) = in_out(s)?;
-    let rate = s.project.sequence(seq).ok_or(EngineError::NoSequence)?.settings.frame_rate;
+    let set = &s.project.sequence(seq).ok_or(EngineError::NoSequence)?.settings;
+    let (rate, size) = (set.frame_rate, (set.width, set.height));
     let store = s.previews.clone();
     let dir = store.dir().ok_or_else(|| EngineError::Other("render previews are not available here (no preview folder)".into()))?;
     let segs = store.segments(&s.project, seq);
@@ -682,6 +724,10 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
         let t0 = web_time::Instant::now();
         let mut bytes = 0u64;
         let mut done_frames = 0u64;
+        let mut encoder: Option<String> = None;
+        let gpu0 = filmcraft_export::gpu_render_stats().frames;
+        let prores = preview_settings();
+        let mut hardware = hardware_preview_settings(size.0, size.1, rate);
         let mut outcome: std::result::Result<(), String> = Ok(());
         for (k, t) in todo.iter().enumerate() {
             if prog.cancel.load(Ordering::Relaxed) {
@@ -692,23 +738,29 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
             let name = part_name(&t.seg.hash, t.off, t.len, t.seg.frames);
             let part = dir.join(format!("{name}.part"));
             let first = t.seg.first_frame.saturating_add(t.off);
-            let settings = filmcraft_export::ExportSettings {
-                format: filmcraft_export::Format::ProRes,
+            let range = TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)));
+            let to = |base: &filmcraft_export::ExportSettings| filmcraft_export::ExportSettings {
                 path: part.to_string_lossy().to_string(),
-                range: Some(TimeRange::from_bounds(rate.tick_of(first), rate.tick_of(first.saturating_add(t.len)))),
-                scale: 1.0,
-                include_audio: false,
-                quality: 90,
-                bitrate_kbps: 0,
-                // Captions stay live over previews and are not part of the preview hash.
-                burn_captions: false,
-                part_of_batch: true,
-                // previews stand in for the monitor picture: display-referred SDR
-                sdr: true,
-                ..Default::default()
+                range: Some(range),
+                ..base.clone()
             };
-            match filmcraft_export::export(&project, seq, &settings, &provider, &prog) {
+            let mut rendered = match &hardware {
+                Some(h) => filmcraft_export::export(&project, seq, &to(h), &provider, &prog),
+                None => filmcraft_export::export(&project, seq, &to(&prores), &provider, &prog),
+            };
+            if let Err(e) = &rendered
+                && hardware.is_some()
+                && !prog.cancel.load(Ordering::Relaxed)
+            {
+                // the GPU's encoder gave up (a lost device, no session left): this and the rest as ProRes
+                log::warn!("render previews: the hardware encoder failed ({e}); writing ProRes");
+                hardware = None;
+                prog.done.store(done_frames, Ordering::Relaxed);
+                rendered = filmcraft_export::export(&project, seq, &to(&prores), &provider, &prog);
+            }
+            match rendered {
                 Ok(r) => {
+                    encoder = r.encoder.or(encoder);
                     bytes += r.bytes;
                     done_frames += r.frames;
                     let fin = dir.join(&name);
@@ -732,13 +784,17 @@ pub fn render(s: &mut Session, mode: RenderMode, p: &Value) -> Result<Value> {
             seconds: secs,
             bytes,
             render_fps: done_frames as f64 / secs.max(1e-6),
+            encoder: encoder.clone(),
             ..Default::default()
         });
+        // what did the work, for whoever wonders whether the GPU is used
+        let on_gpu = filmcraft_export::gpu_render_stats().frames.saturating_sub(gpu0).min(done_frames);
+        let how = format!("GPU drew {on_gpu} of {done_frames}; encoder: {}", encoder.as_deref().unwrap_or("software"));
         if let Err(e) = &r {
             *prog.error.lock().unwrap_or_else(|x| x.into_inner()) = Some(e.clone());
         }
         *prog.status.lock().unwrap_or_else(|e| e.into_inner()) =
-            if r.is_ok() { format!("Rendered {done_frames} frames in {secs:.1}s") } else { "Render stopped".into() };
+            if r.is_ok() { format!("Rendered {done_frames} frames in {secs:.1}s ({how})") } else { "Render stopped".into() };
         prog.finished.store(true, Ordering::Relaxed);
         *res.lock().unwrap_or_else(|x| x.into_inner()) = Some(r);
     };

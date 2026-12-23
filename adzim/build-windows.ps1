@@ -10,7 +10,7 @@
   Produces in dist\windows\:
     AI Suite\                         one folder to copy: open AI Suite.exe, then Open any app
       AI Suite.exe                    lists the apps beside it, opens each, and signs out of Claude and ChatGPT
-      tools\                        uv, Codex and ffmpeg, once for all the apps
+      tools\                        uv, Python, Codex and ffmpeg, once for all the apps
       PremiereAI\  VectorAI\  WordAI\  EffectAI\  GridAI\  PhotoAI\  AudioAI\   <Name>.exe in each opens it too
     AI-Suite-windows.zip              all of it
     AI-Suite-Setup-<version>.exe      the installer for another PC: tick the apps to install (Inno Setup 6:
@@ -20,10 +20,10 @@
   No sign-in goes into the zips: Claude's and ChatGPT's sign-ins live in the PC's user profile, so each PC starts
   signed out, and the script stops if a sign-in file got into the folder.
 
-  Each app has the Agent panel with both brains (Claude and ChatGPT), as on the Mac. tools\ has uv.exe (Python
-  comes on the first start), codex.exe and ffmpeg.exe: an app uses its own tools\ when its folder has one, else the
-  suite's, beside its folder. Claude Code is installed on the PC itself:
-    irm https://claude.ai/install.ps1 | iex
+  Each app has the Agent panel with both brains (Claude and ChatGPT), as on the Mac. tools\ has uv.exe, python\,
+  codex.exe and ffmpeg.exe: an app uses its own tools\ when its folder has one, else the
+  suite's, beside its folder. Claude Code is installed on the PC itself: the setup looks for it and offers to
+  install it (AI Suite.exe --install-claude), and so does the first Claude sign-in.
   Data: %APPDATA%\<Name>. Finished files: %USERPROFILE%\Adzim\<Name>.
 
   Needs: Rust (rustup, MSVC toolchain: Visual Studio Build Tools with "Desktop development with C++"), git, and the
@@ -111,6 +111,23 @@ function Save-Codex {
     Copy-Item -LiteralPath $src -Destination $Tools -Force
   }
 }
+# Python for the Agent's brains (tools\python): uv's own build, so a new PC has nothing to download before its first message.
+# Without the parts no brain uses (Tk, tests, C headers); its licence stays beside it.
+function Save-Python {
+  $dl = Join-Path $Cache 'python-dl'
+  Invoke-Native 'Python 3.12' { & (Join-Path $Tools 'uv.exe') python install 3.12 --install-dir $dl --no-bin --no-registry }
+  $from = Get-ChildItem -LiteralPath $dl -Directory -Filter 'cpython-3.12.*-windows-x86_64-none' | Sort-Object { [version]($_.Name -split '-')[1] } | Select-Object -Last 1
+  if (-not $from) { throw "uv left no Python 3.12 in $dl" }
+  $to = Join-Path $Tools 'python'
+  if (Test-Path -LiteralPath $to) { Remove-Item -LiteralPath $to -Recurse -Force }
+  Copy-Item -LiteralPath $from.FullName -Destination $to -Recurse
+  foreach ($d in 'tcl', 'include', 'libs', 'Scripts', 'Lib\test', 'Lib\idlelib', 'Lib\tkinter', 'Lib\turtledemo', 'Lib\ensurepip', 'Lib\site-packages') {
+    $p = Join-Path $to $d; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+  }
+  Get-ChildItem -LiteralPath $to -Recurse -File | Where-Object { $_.Extension -eq '.pdb' -or $_.Name -match '^(tcl|tk|_tkinter|_test)' } | Remove-Item -Force
+  Get-ChildItem -LiteralPath $to -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+  Invoke-Native 'Python starts' { & (Join-Path $to 'python.exe') -I -B -c 'import ctypes, hashlib, json, socket, ssl, sqlite3, urllib.request, xml.etree.ElementTree, zipfile' }
+}
 if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex-code-mode-host.exe'))) {
   New-Item -ItemType Directory -Force -Path $Cache, $Tools | Out-Null
   Expand-Exe (Get-ReleaseAsset 'astral-sh/uv' '^uv-x86_64-pc-windows-msvc\.zip$' $Cache) 'uv.exe' $Tools
@@ -118,7 +135,8 @@ if (-not $SkipTools -or -not (Test-Path -LiteralPath (Join-Path $Tools 'codex-co
   $ff = Get-ReleaseAsset 'BtbN/FFmpeg-Builds' '^ffmpeg-master-latest-win64-lgpl\.zip$' $Cache
   Expand-Exe $ff 'ffmpeg.exe' $Tools
   Expand-Exe $ff 'ffprobe.exe' $Tools
-}
+  Save-Python
+} elseif (-not (Test-Path -LiteralPath (Join-Path $Tools 'python\python.exe'))) { Save-Python }
 New-Item -ItemType Directory -Force -Path $Out, $Suite | Out-Null
 $SuiteTools = Join-Path $Suite 'tools'   # one copy for every app
 if (Test-Path -LiteralPath $SuiteTools) { Remove-Item -LiteralPath $SuiteTools -Recurse -Force }
@@ -187,7 +205,7 @@ function Save-AppZip([string] $Name, [switch] $NoFfmpeg) {
     Copy-Item -LiteralPath (Join-Path $Suite $Name) -Destination $app -Recurse
     New-Item -ItemType Directory -Force -Path (Join-Path $app 'tools') | Out-Null
     $not = if ($NoFfmpeg) { 'ff*' } else { @() }
-    Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude $not
+    Copy-Item -Path (Join-Path $Tools '*') -Destination (Join-Path $app 'tools') -Exclude $not -Recurse
     Assert-NoSignIn $app
     Save-Zip $Name $app
   } finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force } }
@@ -242,7 +260,8 @@ if ($Apps -contains 'PremiereAI') {
   foreach ($f in 'adzim_otak.py', 'whisper_worker.py', 'studio_mcp.py', 'mcp_videokraf.py', 'ADZIM.md', 'STUDIO.md') {
     Copy-Item -LiteralPath (Join-Path $Root "adzim\$f") -Destination $adz
   }
-  Copy-Item -LiteralPath (Join-Path $AgentRepo 'brain\agent_jobs.py') -Destination $adz   # long jobs: progress and "continue" (shared)
+  # shared with the other apps: long jobs (progress and "continue"), the sign-ins, the attached pictures
+  foreach ($f in 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }
   $th = Join-Path $adz 'three'; New-Item -ItemType Directory -Force -Path $th | Out-Null
   foreach ($f in 'package.json', 'page.html', 'lib.js', 'render.mjs') { Copy-Item -LiteralPath (Join-Path $Root "adzim\three\$f") -Destination $th }
   Push-Location $Root
@@ -268,7 +287,7 @@ if ($Apps -contains 'VectorAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\aiclient-launcher.exe") -Destination (Join-Path $app 'VectorAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'vectorcraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\VEKTORKRAF.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\VectorAI.icns') $adz
@@ -285,7 +304,7 @@ if ($Apps -contains 'WordAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\wordai-launcher.exe") -Destination (Join-Path $app 'WordAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'wordcraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\WORDAI.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\WordAI.icns') $adz
@@ -302,7 +321,7 @@ if ($Apps -contains 'EffectAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\effectai-launcher.exe") -Destination (Join-Path $app 'EffectAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'effectcraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\EFFECTAI.md') -Destination $adz
   Copy-Licences $repo $app
   # its logo is a PNG (drawn on Windows), and the .ico beside it
@@ -321,7 +340,7 @@ if ($Apps -contains 'GridAI') {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\gridai-launcher.exe") -Destination (Join-Path $app 'GridAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'gridcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'gridcraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\GRIDAI.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\GridAI.icns') $adz
@@ -338,7 +357,7 @@ if ($Apps -contains 'PhotoAI' -and (Test-Launcher 'PhotoAI' $PhotoRepo)) {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\photoai-launcher.exe") -Destination (Join-Path $app 'PhotoAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'photocraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'photocraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\FOTOKRAF.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\PhotoAI.icns') $adz
@@ -355,7 +374,7 @@ if ($Apps -contains 'AudioAI' -and (Test-Launcher 'AudioAI' $AudioRepo)) {
   Copy-Item -LiteralPath (Join-Path $repo "adzim\launcher\target\$Target\release\audioai-launcher.exe") -Destination (Join-Path $app 'AudioAI.exe')
   Copy-Item -LiteralPath (Join-Path $bin 'soundcraft.exe') -Destination $app
   Copy-Item -LiteralPath (Join-Path $bin 'soundcraft-cli.exe') -Destination $adz
-  foreach ($f in 'kraf_otak.py', 'agent_jobs.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
+  foreach ($f in 'kraf_otak.py', 'agent_jobs.py', 'agent_login.py', 'agent_pictures.py') { Copy-Item -LiteralPath (Join-Path $AgentRepo "brain\$f") -Destination $adz }   # the shared brain
   Copy-Item -LiteralPath (Join-Path $repo 'adzim\SUARAKRAF.md') -Destination $adz
   Copy-Licences $repo $app
   Save-AppLogo (Join-Path $repo 'adzim\brand\AudioAI.icns') $adz
@@ -510,14 +529,50 @@ $uninstalls
 
 [Tasks]
 Name: "desktopicon"; Description: "AI Suite on the desktop"; GroupDescription: "Shortcuts:"
+; only on a PC that has none (Codex, the ChatGPT side, comes with the apps' tools)
+Name: "claude"; Description: "Install Claude Code, which this PC does not have (downloads about 300 MB)"; GroupDescription: "For the Agent with Claude:"; Check: not HasClaude
 
 [Icons]
 $icons
 
 [Run]
+; not fatal: without the internet the setup still finishes, and the first Claude sign-in installs it
+Filename: "{app}\AI Suite.exe"; Parameters: "--install-claude"; StatusMsg: "Installing Claude Code (about 300 MB)..."; Tasks: claude; Flags: waituntilterminated
 ; through Explorer, not started by Setup itself: what Setup starts keeps Setup's RedirectionGuard (on this Windows, despite
 ; Inno's help), and an app opened from that AI Suite can't start its assistant (uv can't follow its own Python link)
 Filename: "{win}\explorer.exe"; Parameters: """{app}\AI Suite.exe"""; Description: "Open AI Suite"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Claude Code as the apps look for it: where its own installer puts it, or on the PATH (npm's claude.cmd does not count) }
+function HasClaude: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{%USERPROFILE}\.local\bin\claude.exe')) or (FileSearch('claude.exe', GetEnv('PATH')) <> '');
+end;
+
+function HasCodex: Boolean;
+begin
+  Result := FileSearch('codex.exe', GetEnv('PATH')) <> '';
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  Claude, Codex: String;
+begin
+  if HasClaude then
+    Claude := 'Claude Code: found on this PC'
+  else if WizardIsTaskSelected('claude') then
+    Claude := 'Claude Code: not on this PC, will be installed now'
+  else
+    Claude := 'Claude Code: not on this PC (your first Claude sign-in will install it)';
+  if HasCodex then
+    Codex := 'Codex (ChatGPT): found on this PC; the apps use the one that comes with AI Suite'
+  else
+    Codex := 'Codex (ChatGPT): not on this PC, comes with AI Suite';
+  Result := 'The Agent:' + NewLine + Space + Claude + NewLine + Space + Codex + NewLine + NewLine;
+  if MemoDirInfo <> '' then Result := Result + MemoDirInfo + NewLine + NewLine;
+  if MemoComponentsInfo <> '' then Result := Result + MemoComponentsInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then Result := Result + MemoTasksInfo;
+end;
 "@
 $issFile = Join-Path $Out 'AI-Suite.iss'
 [IO.File]::WriteAllText($issFile, $iss, [Text.UTF8Encoding]::new($true))

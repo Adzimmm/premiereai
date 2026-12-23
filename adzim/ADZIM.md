@@ -69,7 +69,7 @@ All times are SECONDS on the sequence; `time` is in ticks (254016000000 per seco
   level: `effects.setParam {"clip": id, "effect": "volume", "param": "level", "value": -12}` (dB; -18 to -12 under talking).
 - Mute a track: `timeline.setTrack {"track": "A1", "muted": true}`.
 - "undo" / "balik": `fc: edit.undo {}` ("redo": `fc: edit.redo {}`).
-- Export: on Windows `file.exportMedia` renders and encodes on the editor's GPU by default (GPU rendering + hardware encoding, the CPU wherever the GPU can't); only when the editor asks for no GPU / CPU only, add `"gpuRendering": "off", "hardwareEncoding": "off"`.
+- Export: on Windows `file.exportMedia` renders and encodes on the editor's GPU by default (GPU rendering + hardware encoding, the CPU wherever the GPU can't); only when the editor asks for no GPU / CPU only, add `"gpuRendering": "off", "hardwareEncoding": "off"`. Render In to Out (`sequence.renderInToOut`) also draws and encodes on the GPU; its job's status in `jobs.list` says how many frames the GPU drew and which encoder ran.
 
 ## Attached references
 - The editor can attach pictures, video, audio or documents as references. The message lists them: the original

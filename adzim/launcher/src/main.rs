@@ -196,8 +196,7 @@ fn main() {
 
     // the tools first on PATH, for the app, the brain and everything they start
     let tools = tools_dir(&here);
-    let path = std::env::join_paths(std::iter::once(tools.clone()).chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths)))
-        .unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(tools.clone()).chain(std::env::var_os("PATH").iter().flat_map(std::env::split_paths))).unwrap_or_default();
     let env = |c: &mut Command| {
         c.env("PATH", &path)
             .env("ADZIM_DIR", &dir)
@@ -218,20 +217,46 @@ fn main() {
     if otak.is_file() {
         let _ = std::fs::rename(&otak, dir.join("otak.prev.log"));
     }
-    let mut brain = Command::new(tools.join("uv.exe"));
-    brain.args(["run", "--quiet", "--no-project", "--python", "3.12", "--script"]).arg(here.join("adzim/adzim_otak.py"));
-    env(&mut brain);
-    brain.current_dir(&dir).stdin(Stdio::null()).stdout(log_file(&otak)).stderr(log_file(&otak));
-    let brain = no_window(&mut brain).spawn().ok();
-    if let Some(b) = &brain {
-        let _ = std::fs::write(dir.join("brain.pid"), b.id().to_string());
-    }
+    // with the Python that comes with the tools (nothing to download on a new computer), else the one uv gets
+    let start_brain = || {
+        let python = tools.join("python").join("python.exe");
+        let mut c = if python.is_file() {
+            let mut c = Command::new(python);
+            c.args(["-I", "-B"]);
+            c
+        } else {
+            let mut c = Command::new(tools.join("uv.exe"));
+            c.args(["run", "--quiet", "--no-project", "--python", "3.12", "--script"]);
+            c
+        };
+        c.arg(here.join("adzim/adzim_otak.py"));
+        env(&mut c);
+        c.current_dir(&dir).stdin(Stdio::null()).stdout(log_file(&otak)).stderr(log_file(&otak));
+        let brain = no_window(&mut c).spawn().ok();
+        if let Some(b) = &brain {
+            let _ = std::fs::write(dir.join("brain.pid"), b.id().to_string());
+        }
+        (brain, Instant::now())
+    };
+    let (mut brain, mut started) = start_brain();
 
     let mut app_cmd = Command::new(&engine);
     app_cmd.arg("--control").arg(port.to_string()).args(std::env::args_os().skip(1)).env("FILMCRAFT_CONTROL_TOKEN", &tok);
     env(&mut app_cmd);
     app_cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log_file(&dir.join("app.log")));
-    let status = app_cmd.spawn().and_then(|mut c| c.wait());
+    let status = app_cmd.spawn().and_then(|mut c| {
+        loop {
+            if let Some(s) = c.try_wait()? {
+                return Ok(s);
+            }
+            // a brain that ended (it could not start, or crashed) is started again while the app is open
+            let ended = brain.as_mut().is_none_or(|b| !matches!(b.try_wait(), Ok(None)));
+            if ended && started.elapsed() > Duration::from_secs(10) {
+                (brain, started) = start_brain();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
     if let Err(e) = &status {
         alert(&app, &format!("{app} could not start: {e}\n{}", engine.display()));
     }
