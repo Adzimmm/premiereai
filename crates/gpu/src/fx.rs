@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use filmcraft_render::gpufx::FxOp;
+use filmcraft_render::lumetri_sections::{CURVE_N, Grade, Hsl, LutRef};
 use filmcraft_render::plan::LayerFx;
 
 /// Working texture format.
@@ -57,6 +58,14 @@ const OP_BOKEH_BOOST: u32 = 33;
 const OP_BOKEH: u32 = 34;
 const OP_BOKEH_UP: u32 = 35;
 const OP_THREE_WAY: u32 = 36;
+const OP_LUT: u32 = 37;
+const OP_GRADE: u32 = 38;
+const OP_HSL: u32 = 39;
+
+/// Texels a row of a cube texture holds (`CUBE_ROW` in `fx.wgsl`).
+const CUBE_ROW: usize = 2048;
+/// Cube textures kept from frame to frame: a sequence's grades share a few LUTs.
+const CUBES_KEPT: usize = 8;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -68,6 +77,8 @@ pub(crate) struct FxStage {
     source: wgpu::RenderPipeline,
     pool: HashMap<(u32, u32), Vec<Target>>,
     used: HashSet<(u32, u32)>,
+    /// The LUTs in use as textures, the most recent last.
+    cubes: Vec<(LutRef, wgpu::TextureView)>,
     /// Open [`begin_frame`](Self::begin_frame)s.
     frames: u32,
     /// Working textures created so far (a steady stream of frames creates none).
@@ -105,6 +116,10 @@ struct Step {
     /// Bokeh Blur's gather: its kernel (`filmcraft_render::vfx::bokeh_kernel`), read as the aux
     /// texture.
     kernel: Vec<(i32, i32, f32)>,
+    /// The cube a Color Grading pass samples, read as the aux texture.
+    cube: Option<LutRef>,
+    /// Color Grading's curve tables ([`curve_texels`]), read as the curves texture.
+    curves: Vec<[f32; 4]>,
 }
 
 fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
@@ -112,7 +127,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
-    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new() }
+    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new(), cube: None, curves: Vec::new() }
 }
 
 /// Texels a row of a kernel texture holds.
@@ -121,14 +136,20 @@ const KERNEL_ROW: usize = 64;
 /// Bokeh Blur's kernel as a texture: entry `k` at (`k` % [`KERNEL_ROW`], `k` / [`KERNEL_ROW`]),
 /// (dx, dy, weight, 0). At most 2500 entries: 40 rows.
 fn kernel_texture(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &[(i32, i32, f32)]) -> wgpu::TextureView {
-    let rows = kernel.len().div_ceil(KERNEL_ROW).max(1);
-    let mut texels = vec![0f32; rows * KERNEL_ROW * 4];
-    for (t, &(dx, dy, wt)) in texels.as_chunks_mut::<4>().0.iter_mut().zip(kernel) {
-        *t = [dx as f32, dy as f32, wt, 0.0];
+    table_texture(device, queue, KERNEL_ROW, kernel.iter().map(|&(dx, dy, wt)| [dx as f32, dy as f32, wt, 0.0]))
+}
+
+/// A table as a texture of `row` texels a row: entry `k` at (`k` % `row`, `k` / `row`).
+fn table_texture(device: &wgpu::Device, queue: &wgpu::Queue, row: usize, table: impl ExactSizeIterator<Item = [f32; 4]>) -> wgpu::TextureView {
+    let rows = table.len().div_ceil(row).max(1);
+    let mut bytes = Vec::with_capacity(rows * row * 16);
+    for v in table.flatten() {
+        bytes.extend_from_slice(&v.to_le_bytes());
     }
-    let size = wgpu::Extent3d { width: KERNEL_ROW as u32, height: rows as u32, depth_or_array_layers: 1 };
+    bytes.resize(rows * row * 16, 0);
+    let size = wgpu::Extent3d { width: row as u32, height: rows as u32, depth_or_array_layers: 1 };
     let t = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("filmcraft-fx-kernel"),
+        label: Some("filmcraft-fx-table"),
         size,
         mip_level_count: 1,
         sample_count: 1,
@@ -137,14 +158,70 @@ fn kernel_texture(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &[(i32, i3
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let bytes: Vec<u8> = texels.iter().flat_map(|v| v.to_le_bytes()).collect();
     queue.write_texture(
         t.as_image_copy(),
         &bytes,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((KERNEL_ROW * 16) as u32), rows_per_image: Some(rows as u32) },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some((row * 16) as u32), rows_per_image: Some(rows as u32) },
         size,
     );
     t.create_view(&Default::default())
+}
+
+/// The curve tables as three rows of [`CURVE_N`] texels (`curve_at` in `fx.wgsl`): Luma, Red, Green, Blue;
+/// Hue vs Sat, Hue vs Hue, Hue vs Luma, Luma vs Sat; Sat vs Sat. A missing one is not read.
+fn curve_texels(g: &Grade) -> Vec<[f32; 4]> {
+    let mut out = vec![[0.0; 4]; CURVE_N * 3];
+    for (c, table) in g.curves.iter().enumerate() {
+        let Some(table) = table else { continue };
+        for (t, v) in out.iter_mut().skip(c / 4 * CURVE_N).zip(table) {
+            t[c % 4] = *v;
+        }
+    }
+    out
+}
+
+/// A cube's size and domain in the last two parameter vectors, where `cube_at` reads them.
+fn cube_step(code: u32, i1: [u32; 4], p: &[f32], lut: Option<&LutRef>) -> Step {
+    let mut s = step(code, i1, p);
+    if let Some((lut, c)) = lut.and_then(|l| Some((l, l.gpu_cube()?))) {
+        let (lo, hi) = (c.domain_min, c.domain_max);
+        for (d, v) in s.p.iter_mut().skip(16).zip([lo[0], lo[1], lo[2], c.size as f32, hi[0], hi[1], hi[2]]) {
+            *d = v;
+        }
+        s.cube = Some(lut.clone());
+    }
+    s
+}
+
+/// Color Grading's look, wheels and curves: one pass.
+fn grade_step(g: &Grade) -> Step {
+    let used = g.curves.iter().enumerate().fold(0, |m, (c, t)| if t.is_some() { m | 1 << c } else { m });
+    let [s, m, h] = g.wheels.unwrap_or_default();
+    let p = [g.look_k, 0.0, 0.0, 0.0, s[0], s[1], s[2], s[3], m[0], m[1], m[2], m[3], h[0], h[1], h[2], h[3]];
+    let mut st = cube_step(OP_GRADE, [g.look, g.look_lut.is_some() as u32, used, g.wheels.is_some() as u32], &p, g.look_lut.as_ref());
+    if used != 0 {
+        st.curves = curve_texels(g);
+    }
+    st
+}
+
+fn hsl_step(h: &Hsl) -> Step {
+    let p = [h.hue, h.hue_range, h.sat_min, h.luma_min, h.luma_max, h.soft, h.temp, h.tint, h.sat, h.hue_shift];
+    step(OP_HSL, [h.show_mask, 0, 0, 0], &p)
+}
+
+/// An unsharp mask: its blur passes, then the combine.
+fn unsharp(rx: &[u32], ry: &[u32], amount: f32, threshold: f32, out: &mut Vec<Step>) {
+    let mut passes = Vec::new();
+    boxes(rx, false, true, &mut passes);
+    boxes(ry, true, true, &mut passes);
+    for s in &mut passes {
+        s.unsharp_blur = true;
+    }
+    out.append(&mut passes);
+    let mut s = step(OP_UNSHARP, [0; 4], &[amount, threshold]);
+    s.combine = true;
+    out.push(s);
 }
 
 /// Box passes along x (vertical = false) or y for the radii (radius 0 is a no-op on the CPU).
@@ -220,14 +297,7 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             }
         }
         FxOp::Unsharp { rx, ry, amount, threshold } => {
-            boxes(rx, false, true, &mut out);
-            boxes(ry, true, true, &mut out);
-            for s in &mut out {
-                s.unsharp_blur = true;
-            }
-            let mut s = step(OP_UNSHARP, [0; 4], &[*amount, *threshold]);
-            s.combine = true;
-            out.push(s);
+            unsharp(rx, ry, *amount, *threshold, &mut out);
         }
         FxOp::Crop { x0, x1, y0, y1, feather } => out.push(step(OP_CROP, [0; 4], &[*x0, *x1, *y0, *y1, *feather])),
         FxOp::Resample(r) => {
@@ -282,8 +352,12 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
             vround,
             vfeather,
             aspect,
+            sections,
             ..
         } => {
+            if let Some(lut) = sections.as_ref().and_then(|s| s.input_lut.as_ref()) {
+                out.push(cube_step(OP_LUT, [0; 4], &[], Some(lut)));
+            }
             let ge = [gains[0] * exposure, gains[1] * exposure, gains[2] * exposure];
             let b0 = -bl * 0.15;
             let w0 = 1.0 - wh * 0.15;
@@ -320,6 +394,13 @@ fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
                 0.0,
             ];
             out.push(step(OP_LUMETRI, [*creative_on as u32, *vignette_on as u32, 0, 0], &p));
+            if let Some(s) = sections {
+                out.extend(s.grade.as_ref().map(grade_step));
+                out.extend(s.hsl.as_ref().map(hsl_step));
+                if let Some(s) = &s.sharpen {
+                    unsharp(&s.rx, &s.ry, s.amount, 0.0, &mut out);
+                }
+            }
         }
     }
     out
@@ -373,6 +454,7 @@ impl FxStage {
                     count: None,
                 },
                 tex(3),
+                tex(4),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
@@ -407,7 +489,7 @@ impl FxStage {
             multiview_mask: None,
             cache: None,
         });
-        Self { px: compute("fx_px"), run: compute("fx_run"), bgl, source, pool: HashMap::new(), used: HashSet::new(), frames: 0, created: 0 }
+        Self { px: compute("fx_px"), run: compute("fx_run"), bgl, source, pool: HashMap::new(), used: HashSet::new(), cubes: Vec::new(), frames: 0, created: 0 }
     }
 
     /// Start a frame: pooled textures of sizes no layer uses by [`end_frame`](Self::end_frame)
@@ -463,6 +545,25 @@ impl FxStage {
         v.iter().take(n).cloned().collect()
     }
 
+    /// `lut` as a texture, uploaded when it is not one of the last few used.
+    fn cube(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lut: &LutRef) -> Option<wgpu::TextureView> {
+        if let Some(i) = self.cubes.iter().position(|(l, _)| l == lut) {
+            let kept = self.cubes.remove(i);
+            self.cubes.push(kept);
+        } else {
+            let data = &lut.gpu_cube()?.data;
+            if data.len().div_ceil(CUBE_ROW) > device.limits().max_texture_dimension_2d as usize {
+                return None;
+            }
+            let view = table_texture(device, queue, CUBE_ROW, data.iter().map(|c| [c[0], c[1], c[2], 0.0]));
+            if self.cubes.len() >= CUBES_KEPT {
+                self.cubes.remove(0);
+            }
+            self.cubes.push((lut.clone(), view));
+        }
+        self.cubes.last().map(|(_, v)| v.clone())
+    }
+
     /// Prepare the passes of `fx`, whose source draw uses `source_bg` (a layer bind group whose
     /// uniforms map the frame onto the working image). None when the working image does not fit
     /// in a texture (the layer is then drawn without its effects — never larger than the source
@@ -496,7 +597,12 @@ impl FxStage {
             let keep = if s.unsharp_blur || s.combine { orig } else { None };
             let dst = (0..n).find(|k| *k != cur && Some(*k) != keep)?;
             let kernel = (!s.kernel.is_empty()).then(|| kernel_texture(device, queue, &s.kernel));
-            let aux = match (s.combine, orig, &kernel) {
+            let cube = match &s.cube {
+                Some(lut) => Some(self.cube(device, queue, lut)?),
+                None => None,
+            };
+            let curves = (!s.curves.is_empty()).then(|| table_texture(device, queue, CURVE_N, s.curves.iter().copied()));
+            let aux = match (s.combine, orig, kernel.as_ref().or(cube.as_ref())) {
                 (true, Some(o), _) => views.get(o)?,
                 (_, _, Some(k)) => k,
                 _ => dummy,
@@ -523,6 +629,7 @@ impl FxStage {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(views.get(cur)?) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(views.get(dst)?) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(aux) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(curves.as_ref().unwrap_or(dummy)) },
                 ],
             });
             let groups = if s.run {

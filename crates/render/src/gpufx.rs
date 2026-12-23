@@ -14,8 +14,9 @@ use filmcraft_geom::Affine;
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
 
-use crate::effects::{FxCtx, b, choice, color, dec, enc, f, gaussian_boxes, grade_space, lift_scale, on, point, text};
+use crate::effects::{FxCtx, b, choice, color, dec, enc, f, gaussian_boxes, grade_space, lift_scale, on, point};
 use crate::image::Image;
+use crate::lumetri_sections::Sections;
 
 /// A bilinear resample of the working image through an affine map (`Image::transformed` at a
 /// magnification or mild minification: no mip pre-filter).
@@ -217,7 +218,10 @@ pub enum FxOp {
         vround: f32,
         vfeather: f32,
         aspect: f32,
-        gpu_capable: bool,
+        /// SDR: the HDR grade is not evaluated here.
+        sdr: bool,
+        /// LUTs, look, wheels, curves, HSL Secondary and Sharpen, when the grade has any.
+        sections: Option<std::sync::Arc<Sections>>,
     },
 }
 
@@ -586,34 +590,10 @@ impl FxOp {
                 FxOp::VideoLimiter { max: 1.0 + clip_level / 100.0, comp: comp_val, axis, warn, warning_color: wc }
             }
             "lumetri" => {
-                use crate::effects::{curve_param, is_identity_curve, wheel_rgb};
                 let (basic_on, creative_on, vignette_on) = (on(e, "basic_on"), on(e, "creative_on"), on(e, "vignette_on"));
-                let gs = grade_space(e, cx, "hdr_white");
-                let is_hdr = gs.is_hdr();
-                let has_input_lut = basic_on && !text(e, "input_lut").is_empty();
-                let has_look_lut = creative_on && !text(e, "look_lut").is_empty();
-                let look = if creative_on && !has_look_lut { choice(e, "look") } else { 0 };
-                let sharpen = if creative_on { f(e, "sharpen", cx) / 100.0 } else { 0.0 };
-
-                let curves_on = on(e, "curves_on");
-                let has_curves = curves_on && {
-                    ["curve_luma", "curve_red", "curve_green", "curve_blue"].iter().any(|id| curve_param(e, id).is_some_and(|c| !is_identity_curve(&c)))
-                        || ["hue_vs_sat", "hue_vs_hue", "hue_vs_luma", "luma_vs_sat", "sat_vs_sat"]
-                            .iter()
-                            .any(|id| curve_param(e, id).is_some_and(|c| !c.is_empty()))
-                };
-
-                let wheels_on = on(e, "wheels_on");
-                let has_wheels = wheels_on && {
-                    let v2 = |id: &str| e.param(id).map(|p| p.vec2_at(cx.t)).unwrap_or_default();
-                    let (ws, wm, wh) = (wheel_rgb(v2("wheel_shadows")), wheel_rgb(v2("wheel_midtones")), wheel_rgb(v2("wheel_highlights")));
-                    let (ls, lm, lh) = (f(e, "wheel_shadows_l", cx) / 100.0, f(e, "wheel_midtones_l", cx) / 100.0, f(e, "wheel_highlights_l", cx) / 100.0);
-                    ws.iter().chain(&wm).chain(&wh).any(|v| v.abs() > 1e-5) || (ls.abs() + lm.abs() + lh.abs() > 1e-5)
-                };
-
-                let hsl_on = b(e, "hsl_on");
-
-                let gpu_capable = !is_hdr && !has_input_lut && !has_look_lut && look == 0 && sharpen.abs() <= 1e-3 && !has_curves && !has_wheels && !hsl_on;
+                // HDR grades in its own signal, on the CPU
+                let sdr = !grade_space(e, cx, "hdr_white").is_hdr();
+                let sections = if sdr { Sections::eval(e, cx, w, h).map(std::sync::Arc::new) } else { None };
 
                 let bf = |id: &str| if basic_on { f(e, id, cx) } else { 0.0 };
                 let temp = bf("temperature") / 100.0;
@@ -656,7 +636,8 @@ impl FxOp {
                     vround,
                     vfeather,
                     aspect,
-                    gpu_capable,
+                    sdr,
+                    sections,
                 }
             }
             _ => return None,
@@ -706,8 +687,8 @@ impl FxOp {
             FxOp::AlphaAdjust { opacity, .. } => opacity.is_finite(),
             FxOp::Vignette { amount, midpoint, roundness, feather, target } => fin(&[*amount, *midpoint, *roundness, *feather]) && fin(target),
             FxOp::VideoLimiter { max, comp, axis, warning_color, .. } => *axis <= 3 && max.is_finite() && comp.is_finite() && fin(warning_color),
-            FxOp::Lumetri { gains, exposure, contrast, hl, sh, wh, bl, sat, faded, vib, st, ht, va, vmid, vround, vfeather, aspect, gpu_capable, .. } => {
-                *gpu_capable
+            FxOp::Lumetri { gains, exposure, contrast, hl, sh, wh, bl, sat, faded, vib, st, ht, va, vmid, vround, vfeather, aspect, sdr, sections, .. } => {
+                *sdr && sections.as_ref().is_none_or(|s| s.gpu_ok())
                     && fin(gains)
                     && fin(&[*exposure, *contrast, *hl, *sh, *wh, *bl, *sat, *faded, *vib])
                     && fin(st)
@@ -1062,8 +1043,12 @@ impl FxOp {
                 vround,
                 vfeather,
                 aspect,
+                sections,
                 ..
             } => {
+                if let Some(s) = sections {
+                    s.apply_before(img);
+                }
                 let gains = *gains;
                 let (exposure, contrast, hl, sh, wh, bl, sat) = (*exposure, *contrast, *hl, *sh, *wh, *bl, *sat);
                 let (creative_on, faded, vib, st, ht) = (*creative_on, *faded, *vib, *st, *ht);
@@ -1122,6 +1107,9 @@ impl FxOp {
                     }
                     dec(v)
                 });
+                if let Some(s) = sections {
+                    s.apply_after(img);
+                }
             }
         }
     }

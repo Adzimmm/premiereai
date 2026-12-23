@@ -17,8 +17,10 @@ struct U {
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;
-// Unsharp Mask: the image before blurring.
+// Unsharp Mask: the image before blurring; Bokeh Blur: its kernel; Color Grading: a cube.
 @group(0) @binding(3) var aux: texture_2d<f32>;
+// Color Grading: its curve tables.
+@group(0) @binding(4) var curves: texture_2d<f32>;
 
 const OP_BRIGHTNESS_CONTRAST: u32 = 1u;
 const OP_PROC_AMP: u32 = 2u;
@@ -55,6 +57,12 @@ const OP_BOKEH_BOOST: u32 = 33u;
 const OP_BOKEH: u32 = 34u;
 const OP_BOKEH_UP: u32 = 35u;
 const OP_THREE_WAY: u32 = 36u;
+const OP_LUT: u32 = 37u;
+const OP_GRADE: u32 = 38u;
+const OP_HSL: u32 = 39u;
+
+const CUBE_ROW: i32 = 2048;
+const CURVE_N: i32 = 1024;
 
 fn size() -> vec2<i32> {
     return vec2<i32>(i32(u.i0.y), i32(u.i0.z));
@@ -645,6 +653,143 @@ fn lumetri_op(c: vec3<f32>, p: vec2<i32>) -> vec3<f32> {
     return dec(v);
 }
 
+// ---- Color Grading's sections around the basic grade (`lumetri_sections.rs`)
+
+// A cube entry (red fastest); p4.w is the cube's edge.
+fn cube_at(i: vec3<i32>) -> vec3<f32> {
+    let n = i32(u.p4.w);
+    let k = i.x + (i.y + i.z * n) * n;
+    return textureLoad(aux, vec2(k % CUBE_ROW, k / CUBE_ROW), 0).xyz;
+}
+
+// `Lut3d::apply`: tetrahedral, over the domain p4.xyz … p5.xyz.
+fn cube(c: vec3<f32>) -> vec3<f32> {
+    let n = i32(u.p4.w);
+    let g = clamp((c - u.p4.xyz) / (u.p5.xyz - u.p4.xyz), vec3(0.0), vec3(1.0)) * f32(n - 1);
+    let i = min(vec3<i32>(g), vec3(n - 2));
+    let f = g - vec3<f32>(i);
+    var a: vec3<i32>;
+    var b: vec3<i32>;
+    var w: vec4<f32>;
+    if f.x > f.y {
+        if f.y > f.z {
+            a = vec3(1, 0, 0); b = vec3(1, 1, 0); w = vec4(1.0 - f.x, f.x - f.y, f.y - f.z, f.z);
+        } else if f.x > f.z {
+            a = vec3(1, 0, 0); b = vec3(1, 0, 1); w = vec4(1.0 - f.x, f.x - f.z, f.z - f.y, f.y);
+        } else {
+            a = vec3(0, 0, 1); b = vec3(1, 0, 1); w = vec4(1.0 - f.z, f.z - f.x, f.x - f.y, f.y);
+        }
+    } else if f.z > f.y {
+        a = vec3(0, 0, 1); b = vec3(0, 1, 1); w = vec4(1.0 - f.z, f.z - f.y, f.y - f.x, f.x);
+    } else if f.z > f.x {
+        a = vec3(0, 1, 0); b = vec3(0, 1, 1); w = vec4(1.0 - f.y, f.y - f.z, f.z - f.x, f.x);
+    } else {
+        a = vec3(0, 1, 0); b = vec3(1, 1, 0); w = vec4(1.0 - f.y, f.y - f.x, f.x - f.z, f.z);
+    }
+    return cube_at(i) * w.x + cube_at(i + a) * w.y + cube_at(i + b) * w.z + cube_at(i + vec3(1)) * w.w;
+}
+
+// Whether curve `c` (in the order of `lumetri_sections::Curve`) is set.
+fn has_curve(c: u32) -> bool {
+    return (u.i1.z & (1u << c)) != 0u;
+}
+
+// Curve `c` at `x`, linear between entries.
+fn curve_at(c: u32, x: f32) -> f32 {
+    let q = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1);
+    let i = i32(q);
+    let j = min(i + 1, CURVE_N - 1);
+    let row = i32(c / 4u);
+    let a = textureLoad(curves, vec2(i, row), 0)[c % 4u];
+    let b = textureLoad(curves, vec2(j, row), 0)[c % 4u];
+    return a + (b - a) * (q - f32(i));
+}
+
+fn look_s(v: vec3<f32>, k: f32) -> vec3<f32> {
+    let x = clamp(v, vec3(0.0), vec3(1.0));
+    return x + (x * x * (vec3(3.0) - 2.0 * x) - x) * k;
+}
+
+// `effects::apply_look`
+fn apply_look(look: u32, c: vec3<f32>) -> vec3<f32> {
+    let l = luma709(c);
+    let g = vec3(l);
+    switch look {
+        case 1u: { return look_s(c + vec3(0.0, 0.08, 0.1) * (1.0 - l) + vec3(0.1, 0.04, -0.06) * l, 0.35); }
+        case 2u: {
+            let v = c * vec3(1.06, 1.0, 0.9) + vec3(0.02, 0.01, 0.0);
+            return (v + (g - v) * 0.15) * 0.94 + 0.04;
+        }
+        case 3u: { return look_s(c * vec3(0.9, 0.98, 1.1) + vec3(0.0, 0.0, 0.02), 0.2); }
+        case 4u: { return look_s(c + (g - c) * 0.55, 0.6); }
+        case 5u: { return 0.08 + (c + (g - c) * 0.25) * 0.84; }
+        case 6u: { return look_s(g, 0.3); }
+        case 7u: { return look_s(c * vec3(1.1, 1.02, 0.82) + vec3(0.03, 0.01, 0.0), 0.15); }
+        case 8u: { return c * vec3(0.75, 0.85, 1.15) * 0.8; }
+        default: { return c; }
+    }
+}
+
+// `lumetri_sections::Grade::apply` (SDR)
+fn grade(c: vec3<f32>) -> vec3<f32> {
+    var v = enc(c);
+    if u.i1.y != 0u {
+        v = v + (cube(clamp(v, vec3(0.0), vec3(1.0))) - v) * u.p0.x;
+    } else if u.i1.x != 0u {
+        v = v + (apply_look(u.i1.x, v) - v) * u.p0.x;
+    }
+    if u.i1.w != 0u {
+        let l = clamp(luma709(v), 0.0, 1.0);
+        let wsh = (1.0 - l) * (1.0 - l);
+        let whi = l * l;
+        let wmid = max(1.0 - wsh - whi, 0.0);
+        v = v + (u.p1.xyz + u.p1.w) * 0.3 * wsh + (u.p2.xyz + u.p2.w) * 0.3 * wmid;
+        v = v * (1.0 + (u.p3.xyz + u.p3.w) * 0.5 * whi);
+    }
+    if has_curve(0u) {
+        v = vec3(curve_at(0u, v.x), curve_at(0u, v.y), curve_at(0u, v.z));
+    }
+    if has_curve(1u) { v.x = curve_at(1u, v.x); }
+    if has_curve(2u) { v.y = curve_at(2u, v.y); }
+    if has_curve(3u) { v.z = curve_at(3u, v.z); }
+    if (u.i1.z & 0x1f0u) != 0u {
+        let q = clamp(v, vec3(0.0), vec3(1.0));
+        let h0 = rgb_to_hsl(q);
+        var h = h0;
+        if has_curve(5u) { h.x = fract_euclid(h.x + (curve_at(5u, h0.x) - 0.5)); }
+        var sm = 1.0;
+        if has_curve(4u) { sm *= curve_at(4u, h0.x) * 2.0; }
+        if has_curve(7u) { sm *= curve_at(7u, h0.z) * 2.0; }
+        if has_curve(8u) { sm *= curve_at(8u, h0.y) * 2.0; }
+        h.y = clamp(h.y * sm, 0.0, 1.0);
+        if has_curve(6u) { h.z = clamp(h.z + (curve_at(6u, h0.x) - 0.5) * 0.5, 0.0, 1.0); }
+        v = hsl_to_rgb(h.x, h.y, h.z);
+    }
+    return dec(v);
+}
+
+// `lumetri_sections::Hsl::apply` (SDR, an unrefined key)
+fn hsl_secondary(c: vec3<f32>) -> vec3<f32> {
+    let q = clamp(enc(c), vec3(0.0), vec3(1.0));
+    let h = rgb_to_hsl(q);
+    let soft = u.p1.y;
+    let dh = min(abs(h.x - u.p0.x), 1.0 - abs(h.x - u.p0.x));
+    let mh = 1.0 - clamp((dh - u.p0.y / 2.0) / soft, 0.0, 1.0);
+    let ms = clamp((h.y - u.p0.z) / soft, 0.0, 1.0);
+    let ml = min(clamp((h.z - u.p0.w) / soft, 0.0, 1.0), clamp((u.p1.x - h.z) / soft, 0.0, 1.0));
+    let m = mh * ms * ml;
+    switch u.i1.x {
+        case 1u: { return dec(vec3(h.z) + (q - vec3(h.z)) * m); }
+        case 2u: { return dec(q * m); }
+        case 3u: { return dec(vec3(m)); }
+        default: {
+            let r = hsl_to_rgb(fract_euclid(h.x + u.p2.y), clamp(h.y * u.p2.x, 0.0, 1.0), h.z)
+                * vec3(1.0 + 0.25 * u.p1.z, 1.0 - 0.2 * u.p1.w, 1.0 - 0.25 * u.p1.z);
+            return dec(q + (r - q) * m);
+        }
+    }
+}
+
 // One output pixel of every op but the running-sum box blur.
 fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
     let s = size();
@@ -821,6 +966,21 @@ fn pixel(op: u32, p: vec2<i32>) -> vec4<f32> {
             }
             let res = vec3(enc_to_linear_limiter(out_enc.x), enc_to_linear_limiter(out_enc.y), enc_to_linear_limiter(out_enc.z));
             return vec4(res * a, a);
+        }
+        case OP_LUT, OP_GRADE, OP_HSL: {
+            let o = ld(p);
+            let a = o.a;
+            if a <= 1e-6 {
+                return o;
+            }
+            let c = o.rgb / a;
+            if op == OP_LUT {
+                return vec4(dec(cube(clamp(enc(c), vec3(0.0), vec3(1.0)))) * a, a);
+            }
+            if op == OP_GRADE {
+                return vec4(grade(c) * a, a);
+            }
+            return vec4(hsl_secondary(c) * a, a);
         }
         case OP_LUMETRI: {
             let o = ld(p);
