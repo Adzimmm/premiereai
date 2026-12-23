@@ -531,6 +531,19 @@ begin
   Result := FileExists(ExpandConstant('{%USERPROFILE}\.local\bin\claude.exe')) or (FileSearch('claude.exe', GetEnv('PATH')) <> '');
 end;
 
+{ AI Suite's own update runs this setup with /REOPEN=<its folder> (run_setup in update.rs) and closes: open it again at the
+  end, also when nothing could be installed. Through Explorer, for the reason given above. }
+procedure DeinitializeSetup;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{param:REOPEN|}');
+  if Exe = '' then Exit;
+  Exe := AddBackslash(Exe) + 'AI Suite.exe';
+  if FileExists(Exe) then Exec(ExpandConstant('{win}\explorer.exe'), '"' + Exe + '"', '', SW_SHOWNORMAL, ewNoWait, Code);
+end;
+
 function HasCodex: Boolean;
 begin
   Result := FileSearch('codex.exe', GetEnv('PATH')) <> '';

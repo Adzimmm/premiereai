@@ -538,7 +538,15 @@ impl Hub {
             refused: [None; 2],
             who: Default::default(),
         };
-        let updates = Updates { rx: Some(catalog::check(&root)), checked_at: now(), ..Updates::default() };
+        let mut updates = Updates { rx: Some(catalog::check(&root)), checked_at: now(), ..Updates::default() };
+        let note = match update::came_back(&root, env!("CARGO_PKG_VERSION")) {
+            Some(Ok(done)) => done,
+            Some(Err(why)) => {
+                updates.failed.insert(update::SUITE.into(), why);
+                String::new()
+            }
+            None => String::new(),
+        };
         Self {
             recent_rx: recent::start(places(&apps), 8),
             running: running::Running::new(places(&apps)),
@@ -550,7 +558,7 @@ impl Hub {
             updates,
             confirm_remove: None,
             removing: None,
-            note: String::new(),
+            note,
             robot: None,
             recent: Vec::new(),
             open_now: Default::default(),
@@ -656,7 +664,9 @@ impl Hub {
     fn poll_job(&mut self, ctx: &egui::Context) {
         match self.updates.job.as_ref().map(|(_, j)| j.progress()) {
             Some(update::Progress::Done) => {
-                if let Some((u, job)) = self.updates.job.take() {
+                if let Some((u, _)) = self.updates.job.take_if(|(u, _)| u.name == update::SUITE) {
+                    self.replace_suite(&u, ctx);
+                } else if let Some((u, job)) = self.updates.job.take() {
                     let title = self.title(&u.name);
                     let done = if u.fresh { "installed.".to_string() } else { format!("updated to version {}.", u.version) };
                     self.note = match u.name.as_str() {
@@ -690,8 +700,43 @@ impl Hub {
             Some(_) => return,
             None => {}
         }
-        if let Some(next) = self.updates.waiting.pop_front() {
+        // AI Suite itself last: its window closes for it
+        let up = &mut self.updates;
+        if up.waiting.len() > 1 && up.waiting.front().is_some_and(|n| n == update::SUITE) {
+            up.waiting.rotate_left(1);
+        }
+        if let Some(next) = up.waiting.pop_front() {
             self.install(&next);
+        }
+    }
+
+    /// Runs the new AI Suite's setup and closes this one, unless that would cut something else off.
+    fn replace_suite(&mut self, u: &update::Update, ctx: &egui::Context) {
+        if !self.updates.waiting.is_empty() {
+            // an app was asked for in the meantime
+            self.updates.waiting.push_back(u.name.clone());
+            return;
+        }
+        let end = match self.suite_waits_for() {
+            Some(why) => Err(why.to_string()),
+            None => update::run_setup(&self.root, &u.version),
+        };
+        match end {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(why) => {
+                self.updates.failed.insert(u.name.clone(), why);
+            }
+        }
+    }
+
+    /// What closing this window now would cut off.
+    fn suite_waits_for(&self) -> Option<&'static str> {
+        if self.accounts.login.is_some() || self.accounts.signing_out.is_some() {
+            Some("Finish or cancel the sign-in first, then try again.")
+        } else if self.removing.is_some() {
+            Some("An app is being uninstalled. Try again when that is done.")
+        } else {
+            None
         }
     }
 
@@ -721,14 +766,21 @@ impl Hub {
         self.updates.job.as_ref().is_some_and(|(u, _)| u.name == update::TOOLS || u.brings_tools())
     }
 
-    /// Installs or updates an app, after the one that is being done; for AI Suite itself, opens its page.
+    /// Installs or updates an app or AI Suite itself, after the one that is being done; opens the page of an AI Suite that
+    /// can't update itself.
     fn install(&mut self, name: &str) {
         let offer = if name == update::TOOLS { self.tools_offer() } else { self.updates.of(name).cloned() };
         let Some(u) = offer else { return };
+        if u.old_suite && self.updates.of(update::SUITE).is_some_and(|s| s.page.is_none()) {
+            return self.install(update::SUITE);
+        }
+        let waits = if u.name == update::SUITE { self.suite_waits_for() } else { None };
         let codex_runs = self.accounts.login.as_ref().is_some_and(|l| l.brain == Brain::ChatGpt);
         let up = &mut self.updates;
         if codex_runs && (u.name == update::TOOLS || u.brings_tools()) {
             up.failed.insert(u.name, "Finish or cancel the ChatGPT sign-in first, then try again.".into());
+        } else if let Some(why) = waits {
+            up.failed.insert(u.name, why.into());
         } else if u.page.is_some() || u.old_suite {
             open_url(update::PAGE);
         } else if up.job.is_none() {
@@ -1495,15 +1547,18 @@ impl Hub {
         ui.add_space(14.0);
     }
 
-    /// Updates with no card of their own: AI Suite itself, and the tools all apps share.
-    fn suite_updates(&self, ui: &mut egui::Ui, clicks: &mut Clicks) {
-        for u in self.updates.found.iter().filter(|u| !self.cards.iter().any(|c| c.name == u.name)) {
+    /// Updates with no card of their own: AI Suite itself (`suite`, above the cards), and the tools all apps share.
+    fn suite_updates(&self, ui: &mut egui::Ui, suite: bool, clicks: &mut Clicks) {
+        let ours = |u: &&update::Update| (u.name == update::SUITE) == suite && !self.cards.iter().any(|c| c.name == u.name);
+        for u in self.updates.found.iter().filter(ours) {
             // Codex, which is in the tools, has its own Install in the strip at the top
             if u.name == update::TOOLS && u.fresh && (self.apps.is_empty() || self.accounts.chatgpt == SignIn::Missing) {
                 continue;
             }
             let (what, verb) = if u.page.is_some() {
                 (format!("AI Suite {} is out.", u.version), "Get it")
+            } else if suite {
+                (format!("AI Suite {} is out. It closes to update, then opens again.", u.version), "Update")
             } else if u.old_suite {
                 ("The Agent's tools have an update.".into(), update::OLD_SUITE)
             } else if u.fresh {
@@ -1513,7 +1568,7 @@ impl Hub {
             };
             ui.add_space(12.0);
             if let Some(p) = self.updates.progress(&u.name) {
-                clicks.cancel_update |= update_row(ui, &p, VIOLET, "the Agent's tools");
+                clicks.cancel_update |= update_row(ui, &p, VIOLET, if suite { update::SUITE } else { "the Agent's tools" });
                 continue;
             }
             ui.horizontal(|ui| {
@@ -1854,10 +1909,11 @@ impl eframe::App for Hub {
                     if let Some((_, why)) = &self.accounts.failed {
                         notice(ui, why, ERR);
                     }
+                    self.suite_updates(ui, true, &mut clicks);
                     self.recent_row(ui, &mut clicks);
                     self.list_line(ui, &mut clicks);
                     self.cards(ui, &mut clicks);
-                    self.suite_updates(ui, &mut clicks);
+                    self.suite_updates(ui, false, &mut clicks);
                     notice(ui, &self.note, SOFT);
                 });
             });

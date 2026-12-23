@@ -133,13 +133,20 @@ The Mac's list is a file of its own, `suite-mac.json`, in the same release: the 
 
 A `.dmg` is for a person to open by hand; the launcher installs from the `.zip`.
 
-## 5. Other files in the release
+## 5. AI Suite's own update
+
+On Windows the package named `AI Suite` is its setup (`.exe`). An AI Suite that was installed with its setup downloads it,
+checks its size and SHA-256 like any package, runs it with `/SILENT /DIR=<folder> /REOPEN=<folder>` and closes. The setup
+opens AI Suite again, the old one if it failed, and the window says which. AI Suite up to 0.24.1, a copy with no setup and the
+Mac open the release page instead.
+
+## 6. Other files in the release
 
 `suite-<revision>.json` (earlier lists) and `suite-next-*.json` (a list on its way in) may be there too; nothing reads
 them. A space in an app's name is a `-` in its file names. Any other release of Adzimmm/AI-Suite is made with
 `--latest=false`.
 
-## 6. The user's files
+## 7. The user's files
 
 AI Suite writes the files of each package it installs to `.updates\files-<App>.json`. Before it replaces or removes an app,
 every other file in the app's folder is moved to `%USERPROFILE%\Adzim\<App>\From the app folder <date>\`; if that fails,

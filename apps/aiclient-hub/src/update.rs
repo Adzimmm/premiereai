@@ -7,6 +7,9 @@
 //! and a crash between the two is repaired by the next `check`. Nothing outside `<root>` is changed, but for a new app's
 //! shortcut in the Start menu.
 //!
+//! AI Suite itself can't replace its own running program: its package is its setup, which is checked the same way, then run
+//! without questions while this window closes. The setup opens AI Suite again ([`run_setup`], [`came_back`]).
+//!
 //! On the Mac an app is `<App>.app` in the Applications folder, the list is `suite-mac.json`, and an unpacked app must
 //! also have a signature that holds (an ad hoc one does) before it is swapped in. Nothing is changed about quarantine:
 //! what curl downloads has no such mark.
@@ -76,7 +79,8 @@ pub struct Update {
     pub fresh: bool,
     /// This AI Suite is too old to install it, so `start` refuses it.
     pub old_suite: bool,
-    /// AI Suite itself only: the page to open. It can't replace its own running program, so `start` refuses it.
+    /// AI Suite itself only, where it can't update itself (a Mac, or a copy without its setup's uninstaller): the page to
+    /// open. `start` refuses it.
     pub page: Option<String>,
     package: Package,
     /// Also when this very version is there.
@@ -338,7 +342,8 @@ fn offer(root: &Path, suite_version: &str, packages: &[Package], p: &Package, fr
         return None;
     }
     let (size, unpacked) = (all.iter().map(|p| p.size).sum(), all.iter().map(|p| p.unpacked).sum());
-    let old_suite = all.iter().any(|p| version_parts(&p.min_suite) > version_parts(suite_version));
+    // (a new AI Suite replaces this one whole, so any can install it)
+    let old_suite = p.kind != Kind::Suite && all.iter().any(|p| version_parts(&p.min_suite) > version_parts(suite_version));
     Some(Update {
         name: p.name.clone(),
         version: p.version.clone(),
@@ -346,7 +351,7 @@ fn offer(root: &Path, suite_version: &str, packages: &[Package], p: &Package, fr
         unpacked,
         fresh,
         old_suite,
-        page: (p.kind == Kind::Suite).then(|| PAGE.to_string()),
+        page: (p.kind == Kind::Suite && !updates_itself(root, p)).then(|| PAGE.to_string()),
         package: p.clone(),
         again: false,
         needs,
@@ -639,6 +644,13 @@ fn install(sh: &Shared, root: &Path, u: &Update, src: &Source) -> Result<(), Str
     };
     tidy(root);
     let dir = updates_dir(root);
+    if u.package.kind == Kind::Suite {
+        let end = get_setup(sh, &dir, &u.package, src);
+        if end.is_err() {
+            tidy(root);
+        }
+        return end;
+    }
     // looked at again: another app may have brought them since, or another window this very app, or a later version of it
     let had = !u.again && whole(root, &u.name).is_some_and(|(commit, built)| !is_newer(&u.package, &commit, &built));
     let packages: Vec<&Package> = u.needs.iter().filter(|p| !present(root, &p.name)).chain((!had).then_some(&u.package)).collect();
@@ -653,6 +665,66 @@ fn install(sh: &Shared, root: &Path, u: &Update, src: &Source) -> Result<(), Str
     }
     drop(lock);
     end
+}
+
+// ---- AI Suite itself
+
+/// Whether `p`, a new AI Suite, can go over this one: a setup put this one here, and `p` is a setup.
+fn updates_itself(root: &Path, p: &Package) -> bool {
+    !MAC && p.file.ends_with(".exe") && crate::uninstaller(root).is_some()
+}
+
+/// Where the checked setup waits to be run; [`tidy`] deletes it.
+fn setup_file(dir: &Path) -> PathBuf {
+    stage(dir, SUITE).join("AI Suite Setup.exe")
+}
+
+/// Names the version a setup is putting in, until AI Suite opens again.
+fn coming(root: &Path) -> PathBuf {
+    updates_dir(root).join("coming.txt")
+}
+
+/// Downloads the setup of a new AI Suite and checks it; [`run_setup`] is next.
+fn get_setup(sh: &Shared, dir: &Path, p: &Package, src: &Source) -> Result<(), String> {
+    make_sure_of_room(sh, dir, p.size.saturating_sub(file_len(&part(dir, p))) + p.unpacked)?;
+    download(sh, dir, p, src, (0, p.size))?;
+    sh.set(Progress::Verifying);
+    verify(sh, dir, p)?;
+    sh.set(Progress::Installing);
+    let setup = setup_file(dir);
+    fs::create_dir_all(stage(dir, SUITE)).and_then(|()| rename(&part(dir, p), &setup)).map_err(|_| no_write())
+}
+
+/// Starts the setup that a finished job for AI Suite itself left. The caller then closes AI Suite: the setup replaces it
+/// and opens it again, the old one if it could not (`Reopen` in adzim/build-windows.ps1).
+pub fn run_setup(root: &Path, version: &str) -> Result<(), String> {
+    let failed = |_| "Could not start the setup of the new AI Suite. Nothing was changed. Try again.".to_string();
+    fs::write(coming(root), version).map_err(|_| no_write())?;
+    let folder = |key: &str| {
+        let mut arg = std::ffi::OsString::from(key);
+        arg.push(root);
+        arg
+    };
+    let started = Command::new(setup_file(&updates_dir(root)))
+        // Claude Code is not this update's business, whatever was chosen in the first setup
+        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART", "/CURRENTUSER", "/MERGETASKS=!claude"])
+        .args([folder("/DIR="), folder("/REOPEN=")])
+        .current_dir(std::env::temp_dir())
+        .spawn();
+    if started.is_err() {
+        let _ = fs::remove_file(coming(root));
+    }
+    started.map(drop).map_err(failed)
+}
+
+/// After an update of AI Suite itself, once: what became of it. None when there was none.
+pub fn came_back(root: &Path, suite_version: &str) -> Option<Result<String, String>> {
+    let wanted = fs::read_to_string(coming(root)).ok()?;
+    let _ = fs::remove_file(coming(root));
+    if version_parts(suite_version) >= version_parts(&wanted) {
+        return Some(Ok(format!("AI Suite is updated to version {suite_version}.")));
+    }
+    Some(Err("AI Suite could not be updated, so this is still the old one. Close its other windows, then try again.".into()))
 }
 
 fn install_packages(sh: &Shared, root: &Path, dir: &Path, packages: &[&Package], src: &Source) -> Result<(), String> {
@@ -1289,6 +1361,38 @@ mod tests {
         assert_ne!(finish(&start_from(b.root.clone(), u, src.clone())), Progress::Done);
         assert!(find_updates(&b.root, "2.0", &src).unwrap().is_empty());
         assert!(find_updates(&b.root, "10.0", &src).unwrap().is_empty(), "10 is after 2");
+    }
+
+    #[test]
+    fn a_suite_with_a_setup_gets_the_new_setup_ready() {
+        let mut b = Bench::new();
+        fs::write(b.root.join("unins000.exe"), "").unwrap();
+        fs::write(b.web.join("Setup.exe"), "setup").unwrap();
+        b.list(SUITE, "Setup.exe", 5);
+        // a new AI Suite must not ask for itself first
+        b.packages[0]["min_suite"] = "2.0".into();
+        fs::write(b.web.join("suite.json"), serde_json::json!({ "schema": 1, "packages": b.packages }).to_string()).unwrap();
+        let src = serve(&b.web, 0);
+        let u = b.updates(&src).remove(0);
+        assert!(u.page.is_none() && !u.old_suite);
+        assert_eq!(finish(&start_from(b.root.clone(), u.clone(), src.clone())), Progress::Done);
+        assert_eq!(fs::read_to_string(setup_file(&updates_dir(&b.root))).unwrap(), "setup");
+        // what is not the listed file is never there to be run
+        fs::write(b.web.join("Setup.exe"), "other").unwrap();
+        assert!(failure(&start_from(b.root.clone(), u, src)).contains("damaged"));
+        assert!(b.left().is_empty(), "{:?}", b.left());
+    }
+
+    #[test]
+    fn the_window_says_once_whether_the_suite_was_updated() {
+        let b = Bench::new();
+        assert!(came_back(&b.root, "2.0").is_none());
+        fs::create_dir_all(updates_dir(&b.root)).unwrap();
+        for (now, updated) in [("1.9", false), ("2.0", true)] {
+            fs::write(coming(&b.root), "2.0").unwrap();
+            assert_eq!(came_back(&b.root, now).unwrap().is_ok(), updated);
+            assert!(came_back(&b.root, now).is_none());
+        }
     }
 
     #[test]

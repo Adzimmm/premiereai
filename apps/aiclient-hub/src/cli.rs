@@ -1,7 +1,8 @@
 //! What AI Suite does without its window, for scripts and tests. Exit code 0 when it worked.
 //!
 //! - `--list`: one line for each app: name, installed or not, version, bytes to download;
-//! - `--install <App>`: installs the app, or updates it when a newer one is out (0 too when there is nothing to do);
+//! - `--install <App>`: installs the app, or updates it when a newer one is out (0 too when there is nothing to do).
+//!   `"AI Suite"` is AI Suite itself: its setup goes on after this, and opens the new one;
 //! - `--uninstall <App>`, `--uninstall-all`: removes the app, or every app, without asking; projects and settings
 //!   stay, and it says where files that were in an app's folder are now;
 //! - `--install-claude`: Claude Code on a computer that has none (the setup runs it).
@@ -72,7 +73,7 @@ fn lines(root: &Path, list: &Catalog) -> String {
 fn install(root: &Path, name: &str) -> Result<String, String> {
     let list = list(root)?;
     let Some(offer) = list.offers(root, env!("CARGO_PKG_VERSION")).into_iter().find(|o| o.name == name) else {
-        return if update::installed(root, name).is_some() {
+        return if name == update::SUITE || update::installed(root, name).is_some() {
             Ok(format!("{name} is up to date."))
         } else if list.apps().any(|p| p.name == name && !p.runs_here) {
             Err(format!("{}: {name}.", update::NOT_THIS_MAC))
@@ -80,9 +81,13 @@ fn install(root: &Path, name: &str) -> Result<String, String> {
             Err(format!("There is no app named {name}."))
         };
     };
+    let version = offer.version.clone();
     let job = update::start(root.to_path_buf(), offer);
     loop {
         match job.progress() {
+            Progress::Done if name == update::SUITE => {
+                return update::run_setup(root, &version).map(|()| format!("The setup of AI Suite {version} is running."));
+            }
             Progress::Done => return Ok(format!("{name} is installed. {}", job.note()).trim_end().to_string()),
             Progress::Failed(e) => return Err(e),
             _ => std::thread::sleep(Duration::from_millis(100)),
