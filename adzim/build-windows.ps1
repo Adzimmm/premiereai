@@ -510,8 +510,8 @@ Type: files; Name: "$desktop\AILauncher.lnk"
 
 [Tasks]
 Name: "desktopicon"; Description: "AI Suite on the desktop"; GroupDescription: "Shortcuts:"
-; only on a PC that has none (Codex, the ChatGPT side, comes with the first app)
-Name: "claude"; Description: "Install Claude Code, which this PC does not have (downloads about 300 MB)"; GroupDescription: "For the Agent with Claude:"; Check: not HasClaude
+; only on a PC that has none (Codex, the ChatGPT side, comes from its Install button in AI Suite, or with the first app)
+Name: "claude"; Description: "Install Claude Code, which this PC does not have (downloads about 330 MB)"; GroupDescription: "For the Agent with Claude:"; Check: not HasClaude
 
 [Icons]
 Name: "$programs\AI Suite"; Filename: "{app}\AI Suite.exe"; WorkingDir: "{app}"
@@ -519,7 +519,7 @@ Name: "$desktop\AI Suite"; Filename: "{app}\AI Suite.exe"; WorkingDir: "{app}"; 
 
 [Run]
 ; not fatal: without the internet the setup still finishes, and the first Claude sign-in installs it
-Filename: "{app}\AI Suite.exe"; Parameters: "--install-claude"; StatusMsg: "Installing Claude Code (about 300 MB)..."; Tasks: claude; Flags: waituntilterminated
+Filename: "{app}\AI Suite.exe"; Parameters: "--install-claude"; StatusMsg: "Installing Claude Code (about 330 MB)..."; Tasks: claude; Flags: waituntilterminated
 ; through Explorer, not started by Setup itself: what Setup starts keeps Setup's RedirectionGuard (on this Windows, despite
 ; Inno's help), and an app opened from that AI Suite can't start its assistant (uv can't follow its own Python link)
 Filename: "{win}\explorer.exe"; Parameters: """{app}\AI Suite.exe"""; Description: "Open AI Suite"; Flags: nowait postinstall skipifsilent
@@ -549,9 +549,9 @@ begin
   if FileExists(ExpandConstant('{app}\tools\codex.exe')) then
     Codex := 'Codex (ChatGPT): already in AI Suite'
   else if HasCodex then
-    Codex := 'Codex (ChatGPT): found on this PC; the apps use the one that comes with the first app you install'
+    Codex := 'Codex (ChatGPT): found on this PC; the apps use the one that AI Suite installs'
   else
-    Codex := 'Codex (ChatGPT): not on this PC, comes with the first app you install from AI Suite';
+    Codex := 'Codex (ChatGPT): not on this PC, install it in AI Suite with one click';
   Result := 'The Agent:' + NewLine + Space + Claude + NewLine + Space + Codex + NewLine + NewLine;
   if MemoDirInfo <> '' then Result := Result + MemoDirInfo + NewLine + NewLine;
   if MemoTasksInfo <> '' then Result := Result + MemoTasksInfo;

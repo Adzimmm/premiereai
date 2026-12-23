@@ -18,10 +18,11 @@ New apps appear in AI Suite by themselves.
    (a few MB). You do not need the other files there: AI Suite downloads them itself.
 2. Run it. Windows may warn that the publisher is unknown: choose **More info**, then **Run anyway**. It installs for your
    Windows account only (`%LOCALAPPDATA%\Programs\AI Suite`), with no administrator rights.
-3. If your PC has no Claude Code, the setup offers to install it (about 300 MB). You need it for the Agent with Claude.
-4. Open AI Suite and click **Install** on an app. Its size is on the card. The first app also brings the tools that all the
+3. If your PC has no Claude Code, the setup offers to install it (about 330 MB). You need it for the Agent with Claude.
+4. Open AI Suite. Claude and ChatGPT are at the top: click **Install** if one is missing, then **Sign in**, and press Authorize in your browser.
+   Then click **Install** on an app. Its size is on the card. The first app also brings the tools that all the
    apps share, once (about 310 MB).
-5. Open the app, and sign in with your own Claude or ChatGPT account from its Agent panel.
+5. Open the app and write to its Agent. You can also sign in and out there.
 
 If the internet drops during a download, AI Suite carries on from where it stopped.
 

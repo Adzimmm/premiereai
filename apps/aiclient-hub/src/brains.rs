@@ -3,10 +3,12 @@
 
 use egui::{Align, CornerRadius, FontId, Layout, RichText, vec2};
 
+use crate::login::CLAUDE_SIZE;
 use crate::platform::{MAC, open as open_url};
 use crate::update::{self, Progress};
 use crate::{
-    BG, Brain, CARD, Clicks, Color32, DIM, ERR, Hub, LINE, Look, PAD, SOFT, SignIn, TEXT, VIOLET, across, btn, caps, megabytes, named_text_btn, title_font,
+    BG, Brain, CARD, Clicks, Color32, DIM, ERR, Hub, LINE, Look, NO_CODEX, PAD, SOFT, SignIn, TEXT, VIOLET, across, btn, caps, megabytes, named_text_btn,
+    title_font,
 };
 
 const ROW_H: f32 = 50.0;
@@ -34,8 +36,13 @@ enum Codex {
 impl Hub {
     pub fn brains_height(&self, width: f32) -> f32 {
         let rows = if width >= WIDE { 1.0 } else { 2.0 };
-        // the question comes under the two, which stay to be seen
-        ROW_H * if self.accounts.confirm.is_some() { rows + 1.0 } else { rows }
+        // a question, or what to do in the browser, comes under the two, which stay to be seen
+        ROW_H * if self.accounts.confirm.is_some() || self.in_browser().is_some() { rows + 1.0 } else { rows }
+    }
+
+    /// The one whose sign-in page is open in the browser.
+    fn in_browser(&self) -> Option<Brain> {
+        self.accounts.login.as_ref().filter(|l| l.view().waiting).map(|l| l.brain)
     }
 
     /// Drawn outside what scrolls, so it is always there.
@@ -49,26 +56,31 @@ impl Hub {
             across(ui, ask, "sign-out", |ui| self.confirm_sign_out(ui, b, clicks));
             all.max.y = ask.top();
         }
-        let a = &self.accounts;
-        let idle = a.login.is_none() && a.signing_out.is_none();
-        let wide = r.width() >= WIDE;
+        // (the strip was measured before this frame: a page that opened since waits for the next)
+        let browser = self.in_browser().filter(|_| self.accounts.confirm.is_none() && r.height() >= self.brains_height(r.width()));
+        let (wide, line) = (r.width() >= WIDE, egui::Stroke::new(1.0, LINE));
+        let half = (all.width() - 40.0) / 2.0;
+        let mut top = all.top();
         for (i, b) in [Brain::Claude, Brain::ChatGpt].into_iter().enumerate() {
-            let n = i as f32;
-            let half = (all.width() - 40.0) / 2.0;
             let row = if wide {
-                egui::Rect::from_min_size(all.min + vec2(n * (half + 40.0), 0.0), vec2(half, ROW_H))
+                egui::Rect::from_min_size(all.min + vec2(i as f32 * (half + 40.0), 0.0), vec2(half, ROW_H))
             } else {
-                egui::Rect::from_min_size(all.min + vec2(0.0, n * ROW_H), vec2(all.width(), ROW_H))
+                egui::Rect::from_min_size(egui::pos2(all.left(), top), vec2(all.width(), ROW_H))
             };
             if i > 0 {
-                let line = egui::Stroke::new(1.0, LINE);
                 if wide {
                     ui.painter().vline(row.left() - 20.0, all.y_range(), line)
                 } else {
                     ui.painter().hline(r.x_range(), row.top(), line)
                 };
             }
-            across(ui, row, ("brain", i), |ui| self.brain_row(ui, row, b, idle, clicks));
+            across(ui, row, ("brain", i), |ui| self.brain_row(ui, row, b, clicks));
+            top = row.bottom();
+            if browser == Some(b) {
+                let under = row.translate(vec2(0.0, ROW_H));
+                across(ui, under, "in-browser", |ui| in_browser(ui, b, clicks));
+                top = under.bottom();
+            }
         }
     }
 
@@ -89,22 +101,21 @@ impl Hub {
     }
 
     /// One of the two: a sign, its name and state in words, a line about it, and the button that fits.
-    fn brain_row(&self, ui: &mut egui::Ui, row: egui::Rect, b: Brain, idle: bool, clicks: &mut Clicks) {
-        let s = self.accounts.status(b);
+    fn brain_row(&self, ui: &mut egui::Ui, row: egui::Rect, b: Brain, clicks: &mut Clicks) {
+        let a = &self.accounts;
+        let s = a.status(b);
+        // one sign-in at a time, and none with a Codex that is being replaced
+        let idle = a.login.is_none() && a.signing_out.is_none() && !(b == Brain::ChatGpt && self.tools_busy());
         let codex = (b == Brain::ChatGpt && s == SignIn::Missing).then(|| self.codex());
         let login = self.accounts.login.as_ref().filter(|l| l.brain == b);
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(l) = login {
+            if login.is_some() {
                 clicks.cancel_sign_in |= btn(ui, "Cancel", Look::Line, 0.0, &format!("Cancel signing in to {}", b.name())).clicked();
-                let url = l.state.lock().map(|s| s.url.clone()).unwrap_or_default();
-                if !url.is_empty() && btn(ui, "Open page", Look::Line, 0.0, &format!("Open page to sign in to {}", b.name())).clicked() {
-                    open_url(&url);
-                }
             } else if let Some(c) = &codex {
                 codex_button(ui, c, clicks);
             } else if idle && s == SignIn::Missing {
-                if btn(ui, "Install", Look::Install, 0.0, "Install Claude Code, about 300 MB, then sign in to Claude").clicked() {
+                if btn(ui, "Install", Look::Install, 0.0, &format!("Install Claude Code, about {CLAUDE_SIZE}, then sign in to Claude")).clicked() {
                     clicks.sign_in = Some((b, false));
                 }
             } else if idle && s == SignIn::Out {
@@ -155,14 +166,17 @@ impl Hub {
         let a = &self.accounts;
         let s = a.status(b);
         if let Some(l) = a.login.as_ref().filter(|l| l.brain == b) {
-            return (l.state.lock().map(|s| s.step.clone()).unwrap_or_default(), SOFT);
+            return (l.view().step, SOFT);
         }
         if let Some((_, why)) = a.failed.as_ref().filter(|(f, _)| *f == b) {
             return (why.clone(), ERR);
         }
         let failed = self.updates.failed.get(update::TOOLS);
+        let other = a.login.as_ref().map(|l| l.brain.name());
         let line = match (s, codex) {
             (SignIn::In, _) => a.who[b as usize].clone(),
+            (SignIn::Out, _) if b == Brain::ChatGpt && self.tools_busy() => "Its tools are being updated. Then you can sign in.".into(),
+            (SignIn::Out, _) | (SignIn::Missing, None) if other.is_some() => format!("Next: finish or cancel the {} sign-in first.", other.unwrap_or_default()),
             (SignIn::Out, _) => "Sign in once, for every app.".into(),
             (SignIn::Unknown, _) => "Could not be checked. It is tried again by itself.".into(),
             (SignIn::Checking, _) => String::new(),
@@ -170,9 +184,9 @@ impl Hub {
             (SignIn::Missing, Some(Codex::Waiting)) => "Waiting for its turn…".into(),
             (SignIn::Missing, Some(_)) if failed.is_some() => return (failed.cloned().unwrap_or_default(), ERR),
             (SignIn::Missing, Some(Codex::Get(size))) => format!("ChatGPT needs Codex: {} to download.", megabytes(*size)),
-            (SignIn::Missing, Some(Codex::Page)) => "ChatGPT needs Codex, which is not on this Mac.".into(),
+            (SignIn::Missing, Some(Codex::Page)) => NO_CODEX.into(),
             (SignIn::Missing, Some(Codex::Not(why))) => why.clone(),
-            (SignIn::Missing, None) => "About 300 MB, then you sign in.".into(),
+            (SignIn::Missing, None) => format!("One click: about {CLAUDE_SIZE}, then you sign in."),
         };
         (line, DIM)
     }
@@ -193,7 +207,10 @@ impl Hub {
         match self.tools_offer() {
             Some(u) => Codex::Get(u.size),
             None if up.rx.is_some() => Codex::Not("ChatGPT needs Codex. Loading the app list…".into()),
-            None => Codex::Not("ChatGPT needs Codex. The app list is needed to install it.".into()),
+            None if self.accounts.rx.is_some() => Codex::Not("ChatGPT needs Codex. Looking for it…".into()),
+            None if up.problem.as_deref() == Some(update::OFFLINE) => Codex::Not("No internet. Connect, and Install comes here by itself.".into()),
+            None if up.list.is_none() => Codex::Not("Press Retry at the app list below, then install it here.".into()),
+            None => Codex::Not("ChatGPT needs Codex, which is not in the app list now.".into()),
         }
     }
 
@@ -203,6 +220,22 @@ impl Hub {
         let missing = self.accounts.chatgpt == SignIn::Missing && self.accounts.rx.is_none();
         up.of(update::TOOLS).cloned().or_else(|| up.list.as_ref().filter(|_| missing)?.tools_again(&self.root, env!("CARGO_PKG_VERSION")))
     }
+}
+
+/// What to do while the sign-in page is open, under the brain it is for.
+fn in_browser(ui: &mut egui::Ui, b: Brain, clicks: &mut Clicks) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let tip = "Opens a new page in your browser. Close the one before it.";
+        clicks.page_again |= btn(ui, "Open page again", Look::Line, 0.0, &format!("Open page again, to sign in to {}", b.name())).on_hover_text(tip).clicked();
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let text = match b {
+                Brain::Claude => "Press Authorize in your browser. It signs in by itself.",
+                Brain::ChatGpt => "Sign in in your browser and allow it. The rest goes by itself.",
+            };
+            let resp = ui.add(egui::Label::new(RichText::new(text).font(FontId::proportional(13.5)).color(TEXT)).wrap());
+            ui.ctx().accesskit_node_builder(resp.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        });
+    });
 }
 
 fn codex_button(ui: &mut egui::Ui, codex: &Codex, clicks: &mut Clicks) {

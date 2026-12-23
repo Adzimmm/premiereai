@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::catalog::{self, Catalog, News};
+use crate::login::install_claude;
 use crate::update::{self, Progress, Source};
-use crate::{install_claude, remove, runs, tool_path};
+use crate::{remove, runs, tool_path};
 
 /// Runs what the command line asks for; None when it asks for the window.
 pub fn run(root: &Path) -> Option<i32> {

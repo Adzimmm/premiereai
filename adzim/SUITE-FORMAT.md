@@ -91,13 +91,20 @@ app's `agent_boot.py`. It is run as `agent_alert.py <done|failed|question> --app
 [--text <line>]`: `--sound` when the sound is on and AudioAI is not recording, `--notify` when the app's window is not in
 front. Nothing runs for `stopped`. A click on the notification brings that window to the front.
 
-`agent_tray.py`, beside `agent_alert.py`, is the Agent's icon in the notification area (Windows; nothing on the Mac).
-`alert.rs` starts one for each run the editor asked for, as `agent_tray.py --app <title> --pid <app's pid> --secs <so far>`,
-and keeps its input open. While the Agent works the icon shows the time (`24s`, `3m`, `2h`; the tooltip `WordAI: working
-1:24`). At the end one line is written to it, `{"end": "done" | "failed" | "question", "text": "Done in 1:24"}`, and the icon
-becomes a tick, an exclamation mark or a question mark, until the app is in front or the icon is clicked (a click also
-brings the app to the front); 5 seconds when the app is in front already. Its input closing takes the icon away: Stop, the
-next run, or the app gone in any way. Each app has at most one. The sound choice does not change it.
+`agent_tray.py`, beside `agent_alert.py`, is the Agent's pill on the taskbar (Windows; nothing on the Mac). `alert.rs` starts
+one for each run the editor asked for, as `agent_tray.py --app <title> --pid <app's pid> --secs <so far>`, and keeps its input
+open. The pill is right before the notification area (the `^`): the app's name and the time, `1:24`, which runs. At the end one
+line is written to it, `{"end": "done" | "failed" | "question", "text": "Done in 1:24"}`, and it shows a tick and `Done 1:24`, an
+exclamation mark and `Failed`, or a question mark and `Asks you`, until the app is in front or the pill is clicked (a click also
+brings the app to the front); 5 seconds when the app is in front already. Its input closing takes it away: Stop, the next run,
+or the app gone in any way. Each app has at most one; the pills of several apps are side by side, the oldest nearest the `^`.
+The sound choice does not change it.
+
+The pill is a topmost window of our own that never takes the keys. It is not owned by the taskbar nor a child of it: Windows
+would then join their input, and a helper that hangs would hang the taskbar. So it is covered while Start or Search is open.
+It is away while something fills the taskbar's screen, and while the taskbar hides itself. With little room between the
+taskbar's buttons and the notification area it is the sign and the time only. With no room, or where the taskbar's parts cannot
+be read, an icon in the notification area stands in (`24s`, `3m`, then the sign), which Windows 11 may keep under the `^`.
 
 The three sounds are the owner's own files; their `.attribution` files say what is still to be confirmed.
 

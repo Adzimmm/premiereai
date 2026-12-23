@@ -200,12 +200,11 @@ pub struct Chat {
 }
 
 /// One brain's sign-in as the brain program last found it: "in", "out", "waiting", "error" ("" = not known yet), what it
-/// says, and the sign-in page while waiting.
+/// says. (The brain's "url" is not for the panel: opened from here, Claude's page gives a code to copy instead of signing in.)
 #[derive(Clone, Debug, Default)]
 struct SignIn {
     state: String,
     detail: String,
-    url: String,
 }
 
 impl SignIn {
@@ -463,7 +462,7 @@ impl Chat {
         let v: Value = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
         for (at, (id, _)) in self.logins.iter_mut().zip(BRAINS) {
             let of = |k: &str| v[id][k].as_str().unwrap_or_default().to_string();
-            *at = SignIn { state: of("state"), detail: of("detail"), url: of("url") };
+            *at = SignIn { state: of("state"), detail: of("detail") };
         }
     }
 
@@ -491,12 +490,11 @@ impl Chat {
         }
     }
 
-    /// Starts a brain's sign-in: the brain program runs `claude auth login` (installing Claude Code first when this
+    /// Starts a brain's sign-in, afresh when one already waits: the brain program runs `claude auth login` (installing Claude Code first when this
     /// computer has none) or `codex login` with no window, which opens the sign-in page in the browser.
     fn start_login(&mut self, brain: &str) {
         self.login_flag("login", brain);
-        self.logins[usize::from(brain == "chatgpt")] =
-            SignIn { state: "waiting".into(), detail: "Opening the sign-in page in your browser…".into(), url: String::new() };
+        self.logins[usize::from(brain == "chatgpt")] = SignIn { state: "waiting".into(), detail: "Opening the sign-in page in your browser…".into() };
     }
 
     fn push(&mut self, from_editor: bool, text: String, files: Vec<String>) -> u64 {
@@ -1293,6 +1291,53 @@ fn avatar(p: &egui::Painter, center: Pos2, r: f32, t: &Tokens) {
     p.line_segment([c + vec2(-sm, r * 0.18), c + vec2(sm, r * 0.18)], Stroke::new((r * 0.08).max(1.0), t.accent));
 }
 
+/// The sound switch on the robot mark's edge: its middle from the mark's, and the square that takes its clicks.
+const SOUND_AT: egui::Vec2 = vec2(-12.0, -12.0);
+const SOUND_HIT: f32 = 20.0;
+
+fn sound_name(on: bool) -> &'static str {
+    if on { tl!("Agent sound: on") } else { tl!("Agent sound: off") }
+}
+
+/// The Agent's sound on or off: a small loudspeaker disc, filled with its waves (on) or hollow and struck through (off).
+/// The text's colour on the panel's, so it stands out on any theme and on the mark.
+fn sound_switch(ui: &egui::Ui, c: Pos2, on: bool, t: &Tokens) -> egui::Response {
+    let hit = Rect::from_center_size(c, vec2(SOUND_HIT, SOUND_HIT));
+    let resp = ui.interact(hit, ui.scope_id().with("adzim-sound"), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, sound_name(on)));
+    let p = ui.painter();
+    let (disc, ink) = if on { (t.text, t.panel_bg) } else { (t.panel_bg, t.text) };
+    let r = if resp.hovered() { 9.5 } else { 8.5 };
+    if resp.has_focus() {
+        p.circle_filled(c, r + 4.0, t.text);
+    }
+    p.circle_filled(c, r + 1.5, t.panel_bg); // apart from the mark
+    p.circle(c, r - 0.5, disc, Stroke::new(1.0, t.text));
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let horn = [(-5.0, -1.5), (-3.0, -1.5), (0.0, -4.0), (0.0, 4.0), (-3.0, 1.5), (-5.0, 1.5)];
+    p.add(egui::Shape::convex_polygon(horn.iter().map(|(x, y)| at(*x, *y)).collect(), ink, Stroke::NONE));
+    if on {
+        for wave in [2.4, 4.8] {
+            let arc = (-4..=4).map(|i| {
+                let a = i as f32 * 0.21;
+                at(wave * a.cos(), wave * a.sin())
+            });
+            p.add(egui::Shape::line(arc.collect(), Stroke::new(1.2, ink)));
+        }
+    } else {
+        p.line_segment([at(-4.0, -5.5), at(5.5, 4.0)], Stroke::new(2.4, disc));
+        p.line_segment([at(-4.8, -4.8), at(4.8, 4.8)], Stroke::new(1.4, ink));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(if on {
+        tl!("Agent sound: on. A short sound when the Agent is done, fails or asks you something. Click to turn it off")
+    } else {
+        tl!("Agent sound: off. Click to turn it on")
+    })
+}
+
 /// A reference chip: its kind's icon and its name; `remove` draws a ✕ and returns its click.
 fn chip(ui: &mut egui::Ui, t: &Tokens, path: &str, remove: bool) -> bool {
     let name = short(&file_name(path), 24);
@@ -1356,7 +1401,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 10.0))));
     let ui = &mut child;
     let mut want_pick = false;
-    let (mut edit_resp, mut send_resp, mut add_resp, mut stop_resp, mut sound_resp) = (None, None, None, None, None);
+    let (mut edit_resp, mut send_resp, mut add_resp, mut stop_resp) = (None, None, None, None);
     let chat = &mut app.adzim;
     chat.rect = Some(rect);
     chat.shown_frame = frame_nr;
@@ -1396,7 +1441,17 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         chat.menu_open = !chat.menu_open;
         chat.usage_open = false;
     }
+    mark_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} menu", bot_name())));
     app.auto.add_response("adzim.menu", &mark_resp, &format!("{} menu", bot_name()));
+    // on the mark's edge, drawn after it so that its clicks are its own: the sound
+    if let Some(a) = chat.alerts() {
+        let on = a.sound_on;
+        let sound = sound_switch(ui, mark_c + SOUND_AT, on, &t);
+        if sound.clicked() {
+            a.set_sound(!on);
+        }
+        app.auto.add_response("adzim.sound", &sound, sound_name(on));
+    }
     chat.login_tick();
     let (dot, words) = if let Some(b) = chat.login_for() {
         let waiting = chat.login_of(b).state == "waiting";
@@ -1938,6 +1993,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     // ---- the brain picked is not signed in: the login screen takes the place of the chat
     if let Some(b) = chat.login_for() {
+        chat.input_focused = false; // no chat box here to hold the keys
         login_screen(chat, b, ui, &t);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         return;
@@ -2172,29 +2228,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     want_pick = true;
                 }
                 add_resp = Some(add);
-                if let Some(a) = chat.alerts() {
-                    let on = a.sound_on;
-                    let s = round_button(
-                        ui,
-                        "adzim-sound",
-                        if on { Icon::Speaker } else { Icon::Mute },
-                        28.0,
-                        None,
-                        if on { t.text } else { t.text_dim },
-                        &t,
-                        true,
-                    );
-                    s.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tl!("Agent sounds")));
-                    let s = s.on_hover_text(if on {
-                        tl!("Agent sounds are on: a short sound when the Agent is done, fails or asks you something. Click to turn them off")
-                    } else {
-                        tl!("Agent sounds are off. Click to turn them on")
-                    });
-                    if s.clicked() {
-                        a.set_sound(!on);
-                    }
-                    sound_resp = Some(s);
-                }
                 let gap = ui.spacing().item_spacing.x;
                 let room = (ui.available_width() - 30.0 - 3.0 * gap - 4.0).max(60.0);
                 let compact = room < 220.0;
@@ -2305,9 +2338,6 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if let Some(r) = &stop_resp {
         app.auto.add_response("adzim.stop", r, "Stop");
     }
-    if let Some(r) = &sound_resp {
-        app.auto.add_response("adzim.sound", r, tl!("Agent sounds"));
-    }
     if let Some(r) = &add_resp {
         app.auto.add_response("adzim.attach", r, "Add references");
     }
@@ -2325,7 +2355,11 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// The login screen: Claude or ChatGPT is signed in to in the browser (the brain runs `claude auth login`
 /// or `codex login` with no window), and the panel follows it through `login.json`. The editor never sees a terminal.
 fn login_screen(chat: &mut Chat, brain: &'static str, ui: &mut egui::Ui, t: &Tokens) {
-    let SignIn { state, detail, url } = chat.login_of(brain).clone();
+    let SignIn { mut state, mut detail } = chat.login_of(brain).clone();
+    if !chat.brain_error.is_empty() {
+        // nobody is there to sign in: say so instead of waiting for it
+        (state, detail) = ("error".into(), format!("The Agent is not running: {}", chat.brain_error));
+    }
     let waiting = state == "waiting";
     let (name, company) = if brain == "chatgpt" { ("ChatGPT", "OpenAI") } else { ("Claude", "Anthropic") };
     ui.add_space((ui.available_height() * 0.12).min(48.0));
@@ -2342,18 +2376,23 @@ fn login_screen(chat: &mut Chat, brain: &'static str, ui: &mut egui::Ui, t: &Tok
         );
         ui.add_space(16.0);
         if waiting {
-            // what it waits for: Claude Code's install, the editor in the browser, or the brain's first answer
+            // what it waits for: Claude Code's install, the editor in the browser, or the brain's first answer (agent_login.py)
             let what = if detail.is_empty() { "Waiting for you in the browser…" } else { detail.as_str() };
-            ui.horizontal(|ui| {
-                let w = 18.0 + 8.0 + ui.painter().layout_no_wrap(what.into(), Tokens::ui(12.0), t.text).size().x;
-                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                ui.add(egui::Spinner::new().size(18.0).color(t.accent));
-                ui.label(RichText::new(what).font(Tokens::ui(12.0)).color(t.text));
-            });
-            ui.add_space(12.0);
-            let again = egui::Button::new(RichText::new("Open the sign-in page again").font(Tokens::ui(12.0))).corner_radius(8.0).min_size(vec2(220.0, 30.0));
-            if ui.add_enabled(!url.is_empty(), again).on_hover_text("If the browser did not open, or you closed it").clicked() {
-                open_url(&url);
+            ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+            ui.add_space(4.0);
+            ui.label(RichText::new(what).font(Tokens::ui(12.0)).color(t.text));
+            ui.add_space(8.0);
+            if what.starts_with("Installing") {
+                let next = tl!("This can take a few minutes. The sign-in page then opens by itself.");
+                ui.label(RichText::new(next).font(Tokens::ui(12.0)).color(t.text_dim));
+            } else if !what.starts_with("Signed in") {
+                let label = RichText::new(tl!("Open the sign-in page again")).font(Tokens::ui(12.0));
+                let again = ui
+                    .add(egui::Button::new(label).corner_radius(8.0).min_size(vec2(220.0, 30.0)))
+                    .on_hover_text(tl!("If the browser did not open, you closed it, or it shows a code to copy: starts the sign-in again"));
+                if again.clicked() {
+                    chat.start_login(brain);
+                }
             }
             ui.add_space(4.0);
             if ui.add(egui::Button::new(RichText::new("Cancel").font(Tokens::ui(12.0))).frame(false)).clicked() {
@@ -2369,7 +2408,7 @@ fn login_screen(chat: &mut Chat, brain: &'static str, ui: &mut egui::Ui, t: &Tok
             }
             if !detail.is_empty() {
                 ui.add_space(8.0);
-                let red = state == "error" || detail.contains("Try again");
+                let red = state == "error" || detail.to_lowercase().contains("try again");
                 let c = if red { Color32::from_rgb(0xff, 0x4d, 0x5e) } else { t.text_dim };
                 ui.label(RichText::new(&detail).font(Tokens::ui(11.5)).color(c));
             }

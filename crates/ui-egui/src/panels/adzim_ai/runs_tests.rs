@@ -186,8 +186,38 @@ fn the_sound_button_is_remembered_and_leaves_the_keys_with_the_chat_box() {
         b.ok("ui.key", json!({"key": "C"}));
         b.frames(3);
         assert_eq!(b.h.state().ui.tool, tool, "the key went to the chat box");
+        assert!(!b.h.state().adzim.menu_open, "the rest of the mark opens the menu, not this");
     }
+    let of = |b: &Bench, id: &str| b.h.state().auto.find(id).map(|e| e.label.clone());
+    assert_eq!(of(&b, "adzim.sound").as_deref(), Some("Agent sound: off"));
     b.shot("sound-off.png");
+    b.ok("ui.click", json!({"id": "adzim.menu"}));
+    b.frames(3);
+    assert!(b.h.state().adzim.menu_open && !Alerts::load(&b.dir).sound_on);
+}
+
+/// The way in on a new computer, as the brain tells it: only a wait for the browser can be started over.
+#[test]
+fn a_waiting_sign_in_can_be_started_over_but_not_an_install() {
+    use egui_kittest::kittest::Queryable;
+    let mut b = Bench::new("login");
+    for (n, (state, detail, again)) in [
+        ("out", "Claude Code is not on this computer yet. Logging in installs it first.", false),
+        ("waiting", "Installing Claude Code (about 300 MB, the first time only)…", false),
+        ("waiting", "Press Authorize in your browser. This signs in by itself.", true),
+        ("waiting", "Signed in. Checking that Claude answers…", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.h.state_mut().adzim.login_read = f64::MAX; // this test is the brain: login.json is not looked at
+        b.h.state_mut().adzim.logins[0] = super::SignIn { state: state.into(), detail: detail.into() };
+        b.frames(3);
+        b.shot(&format!("login-{n}.png"));
+        assert!(b.h.query_by_label(detail).is_some(), "{detail}");
+        assert_eq!(b.h.query_by_label("Cancel").is_some(), state == "waiting", "{detail}");
+        assert_eq!(b.h.query_by_label("Open the sign-in page again").is_some(), again, "{detail}");
+    }
 }
 
 /// A minimised window runs the app's logic and draws nothing: the end is noticed there, and the window is not in front.

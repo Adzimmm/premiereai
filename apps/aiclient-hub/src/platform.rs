@@ -172,6 +172,15 @@ pub fn end(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Ends a program and all it started. Not for a sign-in: the browser may be among them, with all the user's pages.
+pub fn end_all(child: &mut Child) {
+    if !MAC && matches!(child.try_wait(), Ok(None)) {
+        let mut c = Command::new(system_tool("taskkill"));
+        let _ = quiet(c.args(["/F", "/T", "/PID", &child.id().to_string()])).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    end(child);
+}
+
 /// Opens a page in the browser, or a folder.
 pub fn open(what: &str) {
     let mut c = Command::new(if MAC { "/usr/bin/open" } else { "explorer.exe" });
@@ -179,9 +188,19 @@ pub fn open(what: &str) {
     let _ = start(c);
 }
 
+/// Windows PowerShell itself, whatever the PATH has.
+pub fn powershell_exe() -> PathBuf {
+    let exe = system32().join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    if exe.is_file() { exe } else { PathBuf::from("powershell.exe") }
+}
+
+fn system32() -> PathBuf {
+    folder("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32")
+}
+
 /// Windows PowerShell with no window; what a script works on goes in as variables, never as part of it.
 pub fn powershell(script: &str) -> Command {
-    let mut c = Command::new("powershell.exe");
+    let mut c = Command::new(powershell_exe());
     quiet(c.args(["-NoProfile", "-NonInteractive", "-Command", script])).stderr(Stdio::null());
     c
 }
@@ -192,8 +211,7 @@ pub fn system_tool(name: &str) -> PathBuf {
     if MAC {
         return Path::new("/usr/bin").join(name);
     }
-    let windows = folder("SystemRoot").unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    windows.join("System32").join(exe(name))
+    system32().join(exe(name))
 }
 
 /// What the Agent's notifications of an app keep in Windows' registry for this user, its name and picture
