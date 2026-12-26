@@ -2403,7 +2403,7 @@ mod mac_tests {
                 "size": bytes.len(), "unpacked": unpacked, "sha256": sha256(&bytes), "arch": "universal" });
             let list = parse_manifest(&serde_json::json!({ "schema": 1, "packages": [entry] }).to_string()).unwrap();
             let base = format!("file://{}", self.top.join("web").display());
-            (offers(&self.root, "1.0", &list).remove(0), Source { base, proto: "=file", wait: Duration::from_millis(5), menu: None, home: None })
+            (offers(&self.root, "1.0", &list).remove(0), Source { owner: base.clone(), base, proto: "=file", wait: Duration::from_millis(5), menu: None, home: None })
         }
 
         fn run(&self, (u, src): (Update, Source)) -> Progress {
