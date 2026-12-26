@@ -70,6 +70,9 @@ struct App {
     name: String,
     dir: PathBuf,
     version: String,
+    /// The words the app brings for its card in its `build.json`: a few under the name, and a line or two.
+    tagline: String,
+    description: String,
 }
 
 /// One app as its card shows it, whether it is installed or only in the app list.
@@ -273,7 +276,8 @@ fn find_apps(root: &Path) -> Vec<App> {
             continue;
         }
         let version = b["pai_version"].as_str().filter(|v| !v.is_empty()).or_else(|| b["version"].as_str()).unwrap_or("?").to_string();
-        apps.push(App { name, dir, version });
+        let (tagline, description) = (update::shown(&b, "tagline", 60), update::shown(&b, "description", 240));
+        apps.push(App { name, dir, version, tagline, description });
     }
     apps.sort_by(|a, b| a.name.cmp(&b.name));
     apps
@@ -300,23 +304,26 @@ fn app_color(name: &str) -> Color32 {
     }
 }
 
-/// The cards, without their icons: the installed apps first, then those in the list that are not; each in the list's
-/// order. An installed app the list does not name (or without a list) has the words this window knows for it.
+/// The cards, without their icons: the installed apps first, then those in the list that are not; each in Windows'
+/// list's order, on the Mac too, so both computers show them alike. The words on a card come from GitHub too, so a new
+/// or changed app's need no new AI Suite: Windows' list's first, then this computer's list's, then those the installed
+/// app's own `build.json` brings, and none when nothing has any.
 fn make_cards(apps: &[App], list: Option<&catalog::Catalog>) -> Vec<Card> {
     let listed: Vec<&update::Package> = list.into_iter().flat_map(|l| l.apps()).collect();
     let card = |name: &str, version: &str, installed: bool| {
         let p = listed.iter().find(|p| p.name == name);
-        let (kind, about) = app_kind(name);
-        let or = |text: Option<&String>, other: &str| text.filter(|t| !t.is_empty()).map_or(other, |t| t).to_string();
+        let w = list.and_then(|l| l.words(name));
+        let own = apps.iter().find(|a| a.name == name);
+        let first = |texts: [Option<&String>; 3], other: &str| texts.into_iter().flatten().find(|t| !t.is_empty()).map_or(other, |t| t).to_string();
         Card {
             name: name.to_string(),
-            title: or(p.map(|p| &p.title), name),
-            kind: or(p.map(|p| &p.tagline), kind),
-            about: or(p.map(|p| &p.description), about),
+            title: first([w.map(|w| &w.title), p.map(|p| &p.title), None], name),
+            kind: first([w.map(|w| &w.tagline), p.map(|p| &p.tagline), own.map(|a| &a.tagline)], ""),
+            about: first([w.map(|w| &w.description), p.map(|p| &p.description), own.map(|a| &a.description)], ""),
             version: version.to_string(),
             installed,
             runs_here: p.is_none_or(|p| p.runs_here),
-            order: p.map_or(1000, |p| p.order),
+            order: w.and_then(|w| w.order).or(p.map(|p| p.order)).unwrap_or(1000),
             color: app_color(name),
             icon: None,
         }
@@ -1204,27 +1211,6 @@ fn uninstaller(root: &Path) -> Option<PathBuf> {
     found.pop()
 }
 
-/// What the first seven apps are for, when no app list says it: a few words under the name, and a line on the card.
-fn app_kind(name: &str) -> (&'static str, &'static str) {
-    if name.starts_with("Premiere") {
-        ("Video editing", "Cut, colour and finish your videos, with an Agent that edits beside you.")
-    } else if name.starts_with("Vector") {
-        ("Vector design", "Logos, icons and illustrations that stay sharp at any size.")
-    } else if name.starts_with("Word") {
-        ("Documents", "Write, format and finish your documents.")
-    } else if name.starts_with("Effect") {
-        ("Motion graphics", "Animated titles, effects and compositing for your videos.")
-    } else if name.starts_with("Grid") {
-        ("Spreadsheets", "Tables, formulas and charts for your numbers.")
-    } else if name.starts_with("Photo") {
-        ("Photo editing", "Retouch, combine and finish your pictures.")
-    } else if name.starts_with("Audio") {
-        ("Audio editing", "Record, clean up and mix your sound.")
-    } else {
-        ("App", "")
-    }
-}
-
 /// What was clicked in a frame, done once the frame is drawn.
 #[derive(Default)]
 struct Clicks {
@@ -1966,14 +1952,18 @@ mod tests {
     use super::*;
 
     fn installed(name: &str) -> App {
-        App { name: name.into(), dir: PathBuf::from(name), version: "1.0".into() }
+        App { name: name.into(), dir: PathBuf::from(name), version: "1.0".into(), tagline: String::new(), description: String::new() }
     }
 
     #[test]
     fn an_installed_app_keeps_its_card_without_a_list() {
-        let cards = make_cards(&[installed("MineAI"), installed("WordAI")], None);
+        let mut word = installed("WordAI");
+        (word.tagline, word.description) = ("Documents".into(), "Write and finish your documents.".into());
+        let cards = make_cards(&[installed("MineAI"), word], None);
         assert_eq!(cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["MineAI", "WordAI"]);
-        assert!(cards.iter().all(|c| c.installed) && !cards[1].about.is_empty(), "the words known for WordAI");
+        assert!(cards.iter().all(|c| c.installed));
+        assert_eq!((cards[1].kind.as_str(), cards[1].about.as_str()), ("Documents", "Write and finish your documents."), "the words WordAI brings");
+        assert!(cards[0].kind.is_empty() && cards[0].about.is_empty(), "none are made up for an app that brings none");
     }
 
     #[cfg(windows)]

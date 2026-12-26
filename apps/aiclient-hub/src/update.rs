@@ -422,9 +422,14 @@ fn text(v: &Value, key: &str) -> String {
 // ---- the manifest
 
 pub fn fetch_manifest(root: &Path, src: &Source) -> Result<String, String> {
+    fetch_list(root, src, platform::LIST_FILE)
+}
+
+/// A list file in the suite's release, `suite.json` or `suite-mac.json`.
+pub fn fetch_list(root: &Path, src: &Source, file: &str) -> Result<String, String> {
     let sh = Shared::new(Progress::Verifying);
     let mut c = curl(root, src);
-    c.args(["--max-time", "30", "--max-filesize", "1048576"]).arg(format!("{}/{}", src.base, platform::LIST_FILE));
+    c.args(["--max-time", "30", "--max-filesize", "1048576"]).arg(format!("{}/{file}", src.base));
     let r = reply(&sh, c, &mut || ())?;
     match (r.exit, r.http) {
         (0, _) => String::from_utf8(r.body).map_err(|_| "The list of updates could not be read.".into()),
@@ -440,6 +445,35 @@ pub fn fetch_small(root: &Path, src: &Source, p: &Package, file: &str, max: usiz
     let mut c = curl(root, src);
     c.args(["--max-time", "60", "--max-filesize", &max.to_string()]).arg(src.address(p, file));
     reply(&Shared::new(Progress::Verifying), c, &mut || ()).ok().filter(|r| r.exit == 0 && r.body.len() <= max).map(|r| r.body)
+}
+
+/// The words for one app's card in a list, whatever computer that list is for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Words {
+    pub name: String,
+    pub title: String,
+    pub tagline: String,
+    pub description: String,
+    /// Where its card goes among the others.
+    pub order: Option<i64>,
+}
+
+/// Every app's words in a list (Windows' on the Mac, so both say the same of an app): only the names and words are
+/// read, checked as [`parse_manifest`] checks them; an entry without a good name is left out.
+pub fn parse_words(json: &str) -> Vec<Words> {
+    let Ok(m) = serde_json::from_str::<Value>(json.trim_start_matches('\u{feff}')) else { return Vec::new() };
+    if m["schema"].as_u64() != Some(1) {
+        return Vec::new();
+    }
+    let mut out: Vec<Words> = Vec::new();
+    for v in m["packages"].as_array().into_iter().flatten() {
+        let name = text(v, "name");
+        let app = v["kind"].as_str().is_none_or(|k| k == "app") && name != TOOLS && name != SUITE;
+        if app && valid_name(&name) && out.len() < MAX_PACKAGES && !out.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
+            out.push(Words { title: shown(v, "title", 40), tagline: shown(v, "tagline", 60), description: shown(v, "description", 240), order: v["order"].as_i64(), name });
+        }
+    }
+    out
 }
 
 /// The manifest's packages; an entry that is not exactly right is left out.
@@ -527,7 +561,7 @@ fn valid_version(s: &str) -> bool {
 
 /// A text of the list as it is shown: at most `max` characters on one line, without control characters and the invisible
 /// ones that turn text around.
-fn shown(v: &Value, key: &str, max: usize) -> String {
+pub fn shown(v: &Value, key: &str, max: usize) -> String {
     let invisible = |c: char| matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     let plain: String =
         v[key].as_str().unwrap_or_default().chars().take(4096).map(|c| if c.is_control() { ' ' } else { c }).filter(|c| !invisible(*c)).collect();
@@ -2487,5 +2521,26 @@ mod mac_tests {
         let (mut u, src) = b.publish(&app(&b.top.join("made"), "WordAI", NEW, "2026-12-22T10:00:00Z"), "WordAI");
         u.package.unpacked = 1 << 60;
         assert!(matches!(b.run((u, src)), Progress::Failed(w) if stops_all(&w)));
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    #[test]
+    fn windows_words_are_read_for_every_app_only() {
+        let json = serde_json::json!({ "schema": 1, "packages": [
+            { "name": "ScriptAI", "tagline": "Screenwriting", "description": "Write\u{200b} film   scripts.", "version": "0.1.3", "file": "ScriptAI.zip" },
+            { "name": "tools", "kind": "tools", "tagline": "x" },
+            { "name": "AI Suite", "tagline": "x" },
+            { "name": "../bad", "tagline": "x" },
+            { "name": "scriptai", "tagline": "a second ScriptAI" },
+        ]})
+        .to_string();
+        let words = parse_words(&json);
+        assert_eq!(words.len(), 1);
+        assert_eq!((words[0].tagline.as_str(), words[0].description.as_str()), ("Screenwriting", "Write film scripts."));
+        assert!(parse_words("{").is_empty() && parse_words(r#"{"schema": 2, "packages": [{"name": "WordAI"}]}"#).is_empty());
     }
 }

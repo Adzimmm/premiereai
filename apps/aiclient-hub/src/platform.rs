@@ -13,6 +13,8 @@ pub const MAC: bool = !cfg!(windows);
 
 /// The app list in the release.
 pub const LIST_FILE: &str = if MAC { "suite-mac.json" } else { "suite.json" };
+/// The list whose words every computer's cards show, so an app is described alike on Windows and the Mac: Windows'.
+pub const WORDS_FILE: &str = "suite.json";
 
 /// A system's variable that is a folder.
 fn folder(name: &str) -> Option<PathBuf> {

@@ -19,12 +19,19 @@ const UNREADABLE: &str = "The app list could not be read.";
 #[derive(Clone, Debug, Default)]
 pub struct Catalog {
     packages: Vec<Package>,
+    /// Windows' words for each app, on the Mac: the cards say what Windows' do.
+    words: Vec<update::Words>,
 }
 
 impl Catalog {
     fn read(json: &str) -> Result<Self, String> {
         let packages = update::parse_manifest(json)?;
-        if packages.is_empty() { Err(UNREADABLE.into()) } else { Ok(Self { packages }) }
+        if packages.is_empty() { Err(UNREADABLE.into()) } else { Ok(Self { packages, words: Vec::new() }) }
+    }
+
+    /// Windows' words for `name`, when this list is not Windows' and that one has the app.
+    pub fn words(&self, name: &str) -> Option<&update::Words> {
+        self.words.iter().find(|w| w.name == name)
     }
 
     /// The apps in it, whether installed or not.
@@ -84,7 +91,10 @@ pub fn look(root: &Path, data: Option<&Path>, src: &Source, tell: &mut dyn FnMut
     }
     let list = update::fetch_manifest(root, src).and_then(|json| Catalog::read(&json).map(|c| (c, json)));
     let list = match list {
-        Ok((list, json)) => {
+        Ok((mut list, json)) => {
+            if platform::LIST_FILE != platform::WORDS_FILE {
+                list.words = words(root, src, data);
+            }
             update::drop_old_parts(root, &list.packages);
             if let Some(data) = data {
                 // a full or read-only disk only means no list without the internet
@@ -109,7 +119,25 @@ pub fn look(root: &Path, data: Option<&Path>, src: &Source, tell: &mut dyn FnMut
 }
 
 fn saved(data: &Path) -> Option<Catalog> {
-    Catalog::read(&fs::read_to_string(data.join(platform::LIST_FILE)).ok()?).ok()
+    let mut list = Catalog::read(&fs::read_to_string(data.join(platform::LIST_FILE)).ok()?).ok()?;
+    if platform::LIST_FILE != platform::WORDS_FILE {
+        list.words = fs::read_to_string(data.join(platform::WORDS_FILE)).map(|j| update::parse_words(&j)).unwrap_or_default();
+    }
+    Some(list)
+}
+
+/// Windows' words from GitHub, kept for next time; those kept last time when GitHub has none to give.
+fn words(root: &Path, src: &Source, data: Option<&Path>) -> Vec<update::Words> {
+    let kept = data.map(|d| d.join(platform::WORDS_FILE));
+    match update::fetch_list(root, src, platform::WORDS_FILE).map(|json| (update::parse_words(&json), json)) {
+        Ok((words, json)) if !words.is_empty() => {
+            if let Some(kept) = &kept {
+                let _ = write(kept, json.as_bytes());
+            }
+            words
+        }
+        _ => kept.and_then(|k| fs::read_to_string(k).ok()).map(|j| update::parse_words(&j)).unwrap_or_default(),
+    }
 }
 
 /// Beside the file first, so a crash leaves the old one whole.
