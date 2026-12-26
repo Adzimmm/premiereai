@@ -52,6 +52,8 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/${VERSION%%-*}/g" -e "s/@B
 plutil -lint $APP/Contents/Info.plist >/dev/null
 printf 'APPL????' > $APP/Contents/PkgInfo
 mac_sign $APP/Contents/Resources/adzim/filmcraft-cli
+mac_build_menubar $APP/Contents/MacOS "$ARCH"
+mac_sign $APP/Contents/MacOS/agent-menubar
 mac_sign --entitlements packaging/macos/entitlements.plist $APP/Contents/MacOS/videokraf-engine
 mac_sign --entitlements packaging/macos/entitlements.plist $APP
 codesign --verify --strict $APP

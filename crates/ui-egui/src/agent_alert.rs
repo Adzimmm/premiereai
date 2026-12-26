@@ -1,6 +1,6 @@
 //! The Agent's timer and its alerts: how long the Agent has worked on what the editor sent, how it ended, and the
 //! sound and the notification that say so (played and shown by `agent_alert.py`), with a pill on Windows' taskbar
-//! that shows the time and then the end (`agent_tray.py`). The contract is section 3 of
+//! that shows the time and then the end (`agent_tray.py`), and on the Mac the same in the menu bar (`agent-menubar`). The contract is section 3 of
 //! `adzim/SUITE-FORMAT.md` in filmcraft-adzim.
 //!
 //! Needs only std and serde_json. PremiereAI and PhotoAI keep a copy of this file, the same byte for byte: change it
@@ -290,13 +290,24 @@ impl Alerts {
 }
 
 /// Starts `agent_tray.py` for a run that has taken `secs` so far; what is sent on the way it returns are its input lines.
-/// Its input closes when that way is dropped, or when this app ends in any way: the pill then goes. Windows only.
+/// Its input closes when that way is dropped, or when this app ends in any way: the pill then goes. Windows: the pill on
+/// the taskbar; Mac: the timer in the menu bar (agent-menubar).
 fn tray(dir: &Path, secs: Duration, now: &Now) -> Option<Sender<String>> {
-    let script = now.script.as_deref()?.with_file_name("agent_tray.py");
-    if !cfg!(windows) || !script.is_file() {
-        return None;
-    }
-    let mut c = (now.python)(&script);
+    let mut c = if cfg!(target_os = "macos") {
+        // the Mac's menu bar: agent-menubar (menubar/AgentMenuBar.swift). The suite's shared one first (AI Suite
+        // Data/agent, put there by tools/install_shared.sh: one change for every app), else the one beside this app's program
+        let shared = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/AI Suite Data/agent/agent-menubar"));
+        let own = std::env::current_exe().ok().map(|e| e.with_file_name("agent-menubar"));
+        let helper = shared.into_iter().chain(own).find(|p| p.is_file())?;
+        Command::new(helper)
+    } else {
+        let script = now.script.as_deref()?.with_file_name("agent_tray.py");
+        if !cfg!(windows) || !script.is_file() {
+            return None;
+        }
+        (now.python)(&script)
+    };
     c.args(["--app", now.app, "--pid"])
         .arg(std::process::id().to_string())
         .arg("--secs")
