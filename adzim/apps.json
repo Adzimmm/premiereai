@@ -1,6 +1,20 @@
 {
   "about": "The apps of AI Suite, for build-windows.ps1 and publish-apps.ps1. How to add one: ADDING-AN-APP.md. title, tagline, description, order, needs and min_suite go into the public list (SUITE-FORMAT.md); the rest stays here.",
-  "public_repos": ["AI-Suite", "adzim-agent", "premiereai", "photoai", "gridai", "vectorai", "wordai", "effectai", "audioai"],
+  "public_repos": ["AI-Suite", "adzim-agent", "premiereai", "photoai", "gridai", "vectorai", "wordai", "effectai", "audioai", "scriptai"],
+  "other_apps_about": "Apps that build and publish themselves for Windows (their own repo's tools), so build-windows.ps1 and publish-apps.ps1 leave them out; suite-mac/publish_mac.py takes their Mac zip from <repo>/dist/installer like any app's.",
+  "other_apps": [
+    {
+      "name": "ScriptAI",
+      "title": "ScriptAI",
+      "tagline": "Screenwriting",
+      "description": "Write film, drama and video scripts. The app handles the format, and its Agent helps with the scenes, the dialogue and the breakdown. Opens Final Draft, Fountain, PDF and Word files.",
+      "order": 80,
+      "min_suite": "0.24.1",
+      "repo": "scriptai-adzim",
+      "github": "scriptai",
+      "icon": "tools/brand/ScriptAI.iconset/icon_256x256.png"
+    }
+  ],
   "apps": [
     {
       "name": "PremiereAI",

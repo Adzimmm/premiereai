@@ -177,8 +177,9 @@ class Publisher:
         return data
 
     def app(self, name):
-        a = next((a for a in self.catalog["apps"] if a["name"] == name), None)
-        if not a: raise Stop(f"no app '{name}' in apps.json (it has {', '.join(a['name'] for a in self.catalog['apps'])})")
+        apps = self.catalog["apps"] + self.catalog.get("other_apps", [])   # other_apps: those that build themselves for Windows
+        a = next((a for a in apps if a["name"] == name), None)
+        if not a: raise Stop(f"no app '{name}' in apps.json (it has {', '.join(a['name'] for a in apps)})")
         return a
 
     def built(self, folder, pattern, how):
